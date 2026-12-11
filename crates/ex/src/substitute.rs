@@ -173,7 +173,8 @@ fn append_line_edits(
         let mut merged: Vec<(usize, usize, String)> = Vec::with_capacity(line_matches.len());
         for (start, end, rep) in line_matches {
             if let Some(prev) = merged.last_mut() {
-                if prev.1 == start && start == end {
+                if prev.1 == start && (start == end || prev.0 == prev.1) {
+                    prev.1 = end;
                     prev.2.push_str(&rep);
                     continue;
                 }
@@ -191,22 +192,28 @@ fn append_line_edits(
 
     let mut groups: Vec<LineEditGroup> = Vec::with_capacity(line_matches.len());
     for (m_start, m_end, rep) in line_matches {
-        let (start_col, end_col) = byte_span_to_grapheme_cols(line_text, m_start, m_end);
+        let (start_col, mut end_col) = byte_span_to_grapheme_cols(line_text, m_start, m_end);
+        let g_start_byte = vimrs_core::grapheme::grapheme_to_byte_offset(line_text, start_col);
+        let mut g_end_byte = vimrs_core::grapheme::grapheme_to_byte_offset(line_text, end_col);
+        if m_end > g_end_byte {
+            end_col += 1;
+            g_end_byte = vimrs_core::grapheme::grapheme_to_byte_offset(line_text, end_col);
+        }
+
         let overlaps_prev = groups.last().is_some_and(|prev| {
-            prev.end_col > start_col || (prev.end_col == start_col && start_col == end_col)
+            prev.end_col > start_col
+                || (prev.end_col == start_col
+                    && (start_col == end_col || prev.start_col == prev.end_col))
         });
         if overlaps_prev {
             if let Some(prev) = groups.last_mut() {
                 if end_col > prev.end_col {
                     prev.end_col = end_col;
-                    prev.g_end_byte =
-                        vimrs_core::grapheme::grapheme_to_byte_offset(line_text, prev.end_col);
+                    prev.g_end_byte = g_end_byte;
                 }
                 prev.matches.push((m_start, m_end, rep));
             }
         } else {
-            let g_start_byte = vimrs_core::grapheme::grapheme_to_byte_offset(line_text, start_col);
-            let g_end_byte = vimrs_core::grapheme::grapheme_to_byte_offset(line_text, end_col);
             groups.push(LineEditGroup {
                 start_col,
                 end_col,
@@ -418,5 +425,22 @@ mod tests {
         .unwrap();
         assert_eq!(res.replacements, 1);
         assert_eq!(thai.text(), "ข้");
+
+        // Zero-width match strictly inside a multi-codepoint grapheme cluster must not panic.
+        let mut zw = Buffer::from_text(BufferId(1), "ก้");
+        let res = substitute(
+            &mut zw,
+            0,
+            LineRange::Current,
+            "a*",
+            "X",
+            SubstituteFlags {
+                global: true,
+                case_insensitive: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(res.replacements, 3);
+        assert_eq!(zw.text(), "XกX้X");
     }
 }
