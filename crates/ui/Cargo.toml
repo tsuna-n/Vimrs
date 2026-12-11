@@ -1,0 +1,28 @@
+[package]
+name = "ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native eframe/egui GUI frontend for Vimrs with custom monospace grid rendering"
+
+[[bin]]
+name = "vimrs"
+path = "src/main.rs"
+
+[dependencies]
+vimrs = { path = "../.." }
+vimrs-core.workspace = true
+vimrs-modal.workspace = true
+vimrs-ex.workspace = true
+vimrs-syntax.workspace = true
+vimrs-config.workspace = true
+eframe.workspace = true
+egui.workspace = true
+arboard.workspace = true
+notify.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

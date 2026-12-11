@@ -1,0 +1,18 @@
+[package]
+name = "vimrs-ex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ex command-line parser & executor, regex search, substitution, and atomic file I/O"
+
+[dependencies]
+vimrs-core.workspace = true
+regex.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

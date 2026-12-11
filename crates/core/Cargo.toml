@@ -1,0 +1,16 @@
+[package]
+name = "vimrs-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core text buffer (ropey), grapheme-aware cursor, transactions, undo/redo tree, and marks"
+
+[dependencies]
+ropey.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,74 @@
+[package]
+name = "vimrs"
+version = "0.1.0"
+edition = "2021"
+description = "Vimrs — a native Rust GUI text editor with Neovim-style modal editing (headless Editor facade)"
+license = "MIT"
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/modal",
+    "crates/ex",
+    "crates/syntax",
+    "crates/config",
+    "crates/ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.dependencies]
+vimrs-core = { path = "crates/core" }
+vimrs-modal = { path = "crates/modal" }
+vimrs-ex = { path = "crates/ex" }
+vimrs-syntax = { path = "crates/syntax" }
+vimrs-config = { path = "crates/config" }
+
+ropey = "1.6"
+unicode-segmentation = "1.12"
+unicode-width = "0.2"
+tree-sitter = "0.25"
+tree-sitter-highlight = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-md = "0.5"
+tree-sitter-toml-ng = "0.7"
+tree-sitter-json = "0.24"
+regex = "1.12"
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+eframe = "0.31"
+egui = "0.31"
+arboard = "3.6"
+notify = "8.2"
+proptest = "1"
+criterion = "0.8"
+tempfile = "3"
+
+[dependencies]
+vimrs-core.workspace = true
+vimrs-modal.workspace = true
+vimrs-ex.workspace = true
+vimrs-syntax.workspace = true
+vimrs-config.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+criterion.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
