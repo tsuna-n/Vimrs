@@ -359,6 +359,14 @@ impl VimrsApp {
             }
         }
 
+        if let Ok(keys) = std::env::var("VIMRS_STARTUP_KEYS") {
+            if !keys.is_empty() {
+                if let Err(err) = editor.handle_keys(&keys) {
+                    tracing::warn!(error = %err, "failed to execute VIMRS_STARTUP_KEYS");
+                }
+            }
+        }
+
         let mut watcher = match FileWatcher::new() {
             Ok(w) => Some(w),
             Err(err) => {
