@@ -10,7 +10,9 @@
 pub mod highlighter;
 pub mod language;
 
-pub use highlighter::{highlight, highlight_with_language, HighlightGroup, Highlighter, Span};
+pub use highlighter::{
+    highlight, highlight_with_language, HighlightGroup, Highlighter, Span, TreeEdit,
+};
 pub use language::LanguageId;
 
 use thiserror::Error;
