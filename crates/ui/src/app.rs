@@ -65,8 +65,19 @@ const THAI_FONT_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/tlwg/TlwgMono.ttf",
     "/usr/share/fonts/truetype/tlwg/Loma.ttf",
     "/usr/share/fonts/truetype/tlwg/Garuda.ttf",
+    "/usr/share/fonts/gnu-free/FreeSerif.otf",
     r"C:\Windows\Fonts\LeelawUI.ttf",
     r"C:\Windows\Fonts\tahoma.ttf",
+];
+
+/// Relative paths checked under `~/.local/share/fonts` (or `$XDG_DATA_HOME/fonts`) for Thai fonts.
+const USER_THAI_FONT_REL_PATHS: &[&str] = &[
+    "IBMPlexSansThai/IBMPlexSansThai-Regular.ttf",
+    "IBMPlexSansThai-Regular.ttf",
+    "NotoSansThai/NotoSansThai-Regular.ttf",
+    "NotoSansThai-Regular.ttf",
+    "Sarabun/Sarabun-Regular.ttf",
+    "Sarabun-Regular.ttf",
 ];
 
 /// Candidate general Unicode / symbol / emoji fallback fonts.
@@ -233,7 +244,7 @@ pub fn configure_fonts(ctx: &egui::Context, preferred_family: &str) {
 
     // 2. Thai fallback font appended after monospace so ASCII keeps strict monospace metrics
     //    while Thai combining vowels and tone marks render cleanly.
-    if let Some(thai_bytes) = load_first_valid_font(THAI_FONT_CANDIDATES) {
+    if let Some(thai_bytes) = load_thai_fallback_font() {
         let name = String::from("vimrs-thai-fallback");
         fonts.font_data.insert(
             name.clone(),
@@ -289,6 +300,31 @@ fn load_preferred_monospace(preferred_family: &str) -> Option<Vec<u8>> {
         }
     }
     load_first_valid_font(MONOSPACE_FONT_CANDIDATES)
+}
+
+fn load_thai_fallback_font() -> Option<Vec<u8>> {
+    if let Some(user_fonts_dir) = user_fonts_directory() {
+        for rel in USER_THAI_FONT_REL_PATHS {
+            let full = user_fonts_dir.join(rel);
+            if let Some(path_str) = full.to_str() {
+                if let Some(bytes) = read_valid_font(path_str) {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    load_first_valid_font(THAI_FONT_CANDIDATES)
+}
+
+fn user_fonts_directory() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("fonts"));
+        }
+    }
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".local").join("share").join("fonts"))
 }
 
 fn load_first_valid_font(candidates: &[&str]) -> Option<Vec<u8>> {
