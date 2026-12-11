@@ -11,6 +11,7 @@ pub mod theme;
 
 pub use theme::{Color, SyntaxPalette, Theme, UiPalette};
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -86,16 +87,26 @@ impl Config {
     /// Returns the default platform config path (`~/.config/vimrs/config.toml`).
     #[must_use]
     pub fn default_path() -> Option<PathBuf> {
-        let _ = ();
-        todo!("Phase 1 (SYNTAX+CONFIG): implement Config::default_path")
+        #[cfg(windows)]
+        {
+            let appdata = std::env::var_os("APPDATA");
+            let userprofile = std::env::var_os("USERPROFILE");
+            windows_default_path(appdata.as_deref(), userprofile.as_deref())
+        }
+        #[cfg(not(windows))]
+        {
+            let xdg = std::env::var_os("XDG_CONFIG_HOME");
+            let home = std::env::var_os("HOME");
+            unix_default_path(xdg.as_deref(), home.as_deref())
+        }
     }
 
     /// Loads configuration from [`Config::default_path`], falling back to [`Config::default`]
     /// if the file does not exist or cannot be parsed (logging a warning via `tracing`).
     #[must_use]
     pub fn load_default() -> Self {
-        let _ = ();
-        todo!("Phase 1 (SYNTAX+CONFIG): implement Config::load_default")
+        let path = Self::default_path();
+        Self::load_or_default(path.as_deref())
     }
 
     /// Loads configuration from an explicit TOML file `path`.
@@ -104,8 +115,8 @@ impl Config {
     ///
     /// Returns [`ConfigError::Io`] or [`ConfigError::Toml`] if reading or parsing fails.
     pub fn load_from_path(path: &Path) -> Result<Self, ConfigError> {
-        let _ = path;
-        todo!("Phase 1 (SYNTAX+CONFIG): implement Config::load_from_path")
+        let contents = std::fs::read_to_string(path)?;
+        Self::from_toml(&contents)
     }
 
     /// Parses a [`Config`] directly from a TOML string.
@@ -114,7 +125,236 @@ impl Config {
     ///
     /// Returns [`ConfigError::Toml`] if the TOML is malformed.
     pub fn from_toml(toml_str: &str) -> Result<Self, ConfigError> {
-        let _ = toml_str;
-        todo!("Phase 1 (SYNTAX+CONFIG): implement Config::from_toml")
+        Ok(toml::from_str(toml_str)?)
+    }
+
+    fn load_or_default(path: Option<&Path>) -> Self {
+        let Some(path) = path else {
+            return Self::default();
+        };
+        match Self::load_from_path(path) {
+            Ok(config) => config,
+            Err(ConfigError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                Self::default()
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to load vimrs config; falling back to defaults"
+                );
+                Self::default()
+            }
+        }
+    }
+}
+
+#[cfg(any(not(windows), test))]
+fn unix_default_path(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_config_home.filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(xdg).join("vimrs").join("config.toml"));
+    }
+    home.filter(|value| !value.is_empty()).map(|h| {
+        PathBuf::from(h)
+            .join(".config")
+            .join("vimrs")
+            .join("config.toml")
+    })
+}
+
+#[cfg(any(windows, test))]
+fn windows_default_path(appdata: Option<&OsStr>, userprofile: Option<&OsStr>) -> Option<PathBuf> {
+    if let Some(dir) = appdata.filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(dir).join("vimrs").join("config.toml"));
+    }
+    userprofile.filter(|value| !value.is_empty()).map(|h| {
+        PathBuf::from(h)
+            .join(".config")
+            .join("vimrs")
+            .join("config.toml")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_temp_path(name: &str) -> PathBuf {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "vimrs-config-test-{}-{id}-{name}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn unix_default_path_honors_xdg_and_home() {
+        assert_eq!(
+            unix_default_path(
+                Some(OsStr::new("/xdg/cfg")),
+                Some(OsStr::new("/home/alice"))
+            ),
+            Some(PathBuf::from("/xdg/cfg/vimrs/config.toml"))
+        );
+        assert_eq!(
+            unix_default_path(Some(OsStr::new("")), Some(OsStr::new("/home/alice"))),
+            Some(PathBuf::from("/home/alice/.config/vimrs/config.toml"))
+        );
+        assert_eq!(
+            unix_default_path(None, Some(OsStr::new("/home/alice"))),
+            Some(PathBuf::from("/home/alice/.config/vimrs/config.toml"))
+        );
+        assert_eq!(unix_default_path(None, None), None);
+        assert_eq!(
+            unix_default_path(Some(OsStr::new("")), Some(OsStr::new(""))),
+            None
+        );
+    }
+
+    #[test]
+    fn windows_default_path_honors_appdata_and_userprofile() {
+        assert_eq!(
+            windows_default_path(
+                Some(OsStr::new("C:/Users/Alice/AppData/Roaming")),
+                Some(OsStr::new("C:/Users/Alice"))
+            ),
+            Some(PathBuf::from(
+                "C:/Users/Alice/AppData/Roaming/vimrs/config.toml"
+            ))
+        );
+        assert_eq!(
+            windows_default_path(Some(OsStr::new("")), Some(OsStr::new("C:/Users/Alice"))),
+            Some(PathBuf::from("C:/Users/Alice/.config/vimrs/config.toml"))
+        );
+        assert_eq!(
+            windows_default_path(None, Some(OsStr::new("C:/Users/Alice"))),
+            Some(PathBuf::from("C:/Users/Alice/.config/vimrs/config.toml"))
+        );
+        assert_eq!(windows_default_path(None, None), None);
+    }
+
+    #[test]
+    fn default_path_ends_with_vimrs_config_toml_when_present() {
+        if let Some(path) = Config::default_path() {
+            assert!(path.ends_with(Path::new("vimrs").join("config.toml")));
+        }
+    }
+
+    #[test]
+    fn config_from_toml_empty_uses_defaults() {
+        let cfg = Config::from_toml("").unwrap();
+        assert_eq!(cfg, Config::default());
+    }
+
+    #[test]
+    fn config_from_toml_merges_partial_editor_and_theme() {
+        let toml = r##"
+[editor]
+relativenumber = true
+tabstop = 2
+expandtab = false
+font_size = 16.5
+
+[theme]
+name = "custom-dark"
+
+[theme.ui]
+background = "#101214"
+
+[theme.syntax]
+comment = "#667788"
+"##;
+        let cfg = Config::from_toml(toml).unwrap();
+        let default = Config::default();
+
+        assert!(cfg.editor.number);
+        assert!(cfg.editor.relativenumber);
+        assert!(!cfg.editor.wrap);
+        assert_eq!(cfg.editor.tabstop, 2);
+        assert!(!cfg.editor.expandtab);
+        assert_eq!(cfg.editor.scrolloff, default.editor.scrolloff);
+        assert_eq!(cfg.editor.font_family, default.editor.font_family);
+        assert!((cfg.editor.font_size - 16.5).abs() < f32::EPSILON);
+
+        assert_eq!(cfg.theme.name, "custom-dark");
+        assert_eq!(cfg.theme.ui.background, Color::rgb(0x10, 0x12, 0x14));
+        assert_eq!(cfg.theme.ui.foreground, default.theme.ui.foreground);
+        assert_eq!(cfg.theme.syntax.comment, Color::rgb(0x66, 0x77, 0x88));
+        assert_eq!(cfg.theme.syntax.keyword, default.theme.syntax.keyword);
+    }
+
+    #[test]
+    fn config_from_toml_round_trip() {
+        let original = Config::default();
+        let serialized = toml::to_string(&original).unwrap();
+        let parsed = Config::from_toml(&serialized).unwrap();
+        assert_eq!(parsed, original);
+    }
+
+    #[test]
+    fn config_from_toml_rejects_malformed_syntax_and_colors() {
+        assert!(matches!(
+            Config::from_toml("[editor\nnumber = true"),
+            Err(ConfigError::Toml(_))
+        ));
+        assert!(matches!(
+            Config::from_toml("[theme.ui]\nbackground = \"not-hex\""),
+            Err(ConfigError::Toml(_))
+        ));
+    }
+
+    #[test]
+    fn config_load_from_path_reads_valid_file_and_reports_errors() {
+        let valid_path = unique_temp_path("valid.toml");
+        std::fs::write(
+            &valid_path,
+            "[editor]\ntabstop = 8\nwrap = true\n[theme.syntax]\nkeyword = \"#FF00AA\"\n",
+        )
+        .unwrap();
+
+        let loaded = Config::load_from_path(&valid_path).unwrap();
+        assert_eq!(loaded.editor.tabstop, 8);
+        assert!(loaded.editor.wrap);
+        assert_eq!(loaded.theme.syntax.keyword, Color::rgb(0xFF, 0x00, 0xAA));
+        let _ = std::fs::remove_file(&valid_path);
+
+        let missing_path = unique_temp_path("does-not-exist.toml");
+        assert!(matches!(
+            Config::load_from_path(&missing_path),
+            Err(ConfigError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn config_load_or_default_falls_back_gracefully_without_panicking() {
+        assert_eq!(Config::load_or_default(None), Config::default());
+
+        let missing_path = unique_temp_path("missing-default.toml");
+        assert_eq!(
+            Config::load_or_default(Some(&missing_path)),
+            Config::default()
+        );
+
+        let invalid_path = unique_temp_path("invalid-default.toml");
+        std::fs::write(&invalid_path, "this is = [not valid toml").unwrap();
+        assert_eq!(
+            Config::load_or_default(Some(&invalid_path)),
+            Config::default()
+        );
+        let _ = std::fs::remove_file(&invalid_path);
+
+        let valid_path = unique_temp_path("valid-default.toml");
+        std::fs::write(&valid_path, "[editor]\nscrolloff = 7\n").unwrap();
+        let cfg = Config::load_or_default(Some(&valid_path));
+        assert_eq!(cfg.editor.scrolloff, 7);
+        let _ = std::fs::remove_file(&valid_path);
+    }
+
+    #[test]
+    fn config_load_default_never_panics() {
+        let _cfg = Config::load_default();
     }
 }
