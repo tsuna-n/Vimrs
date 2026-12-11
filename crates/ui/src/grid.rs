@@ -2,12 +2,46 @@
 //! syntax-highlighted text, visual selections, search highlights, and modal cursor shapes.
 
 use vimrs::config::Color;
-use vimrs::{Editor, WindowId};
+use vimrs::core::grapheme::{grapheme_display_width, next_grapheme_boundary};
+use vimrs::core::{Buffer, Position, Selection, SelectionKind};
+use vimrs::ex::SearchMatch;
+use vimrs::modal::CursorShape;
+use vimrs::syntax::Span;
+use vimrs::{Editor, Window, WindowId};
+
+/// Left horizontal padding in logical pixels between the gutter divider and text column 0.
+const TEXT_LEFT_PADDING: f32 = 6.0;
+
+/// Minimum bar/underline cursor thickness in logical pixels.
+const CURSOR_THIN_THICKNESS: f32 = 2.0;
 
 /// Converts a toolkit-agnostic [`Color`] to an opaque [`egui::Color32`].
 #[must_use]
 pub const fn to_color32(color: Color) -> egui::Color32 {
     egui::Color32::from_rgb(color.r, color.g, color.b)
+}
+
+/// Snaps a logical pixel coordinate or dimension to the nearest physical pixel boundary
+/// for crisp HiDPI rendering.
+#[must_use]
+pub fn snap_to_pixel(value: f32, pixels_per_point: f32) -> f32 {
+    let ppp = pixels_per_point.max(0.5);
+    (value * ppp).round() / ppp
+}
+
+/// Snaps every edge of `rect` to exact physical pixel boundaries for crisp HiDPI rendering.
+#[must_use]
+pub fn snap_rect_to_pixels(rect: egui::Rect, pixels_per_point: f32) -> egui::Rect {
+    egui::Rect::from_min_max(
+        egui::Pos2::new(
+            snap_to_pixel(rect.min.x, pixels_per_point),
+            snap_to_pixel(rect.min.y, pixels_per_point),
+        ),
+        egui::Pos2::new(
+            snap_to_pixel(rect.max.x, pixels_per_point),
+            snap_to_pixel(rect.max.y, pixels_per_point),
+        ),
+    )
 }
 
 /// Measured cell metrics for the configured monospace font.
@@ -17,6 +51,665 @@ pub struct GridMetrics {
     pub cell_width: f32,
     /// Logical pixel height of a single text row.
     pub cell_height: f32,
+}
+
+impl GridMetrics {
+    /// Measures monospace cell width and row height using `ctx.fonts(...)` with HiDPI
+    /// pixel snapping on row height and generous clearance for Thai combining tone marks.
+    #[must_use]
+    pub fn measure(ctx: &egui::Context, font_size: f32) -> Self {
+        let size = font_size.max(6.0);
+        let font_id = egui::FontId::monospace(size);
+        let ppp = ctx.pixels_per_point().max(1.0);
+
+        let (raw_width, raw_height) = ctx.fonts(|fonts| {
+            let w = fonts.glyph_width(&font_id, 'M');
+            let h = fonts.row_height(&font_id);
+            (w, h)
+        });
+
+        let cell_width = if raw_width.is_finite() && raw_width > 0.0 {
+            raw_width
+        } else {
+            size * 0.6
+        };
+
+        // Leave vertical headroom for stacked Thai above-vowels/tone marks (e.g. `ก้`, `ผู้`, `น้ำ`).
+        let base_height = if raw_height.is_finite() && raw_height > 0.0 {
+            raw_height.max(size * 1.35)
+        } else {
+            size * 1.35
+        };
+        let cell_height = snap_to_pixel(base_height, ppp).max(1.0 / ppp);
+
+        Self {
+            cell_width,
+            cell_height,
+        }
+    }
+}
+
+/// Computed screen geometry for an editor window's gutter and text viewport.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowLayout {
+    /// Full bounding rectangle of the window pane.
+    pub window_rect: egui::Rect,
+    /// Line-number gutter rectangle (zero width when both `number` and `relativenumber` are off).
+    pub gutter_rect: egui::Rect,
+    /// Editable monospace text area rectangle.
+    pub text_rect: egui::Rect,
+    /// Number of visible text rows that fit vertically inside `text_rect`.
+    pub visible_rows: usize,
+    /// Number of visible monospace columns that fit horizontally inside `text_rect`.
+    pub visible_cols: usize,
+    /// Width of the line-number gutter in monospace cells (`0` when disabled).
+    pub gutter_cols: usize,
+}
+
+impl WindowLayout {
+    /// Computes gutter and text viewport rectangles and cell counts for `rect`.
+    #[must_use]
+    pub fn compute(
+        rect: egui::Rect,
+        total_lines: usize,
+        number: bool,
+        relativenumber: bool,
+        metrics: GridMetrics,
+        pixels_per_point: f32,
+    ) -> Self {
+        let g_cols = gutter_cols(total_lines, number, relativenumber);
+        let gutter_width = if g_cols > 0 {
+            snap_to_pixel(g_cols as f32 * metrics.cell_width, pixels_per_point)
+                .min(rect.width().max(0.0))
+        } else {
+            0.0
+        };
+
+        let gutter_max_x = (rect.min.x + gutter_width).min(rect.max.x);
+        let gutter_rect =
+            egui::Rect::from_min_max(rect.min, egui::Pos2::new(gutter_max_x, rect.max.y));
+
+        let text_min_x = (gutter_max_x + TEXT_LEFT_PADDING).min(rect.max.x);
+        let text_rect = egui::Rect::from_min_max(egui::Pos2::new(text_min_x, rect.min.y), rect.max);
+
+        let visible_rows = if metrics.cell_height > 0.0 && text_rect.height() > 0.0 {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let rows = (text_rect.height() / metrics.cell_height).floor() as usize;
+            rows.max(1)
+        } else {
+            1
+        };
+
+        let visible_cols = if metrics.cell_width > 0.0 && text_rect.width() > 0.0 {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let cols = (text_rect.width() / metrics.cell_width).floor() as usize;
+            cols.max(1)
+        } else {
+            1
+        };
+
+        Self {
+            window_rect: rect,
+            gutter_rect,
+            text_rect,
+            visible_rows,
+            visible_cols,
+            gutter_cols: g_cols,
+        }
+    }
+
+    /// Maps a screen pointer position inside `window_rect` to a 0-based `(screen_row, screen_col)`
+    /// cell coordinate within `text_rect`. Clicking in the gutter maps to column `0`.
+    #[must_use]
+    pub fn screen_cell_at(&self, pos: egui::Pos2, metrics: GridMetrics) -> Option<(usize, usize)> {
+        if !self.window_rect.contains(pos) {
+            return None;
+        }
+        let rel_y = (pos.y - self.text_rect.min.y).max(0.0);
+        let rel_x = (pos.x - self.text_rect.min.x).max(0.0);
+
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let row = if metrics.cell_height > 0.0 {
+            (rel_y / metrics.cell_height).floor() as usize
+        } else {
+            0
+        };
+
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let col = if metrics.cell_width > 0.0 {
+            (rel_x / metrics.cell_width).floor() as usize
+        } else {
+            0
+        };
+
+        Some((
+            row.min(self.visible_rows.saturating_sub(1)),
+            col.min(self.visible_cols.saturating_sub(1)),
+        ))
+    }
+}
+
+/// Computes the number of decimal digits required to display `n` (at least 1).
+#[must_use]
+pub const fn decimal_digits(mut n: usize) -> usize {
+    if n == 0 {
+        return 1;
+    }
+    let mut digits = 0;
+    while n > 0 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+/// Computes dynamic gutter width in monospace columns from `total_lines`, or `0` when
+/// both `number` and `relativenumber` are disabled.
+#[must_use]
+pub fn gutter_cols(total_lines: usize, number: bool, relativenumber: bool) -> usize {
+    if !number && !relativenumber {
+        return 0;
+    }
+    // At least 3 digits so line counts 1..999 don't cause jitter, plus 1 left and 1 right pad cell.
+    let digits = decimal_digits(total_lines.max(1)).max(3);
+    digits + 2
+}
+
+/// Computes the line number value to display in the gutter for 0-based `line_idx` relative to
+/// `cursor_line`, returning `Some((display_number, is_current_line))` or `None` if hidden.
+///
+/// - `number && !relativenumber`: absolute 1-based line numbers.
+/// - `!number && relativenumber`: `0` on cursor line, relative distance elsewhere.
+/// - `number && relativenumber` (hybrid): absolute 1-based on cursor line, relative elsewhere.
+#[must_use]
+pub const fn format_line_number(
+    line_idx: usize,
+    cursor_line: usize,
+    number: bool,
+    relativenumber: bool,
+) -> Option<(usize, bool)> {
+    let is_current = line_idx == cursor_line;
+    match (number, relativenumber) {
+        (false, false) => None,
+        (true, false) => Some((line_idx + 1, is_current)),
+        (false, true) => {
+            let value = if is_current {
+                0
+            } else {
+                line_idx.abs_diff(cursor_line)
+            };
+            Some((value, is_current))
+        }
+        (true, true) => {
+            let value = if is_current {
+                line_idx + 1
+            } else {
+                line_idx.abs_diff(cursor_line)
+            };
+            Some((value, is_current))
+        }
+    }
+}
+
+/// Maps a clicked screen cell `(screen_row, screen_col)` in `window` to a clamped buffer [`Position`].
+#[must_use]
+pub fn buffer_pos_at_screen_cell(
+    buffer: &Buffer,
+    window: &Window,
+    layout: WindowLayout,
+    cell: (usize, usize),
+    config: &vimrs::config::EditorConfig,
+    allow_eol: bool,
+) -> Position {
+    let (screen_row, screen_col) = cell;
+    let total_lines = buffer.len_lines().max(1);
+    let ts = config.tabstop.max(1);
+
+    if !config.wrap {
+        let target_line = (window.scroll_line + screen_row).min(total_lines.saturating_sub(1));
+        let target_vcol = window.scroll_col.saturating_add(screen_col);
+        return buffer.pos_from_visual_col(target_line, target_vcol, ts, allow_eol);
+    }
+
+    // Soft-wrapped mode: walk visible buffer lines starting at `scroll_line` to find which
+    // `(line_idx, wrapped_subrow)` corresponds to `screen_row`.
+    let wrap_cols = layout.visible_cols.max(1);
+    let mut current_vrow = 0usize;
+    let max_lines = (window.scroll_line + layout.visible_rows).min(total_lines);
+
+    for line_idx in window.scroll_line..max_lines {
+        let line_text = buffer.line_text(line_idx).unwrap_or_default();
+        let cells = collect_line_cells(&line_text, ts, None);
+        let wrapped = wrap_line_cells(&cells, wrap_cols);
+        let row_count = wrapped.len().max(1);
+
+        if screen_row < current_vrow + row_count {
+            let subrow = screen_row - current_vrow;
+            if let Some(sub_cells) = wrapped.get(subrow) {
+                // Find the grapheme covering `screen_col` on this sub-row.
+                for cell in sub_cells {
+                    let cell_end = cell.row_col + cell.width.max(1);
+                    if screen_col < cell_end {
+                        return buffer
+                            .clamp_position(Position::new(line_idx, cell.grapheme_idx), allow_eol);
+                    }
+                }
+                if let Some(last) = sub_cells.last() {
+                    let target_col = if allow_eol {
+                        last.grapheme_idx + 1
+                    } else {
+                        last.grapheme_idx
+                    };
+                    return buffer.clamp_position(Position::new(line_idx, target_col), allow_eol);
+                }
+            }
+            return buffer.clamp_position(Position::new(line_idx, 0), allow_eol);
+        }
+        current_vrow += row_count;
+    }
+
+    let last_line = total_lines.saturating_sub(1);
+    buffer.clamp_position(Position::new(last_line, usize::MAX), allow_eol)
+}
+
+/// A single positioned grapheme cell on a logical buffer line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GraphemeCell<'a> {
+    grapheme_idx: usize,
+    text: &'a str,
+    visual_col: usize,
+    width: usize,
+    is_tab: bool,
+}
+
+/// A grapheme cell positioned within a single visual screen row (wrapped or unwrapped).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VisualCell<'a> {
+    grapheme_idx: usize,
+    text: &'a str,
+    /// 0-based display column relative to the left edge of `text_rect`.
+    row_col: usize,
+    /// Visual cell width occupied on screen.
+    width: usize,
+    /// Original 0-based visual column on the logical buffer line.
+    logical_vcol: usize,
+    is_tab: bool,
+}
+
+/// Line-local visual selection descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineSelection {
+    None,
+    FullLine,
+    GraphemeRange {
+        start_col: usize,
+        end_col_inclusive: Option<usize>,
+        include_eol: bool,
+    },
+    VisualColRange {
+        start_vcol: usize,
+        end_vcol_inclusive: usize,
+    },
+}
+
+impl LineSelection {
+    fn from_selection(
+        line_idx: usize,
+        selection: Selection,
+        block_vcol_bounds: Option<(usize, usize)>,
+    ) -> Self {
+        let norm = selection.normalized_range();
+        match selection.kind {
+            SelectionKind::Line => {
+                if line_idx >= norm.start.line && line_idx <= norm.end.line {
+                    Self::FullLine
+                } else {
+                    Self::None
+                }
+            }
+            SelectionKind::Char => {
+                if line_idx < norm.start.line || line_idx > norm.end.line {
+                    Self::None
+                } else if norm.start.line == norm.end.line {
+                    Self::GraphemeRange {
+                        start_col: norm.start.col_grapheme,
+                        end_col_inclusive: Some(norm.end.col_grapheme),
+                        include_eol: false,
+                    }
+                } else if line_idx == norm.start.line {
+                    Self::GraphemeRange {
+                        start_col: norm.start.col_grapheme,
+                        end_col_inclusive: None,
+                        include_eol: true,
+                    }
+                } else if line_idx == norm.end.line {
+                    Self::GraphemeRange {
+                        start_col: 0,
+                        end_col_inclusive: Some(norm.end.col_grapheme),
+                        include_eol: false,
+                    }
+                } else {
+                    Self::GraphemeRange {
+                        start_col: 0,
+                        end_col_inclusive: None,
+                        include_eol: true,
+                    }
+                }
+            }
+            SelectionKind::Block => {
+                let min_line = selection.anchor.line.min(selection.head.line);
+                let max_line = selection.anchor.line.max(selection.head.line);
+                if line_idx < min_line || line_idx > max_line {
+                    Self::None
+                } else {
+                    let (start_vcol, end_vcol_inclusive) = block_vcol_bounds.unwrap_or_else(|| {
+                        (
+                            selection
+                                .anchor
+                                .col_grapheme
+                                .min(selection.head.col_grapheme),
+                            selection
+                                .anchor
+                                .col_grapheme
+                                .max(selection.head.col_grapheme),
+                        )
+                    });
+                    Self::VisualColRange {
+                        start_vcol,
+                        end_vcol_inclusive,
+                    }
+                }
+            }
+        }
+    }
+
+    const fn contains_cell(self, grapheme_idx: usize, logical_vcol: usize, width: usize) -> bool {
+        match self {
+            Self::None => false,
+            Self::FullLine => true,
+            Self::GraphemeRange {
+                start_col,
+                end_col_inclusive,
+                ..
+            } => {
+                if grapheme_idx < start_col {
+                    return false;
+                }
+                match end_col_inclusive {
+                    Some(end) => grapheme_idx <= end,
+                    None => true,
+                }
+            }
+            Self::VisualColRange {
+                start_vcol,
+                end_vcol_inclusive,
+            } => {
+                let effective_w = if width == 0 { 1 } else { width };
+                let cell_end = logical_vcol + effective_w;
+                logical_vcol <= end_vcol_inclusive && cell_end > start_vcol
+            }
+        }
+    }
+}
+
+/// Splits a logical line into grapheme cells with expanded tabs and display widths.
+fn collect_line_cells(
+    line: &str,
+    tabstop: usize,
+    max_visual_col: Option<usize>,
+) -> Vec<GraphemeCell<'_>> {
+    let ts = tabstop.max(1);
+    let mut cells = Vec::new();
+    let mut byte_idx = 0usize;
+    let mut grapheme_idx = 0usize;
+    let mut vcol = 0usize;
+
+    while byte_idx < line.len() {
+        if let Some(limit) = max_visual_col {
+            if vcol >= limit {
+                break;
+            }
+        }
+
+        let next_idx = next_grapheme_boundary(line, byte_idx);
+        if next_idx <= byte_idx || next_idx > line.len() {
+            break;
+        }
+        let g = &line[byte_idx..next_idx];
+        let is_tab = g == "\t";
+        let width = if is_tab {
+            ts - (vcol % ts)
+        } else {
+            grapheme_display_width(g)
+        };
+
+        cells.push(GraphemeCell {
+            grapheme_idx,
+            text: g,
+            visual_col: vcol,
+            width,
+            is_tab,
+        });
+
+        vcol = vcol.saturating_add(width);
+        grapheme_idx += 1;
+        byte_idx = next_idx;
+    }
+
+    cells
+}
+
+/// Wraps a logical line's grapheme cells across visual rows of width `wrap_cols`,
+/// never splitting a wide (width-2) grapheme across a row boundary.
+fn wrap_line_cells<'a>(cells: &[GraphemeCell<'a>], wrap_cols: usize) -> Vec<Vec<VisualCell<'a>>> {
+    let max_cols = wrap_cols.max(1);
+    let mut rows: Vec<Vec<VisualCell<'a>>> = vec![Vec::new()];
+    let mut row_col = 0usize;
+
+    for cell in cells {
+        let cell_w = cell.width;
+        if row_col > 0 && row_col + cell_w > max_cols {
+            rows.push(Vec::new());
+            row_col = 0;
+        }
+        if let Some(current_row) = rows.last_mut() {
+            current_row.push(VisualCell {
+                grapheme_idx: cell.grapheme_idx,
+                text: cell.text,
+                row_col,
+                width: cell_w,
+                logical_vcol: cell.visual_col,
+                is_tab: cell.is_tab,
+            });
+        }
+        row_col += cell_w;
+        if row_col >= max_cols {
+            // Note: do not eagerly push an empty trailing row unless another cell follows.
+        }
+    }
+
+    rows
+}
+
+/// Clips a non-wrapped logical line's grapheme cells to `[scroll_col .. scroll_col + visible_cols)`.
+fn slice_unwrapped_cells<'a>(
+    cells: &[GraphemeCell<'a>],
+    scroll_col: usize,
+    visible_cols: usize,
+) -> Vec<VisualCell<'a>> {
+    let end_col = scroll_col.saturating_add(visible_cols);
+    let mut row = Vec::new();
+    for cell in cells {
+        let cell_end = cell.visual_col + cell.width.max(1);
+        if cell_end <= scroll_col {
+            continue;
+        }
+        if cell.visual_col >= end_col {
+            break;
+        }
+        if cell.visual_col < scroll_col {
+            // Wide glyph or tab straddles the left horizontal scroll edge; show remaining cells as blank/clipped.
+            let remaining = cell_end.saturating_sub(scroll_col);
+            row.push(VisualCell {
+                grapheme_idx: cell.grapheme_idx,
+                text: if cell.is_tab { "\t" } else { " " },
+                row_col: 0,
+                width: remaining,
+                logical_vcol: cell.visual_col,
+                is_tab: true,
+            });
+            continue;
+        }
+        row.push(VisualCell {
+            grapheme_idx: cell.grapheme_idx,
+            text: cell.text,
+            row_col: cell.visual_col - scroll_col,
+            width: cell.width,
+            logical_vcol: cell.visual_col,
+            is_tab: cell.is_tab,
+        });
+    }
+    row
+}
+
+/// Projects half-open [`Span`]s into per-visible-line `(start_col, end_col, color)` buckets.
+fn bucket_syntax_spans(
+    spans: &[Span],
+    start_line: usize,
+    visible_rows: usize,
+    color_fn: impl Fn(vimrs::syntax::HighlightGroup) -> egui::Color32,
+) -> Vec<Vec<(usize, usize, egui::Color32)>> {
+    let mut buckets: Vec<Vec<(usize, usize, egui::Color32)>> = vec![Vec::new(); visible_rows];
+    if visible_rows == 0 {
+        return buckets;
+    }
+    let end_line_excl = start_line.saturating_add(visible_rows);
+
+    for span in spans {
+        let norm = span.range.normalized();
+        if norm.is_empty() {
+            continue;
+        }
+        let color = color_fn(span.group);
+        let first = norm.start.line.max(start_line);
+        let last = norm.end.line.min(end_line_excl.saturating_sub(1));
+        if first > last {
+            continue;
+        }
+        for line_idx in first..=last {
+            if line_idx == norm.end.line && norm.end.col_grapheme == 0 {
+                continue;
+            }
+            let col_start = if line_idx == norm.start.line {
+                norm.start.col_grapheme
+            } else {
+                0
+            };
+            let col_end = if line_idx == norm.end.line {
+                norm.end.col_grapheme
+            } else {
+                usize::MAX
+            };
+            if col_start < col_end {
+                if let Some(bucket) = buckets.get_mut(line_idx - start_line) {
+                    bucket.push((col_start, col_end, color));
+                }
+            }
+        }
+    }
+
+    buckets
+}
+
+/// Projects half-open [`SearchMatch`]es into per-visible-line `(start_col, end_col)` buckets.
+fn bucket_search_matches(
+    matches: &[SearchMatch],
+    start_line: usize,
+    visible_rows: usize,
+) -> Vec<Vec<(usize, usize)>> {
+    let mut buckets: Vec<Vec<(usize, usize)>> = vec![Vec::new(); visible_rows];
+    if visible_rows == 0 {
+        return buckets;
+    }
+    let end_line_excl = start_line.saturating_add(visible_rows);
+
+    for m in matches {
+        let norm = m.range.normalized();
+        if norm.is_empty() {
+            continue;
+        }
+        let first = norm.start.line.max(start_line);
+        let last = norm.end.line.min(end_line_excl.saturating_sub(1));
+        if first > last {
+            continue;
+        }
+        for line_idx in first..=last {
+            if line_idx == norm.end.line && norm.end.col_grapheme == 0 {
+                continue;
+            }
+            let col_start = if line_idx == norm.start.line {
+                norm.start.col_grapheme
+            } else {
+                0
+            };
+            let col_end = if line_idx == norm.end.line {
+                norm.end.col_grapheme
+            } else {
+                usize::MAX
+            };
+            if col_start < col_end {
+                if let Some(bucket) = buckets.get_mut(line_idx - start_line) {
+                    bucket.push((col_start, col_end));
+                }
+            }
+        }
+    }
+
+    buckets
+}
+
+fn syntax_color_at(
+    spans: &[(usize, usize, egui::Color32)],
+    grapheme_idx: usize,
+    default_fg: egui::Color32,
+) -> egui::Color32 {
+    let mut color = default_fg;
+    for &(start, end, span_color) in spans {
+        if grapheme_idx >= start && grapheme_idx < end {
+            color = span_color;
+        }
+    }
+    color
+}
+
+fn is_in_search_match(matches: &[(usize, usize)], grapheme_idx: usize) -> bool {
+    matches
+        .iter()
+        .any(|&(start, end)| grapheme_idx >= start && grapheme_idx < end)
+}
+
+/// Computes the exact cursor geometry rectangle for a given [`CursorShape`] within `cell_rect`.
+#[must_use]
+pub fn cursor_rect_for_shape(
+    cell_rect: egui::Rect,
+    shape: CursorShape,
+    pixels_per_point: f32,
+) -> egui::Rect {
+    let ppp = pixels_per_point.max(0.5);
+    let thin = CURSOR_THIN_THICKNESS.max(1.0 / ppp);
+    match shape {
+        CursorShape::Block => cell_rect,
+        CursorShape::Bar => {
+            egui::Rect::from_min_size(cell_rect.min, egui::Vec2::new(thin, cell_rect.height()))
+        }
+        CursorShape::Underline => egui::Rect::from_min_max(
+            egui::Pos2::new(
+                cell_rect.min.x,
+                (cell_rect.max.y - thin).max(cell_rect.min.y),
+            ),
+            cell_rect.max,
+        ),
+    }
 }
 
 /// Paints a single editor [`vimrs::Window`] inside `rect` using custom `egui::Painter` primitives.
@@ -30,6 +723,756 @@ pub fn paint_window(
     is_active: bool,
     metrics: GridMetrics,
 ) {
-    let _ = (painter, rect, editor, window_id, is_active, metrics);
-    todo!("Phase 1 (UI): implement grid::paint_window")
+    let _ = paint_window_and_cursor_rect(painter, rect, editor, window_id, is_active, metrics);
+}
+
+/// Paints a single editor [`vimrs::Window`] inside `rect` and returns the screen rectangle of
+/// its cursor cell (if currently visible), which callers can forward to OS IME positioning.
+#[must_use]
+pub fn paint_window_and_cursor_rect(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    editor: &mut Editor,
+    window_id: WindowId,
+    is_active: bool,
+    metrics: GridMetrics,
+) -> Option<egui::Rect> {
+    let painter = painter.with_clip_rect(rect);
+    let ppp = painter.pixels_per_point().max(1.0);
+
+    // Fetch mutable-borrow syntax highlights first, then snapshot immutable rendering state.
+    let spans = editor.highlights_for_window(window_id);
+    let search_matches = editor.search_matches_for_window(window_id);
+    let selection = if is_active {
+        editor.visual_selection()
+    } else {
+        None
+    };
+
+    let mode = editor.mode();
+    let cursor_shape = mode.cursor_shape();
+    let config = editor.config().editor.clone();
+    let theme = editor.theme().clone();
+    let ui_colors = theme.ui;
+
+    let window = editor.windows().iter().find(|w| w.id == window_id)?.clone();
+
+    let buffer = editor.buffer(window.buffer_id)?;
+    let total_lines = buffer.len_lines().max(1);
+    let tabstop = config.tabstop.max(1);
+    let font_size = config.font_size.max(6.0);
+    let font_id = egui::FontId::monospace(font_size);
+
+    let layout = WindowLayout::compute(
+        rect,
+        total_lines,
+        config.number,
+        config.relativenumber,
+        metrics,
+        ppp,
+    );
+
+    // 1. Background and gutter fills.
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::ZERO,
+        to_color32(ui_colors.background),
+    );
+    if layout.gutter_cols > 0 {
+        painter.rect_filled(
+            layout.gutter_rect,
+            egui::CornerRadius::ZERO,
+            to_color32(ui_colors.gutter_bg),
+        );
+        let sep_x = snap_to_pixel(layout.gutter_rect.max.x, ppp);
+        painter.vline(
+            sep_x,
+            rect.y_range(),
+            egui::Stroke::new(1.0_f32 / ppp, to_color32(ui_colors.split_border)),
+        );
+    }
+
+    // Precompute block-selection visual column bounds once per frame if in Visual Block mode.
+    let block_vcol_bounds = selection.and_then(|sel| {
+        if sel.kind == SelectionKind::Block {
+            let a = buffer.visual_col(sel.anchor, tabstop);
+            let h = buffer.visual_col(sel.head, tabstop);
+            Some((a.min(h), a.max(h)))
+        } else {
+            None
+        }
+    });
+
+    let start_line = window.scroll_line;
+    let span_buckets = bucket_syntax_spans(&spans, start_line, layout.visible_rows, |group| {
+        to_color32(editor.color_for_highlight(group))
+    });
+    let match_buckets = bucket_search_matches(&search_matches, start_line, layout.visible_rows);
+
+    let default_fg = to_color32(ui_colors.foreground);
+    let current_line_bg = to_color32(ui_colors.current_line_bg);
+    let gutter_fg = to_color32(ui_colors.gutter_fg);
+    let gutter_active_fg = to_color32(ui_colors.gutter_active_fg);
+    let selection_bg = to_color32(ui_colors.selection_bg);
+    let search_match_bg = to_color32(ui_colors.search_match_bg);
+    let search_match_fg = to_color32(ui_colors.search_match_fg);
+    let cursor_bg = to_color32(ui_colors.cursor_bg);
+    let cursor_fg = to_color32(ui_colors.cursor_fg);
+
+    let text_origin_x = snap_to_pixel(layout.text_rect.min.x, ppp);
+    let text_origin_y = snap_to_pixel(layout.text_rect.min.y, ppp);
+    let gutter_right_x = snap_to_pixel(layout.gutter_rect.max.x - metrics.cell_width * 0.75, ppp);
+
+    let mut rendered_cursor_rect: Option<egui::Rect> = None;
+    let mut visual_row = 0usize;
+    let mut line_idx = start_line;
+
+    while visual_row < layout.visible_rows && line_idx < total_lines {
+        let bucket_idx = line_idx - start_line;
+        let line_spans = span_buckets.get(bucket_idx).map_or(&[][..], Vec::as_slice);
+        let line_matches = match_buckets.get(bucket_idx).map_or(&[][..], Vec::as_slice);
+
+        let line_text = buffer.line_text(line_idx).unwrap_or_default();
+        let max_vcol = if config.wrap {
+            None
+        } else {
+            Some(window.scroll_col.saturating_add(layout.visible_cols + 4))
+        };
+        let cells = collect_line_cells(&line_text, tabstop, max_vcol);
+        let is_cursor_line = line_idx == window.cursor.pos.line;
+        let line_sel = selection.map_or(LineSelection::None, |sel| {
+            LineSelection::from_selection(line_idx, sel, block_vcol_bounds)
+        });
+
+        let visual_rows_for_line: Vec<Vec<VisualCell<'_>>> = if config.wrap {
+            wrap_line_cells(&cells, layout.visible_cols)
+        } else {
+            vec![slice_unwrapped_cells(
+                &cells,
+                window.scroll_col,
+                layout.visible_cols,
+            )]
+        };
+
+        let last_subrow_idx = visual_rows_for_line.len().saturating_sub(1);
+        let mut cursor_painted_on_line = false;
+
+        for (subrow_idx, row_cells) in visual_rows_for_line.iter().enumerate() {
+            if visual_row >= layout.visible_rows {
+                break;
+            }
+
+            let row_y = snap_to_pixel(text_origin_y + visual_row as f32 * metrics.cell_height, ppp);
+            let row_center_y = row_y + metrics.cell_height * 0.5;
+            let row_rect = snap_rect_to_pixels(
+                egui::Rect::from_min_size(
+                    egui::Pos2::new(layout.text_rect.min.x, row_y),
+                    egui::Vec2::new(layout.text_rect.width(), metrics.cell_height),
+                ),
+                ppp,
+            );
+
+            // 2. Current line highlight on active window.
+            if is_active && is_cursor_line {
+                painter.rect_filled(row_rect, egui::CornerRadius::ZERO, current_line_bg);
+            }
+
+            // 3. Gutter line number (shown on the first visual sub-row of the logical line).
+            if subrow_idx == 0 && layout.gutter_cols > 0 {
+                if let Some((num, is_curr)) = format_line_number(
+                    line_idx,
+                    window.cursor.pos.line,
+                    config.number,
+                    config.relativenumber,
+                ) {
+                    let num_color = if is_active && is_curr {
+                        gutter_active_fg
+                    } else {
+                        gutter_fg
+                    };
+                    painter.text(
+                        egui::Pos2::new(gutter_right_x, row_center_y),
+                        egui::Align2::RIGHT_CENTER,
+                        num.to_string(),
+                        font_id.clone(),
+                        num_color,
+                    );
+                }
+            }
+
+            // 4. Visual selection & search match background highlights.
+            if line_sel == LineSelection::FullLine {
+                painter.rect_filled(row_rect, egui::CornerRadius::ZERO, selection_bg);
+            }
+
+            let mut row_end_col = 0usize;
+            let mut active_block_cursor_cell: Option<(&VisualCell<'_>, egui::Rect)> = None;
+            let mut cursor_rect_on_row: Option<egui::Rect> = None;
+
+            for cell in row_cells {
+                let cell_w = cell.width.max(1);
+                row_end_col = row_end_col.max(cell.row_col + cell_w);
+
+                let cell_x = text_origin_x + cell.row_col as f32 * metrics.cell_width;
+                let cell_rect = snap_rect_to_pixels(
+                    egui::Rect::from_min_size(
+                        egui::Pos2::new(cell_x, row_y),
+                        egui::Vec2::new(cell_w as f32 * metrics.cell_width, metrics.cell_height),
+                    ),
+                    ppp,
+                );
+
+                if line_sel != LineSelection::None
+                    && line_sel != LineSelection::FullLine
+                    && line_sel.contains_cell(cell.grapheme_idx, cell.logical_vcol, cell_w)
+                {
+                    painter.rect_filled(cell_rect, egui::CornerRadius::ZERO, selection_bg);
+                }
+
+                if is_in_search_match(line_matches, cell.grapheme_idx) {
+                    painter.rect_filled(cell_rect, egui::CornerRadius::ZERO, search_match_bg);
+                }
+
+                if is_cursor_line && cell.grapheme_idx == window.cursor.pos.col_grapheme {
+                    cursor_painted_on_line = true;
+                    let cur_w = if cell.is_tab { 1 } else { cell_w };
+                    let cur_cell_rect = snap_rect_to_pixels(
+                        egui::Rect::from_min_size(
+                            egui::Pos2::new(cell_x, row_y),
+                            egui::Vec2::new(cur_w as f32 * metrics.cell_width, metrics.cell_height),
+                        ),
+                        ppp,
+                    );
+                    if is_active && cursor_shape == CursorShape::Block {
+                        active_block_cursor_cell = Some((cell, cur_cell_rect));
+                    }
+                    cursor_rect_on_row = Some(cur_cell_rect);
+                    rendered_cursor_rect = Some(cur_cell_rect);
+                }
+            }
+
+            // Highlight EOL cell for multi-line Char visual selections (so empty/short lines show selection).
+            if subrow_idx == last_subrow_idx {
+                if let LineSelection::GraphemeRange {
+                    include_eol: true, ..
+                } = line_sel
+                {
+                    if row_end_col < layout.visible_cols {
+                        let eol_x = text_origin_x + row_end_col as f32 * metrics.cell_width;
+                        let eol_rect = snap_rect_to_pixels(
+                            egui::Rect::from_min_size(
+                                egui::Pos2::new(eol_x, row_y),
+                                egui::Vec2::new(metrics.cell_width, metrics.cell_height),
+                            ),
+                            ppp,
+                        );
+                        painter.rect_filled(eol_rect, egui::CornerRadius::ZERO, selection_bg);
+                    }
+                }
+            }
+
+            // 5. Text glyphs: batch contiguous single-width ASCII runs with the same color,
+            //    and place non-ASCII graphemes (Thai combining clusters, CJK, emoji) at their
+            //    exact grid cell coordinate to prevent column drift.
+            let mut ascii_run = String::new();
+            let mut run_start_col = 0usize;
+            let mut run_next_col = 0usize;
+            let mut run_color = default_fg;
+
+            let flush_run = |run: &mut String, start_col: usize, color: egui::Color32| {
+                if run.is_empty() {
+                    return;
+                }
+                let x = text_origin_x + start_col as f32 * metrics.cell_width;
+                painter.text(
+                    egui::Pos2::new(x, row_center_y),
+                    egui::Align2::LEFT_CENTER,
+                    run.as_str(),
+                    font_id.clone(),
+                    color,
+                );
+                run.clear();
+            };
+
+            for cell in row_cells {
+                let is_under_block_cursor = active_block_cursor_cell
+                    .is_some_and(|(cur, _)| cur.grapheme_idx == cell.grapheme_idx);
+                if cell.is_tab || is_under_block_cursor {
+                    flush_run(&mut ascii_run, run_start_col, run_color);
+                    continue;
+                }
+
+                let fg = if is_in_search_match(line_matches, cell.grapheme_idx) {
+                    search_match_fg
+                } else {
+                    syntax_color_at(line_spans, cell.grapheme_idx, default_fg)
+                };
+
+                let is_single_ascii = cell.width == 1
+                    && cell.text.len() == 1
+                    && cell.text.as_bytes()[0].is_ascii_graphic();
+
+                if is_single_ascii {
+                    if ascii_run.is_empty() {
+                        run_start_col = cell.row_col;
+                        run_next_col = cell.row_col + 1;
+                        run_color = fg;
+                        ascii_run.push_str(cell.text);
+                    } else if fg == run_color && cell.row_col == run_next_col {
+                        ascii_run.push_str(cell.text);
+                        run_next_col += 1;
+                    } else {
+                        flush_run(&mut ascii_run, run_start_col, run_color);
+                        run_start_col = cell.row_col;
+                        run_next_col = cell.row_col + 1;
+                        run_color = fg;
+                        ascii_run.push_str(cell.text);
+                    }
+                } else {
+                    flush_run(&mut ascii_run, run_start_col, run_color);
+                    if cell.text != " " {
+                        let x = text_origin_x + cell.row_col as f32 * metrics.cell_width;
+                        painter.text(
+                            egui::Pos2::new(x, row_center_y),
+                            egui::Align2::LEFT_CENTER,
+                            cell.text,
+                            font_id.clone(),
+                            fg,
+                        );
+                    }
+                }
+            }
+            flush_run(&mut ascii_run, run_start_col, run_color);
+
+            // 6. Cursor on a cell inside this visual sub-row.
+            if let Some((cur_cell, cur_rect)) = active_block_cursor_cell {
+                painter.rect_filled(cur_rect, egui::CornerRadius::ZERO, cursor_bg);
+                if !cur_cell.is_tab && cur_cell.text != " " {
+                    painter.text(
+                        egui::Pos2::new(cur_rect.min.x, row_center_y),
+                        egui::Align2::LEFT_CENTER,
+                        cur_cell.text,
+                        font_id.clone(),
+                        cursor_fg,
+                    );
+                }
+            } else if let Some(cur_rect) = cursor_rect_on_row {
+                paint_non_block_or_inactive_cursor(
+                    &painter,
+                    cur_rect,
+                    is_active,
+                    cursor_shape,
+                    cursor_bg,
+                    gutter_fg,
+                    ppp,
+                );
+            }
+
+            // Handle EOL / empty-line cursor on the final visual sub-row of `cursor_line`.
+            // Guard `col_grapheme >= cells.len()` so a cursor scrolled off-screen to the left
+            // is never mistakenly drawn at end-of-line.
+            if is_cursor_line
+                && !cursor_painted_on_line
+                && subrow_idx == last_subrow_idx
+                && window.cursor.pos.col_grapheme >= cells.len()
+            {
+                let line_end_vcol = cells.last().map_or(0, |c| c.visual_col + c.width.max(1));
+                let was_truncated = max_vcol.is_some_and(|limit| line_end_vcol >= limit);
+                let eol_screen_col = if was_truncated {
+                    None
+                } else if config.wrap {
+                    Some(row_end_col.min(layout.visible_cols.saturating_sub(1)))
+                } else if line_end_vcol >= window.scroll_col
+                    && line_end_vcol < window.scroll_col.saturating_add(layout.visible_cols)
+                {
+                    Some(line_end_vcol - window.scroll_col)
+                } else {
+                    None
+                };
+
+                if let Some(col) = eol_screen_col {
+                    let cur_x = text_origin_x + col as f32 * metrics.cell_width;
+                    let cur_rect = snap_rect_to_pixels(
+                        egui::Rect::from_min_size(
+                            egui::Pos2::new(cur_x, row_y),
+                            egui::Vec2::new(metrics.cell_width, metrics.cell_height),
+                        ),
+                        ppp,
+                    );
+                    rendered_cursor_rect = Some(cur_rect);
+                    if is_active && cursor_shape == CursorShape::Block {
+                        painter.rect_filled(cur_rect, egui::CornerRadius::ZERO, cursor_bg);
+                    } else {
+                        paint_non_block_or_inactive_cursor(
+                            &painter,
+                            cur_rect,
+                            is_active,
+                            cursor_shape,
+                            cursor_bg,
+                            gutter_fg,
+                            ppp,
+                        );
+                    }
+                }
+            }
+
+            visual_row += 1;
+        }
+
+        line_idx += 1;
+    }
+
+    // Paint Vim-style `~` markers for viewport rows past end-of-file.
+    while visual_row < layout.visible_rows {
+        let row_y = snap_to_pixel(text_origin_y + visual_row as f32 * metrics.cell_height, ppp);
+        let row_center_y = row_y + metrics.cell_height * 0.5;
+        painter.text(
+            egui::Pos2::new(text_origin_x, row_center_y),
+            egui::Align2::LEFT_CENTER,
+            "~",
+            font_id.clone(),
+            gutter_fg,
+        );
+        visual_row += 1;
+    }
+
+    rendered_cursor_rect
+}
+
+fn paint_non_block_or_inactive_cursor(
+    painter: &egui::Painter,
+    cell_rect: egui::Rect,
+    is_active: bool,
+    shape: CursorShape,
+    cursor_bg: egui::Color32,
+    inactive_color: egui::Color32,
+    ppp: f32,
+) {
+    if is_active {
+        let geom = snap_rect_to_pixels(cursor_rect_for_shape(cell_rect, shape, ppp), ppp);
+        painter.rect_filled(geom, egui::CornerRadius::ZERO, cursor_bg);
+    } else {
+        painter.rect_stroke(
+            cell_rect,
+            egui::CornerRadius::ZERO,
+            egui::Stroke::new(1.0_f32, inactive_color),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vimrs::core::Range;
+    use vimrs::syntax::HighlightGroup;
+
+    #[test]
+    fn gutter_width_scales_dynamically_with_line_count() {
+        assert_eq!(gutter_cols(100, false, false), 0);
+        assert_eq!(gutter_cols(1, true, false), 5); // 3 min digits + 2 padding
+        assert_eq!(gutter_cols(999, true, false), 5);
+        assert_eq!(gutter_cols(1_000, true, false), 6);
+        assert_eq!(gutter_cols(1_000_000, true, true), 9); // 7 digits + 2 padding
+        assert_eq!(gutter_cols(50, false, true), 5);
+    }
+
+    #[test]
+    fn line_number_modes_absolute_relative_hybrid_and_off() {
+        // Off
+        assert_eq!(format_line_number(5, 5, false, false), None);
+
+        // Absolute
+        assert_eq!(format_line_number(0, 5, true, false), Some((1, false)));
+        assert_eq!(format_line_number(5, 5, true, false), Some((6, true)));
+
+        // Pure relative
+        assert_eq!(format_line_number(3, 5, false, true), Some((2, false)));
+        assert_eq!(format_line_number(5, 5, false, true), Some((0, true)));
+        assert_eq!(format_line_number(9, 5, false, true), Some((4, false)));
+
+        // Hybrid (both enabled): current line absolute, others relative
+        assert_eq!(format_line_number(3, 5, true, true), Some((2, false)));
+        assert_eq!(format_line_number(5, 5, true, true), Some((6, true)));
+        assert_eq!(format_line_number(8, 5, true, true), Some((3, false)));
+    }
+
+    #[test]
+    fn window_layout_computes_gutter_text_and_pointer_cells() {
+        let metrics = GridMetrics {
+            cell_width: 10.0,
+            cell_height: 20.0,
+        };
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(860.0, 400.0));
+        let layout = WindowLayout::compute(rect, 50, true, false, metrics, 2.0);
+
+        assert_eq!(layout.gutter_cols, 5);
+        assert_eq!(layout.gutter_rect.width(), 50.0);
+        assert_eq!(layout.visible_rows, 20);
+        assert_eq!(layout.visible_cols, 80); // (860 - 50 - 6) / 10 = 80.4 -> 80
+
+        // Clicking inside gutter selects col 0 on that row.
+        assert_eq!(
+            layout.screen_cell_at(egui::Pos2::new(15.0, 45.0), metrics),
+            Some((2, 0))
+        );
+        // Clicking inside text area selects exact row/col.
+        assert_eq!(
+            layout.screen_cell_at(egui::Pos2::new(56.0 + 35.0, 65.0), metrics),
+            Some((3, 3))
+        );
+        // Clicking outside returns None.
+        assert_eq!(
+            layout.screen_cell_at(egui::Pos2::new(900.0, 50.0), metrics),
+            None
+        );
+    }
+
+    #[test]
+    fn line_selection_handles_char_line_and_block_modes() {
+        // Reversed single-line char selection
+        let char_sel = Selection::new(
+            Position::new(2, 5),
+            Position::new(2, 2),
+            SelectionKind::Char,
+        );
+        let ls = LineSelection::from_selection(2, char_sel, None);
+        assert!(!ls.contains_cell(1, 1, 1));
+        assert!(ls.contains_cell(2, 2, 1));
+        assert!(ls.contains_cell(5, 5, 1));
+        assert!(!ls.contains_cell(6, 6, 1));
+        assert_eq!(
+            LineSelection::from_selection(1, char_sel, None),
+            LineSelection::None
+        );
+
+        // Multi-line char selection
+        let multi = Selection::new(
+            Position::new(1, 3),
+            Position::new(3, 2),
+            SelectionKind::Char,
+        );
+        assert!(LineSelection::from_selection(1, multi, None).contains_cell(3, 3, 1));
+        assert!(!LineSelection::from_selection(1, multi, None).contains_cell(2, 2, 1));
+        assert!(LineSelection::from_selection(2, multi, None).contains_cell(0, 0, 1));
+        assert!(LineSelection::from_selection(3, multi, None).contains_cell(2, 2, 1));
+        assert!(!LineSelection::from_selection(3, multi, None).contains_cell(3, 3, 1));
+
+        // Linewise selection
+        let line_sel = Selection::new(
+            Position::new(4, 9),
+            Position::new(2, 1),
+            SelectionKind::Line,
+        );
+        assert_eq!(
+            LineSelection::from_selection(1, line_sel, None),
+            LineSelection::None
+        );
+        assert_eq!(
+            LineSelection::from_selection(2, line_sel, None),
+            LineSelection::FullLine
+        );
+        assert_eq!(
+            LineSelection::from_selection(4, line_sel, None),
+            LineSelection::FullLine
+        );
+
+        // Blockwise selection with wide grapheme overlapping column bounds
+        let block = Selection::new(
+            Position::new(1, 2),
+            Position::new(3, 4),
+            SelectionKind::Block,
+        );
+        let bls = LineSelection::from_selection(2, block, Some((2, 4)));
+        assert!(!bls.contains_cell(0, 0, 1));
+        // Wide grapheme starting at col 1 with width 2 overlaps col 2!
+        assert!(bls.contains_cell(1, 1, 2));
+        assert!(bls.contains_cell(2, 4, 1));
+        assert!(!bls.contains_cell(3, 5, 1));
+    }
+
+    #[test]
+    fn wrap_line_cells_keeps_wide_graphemes_intact_and_handles_thai_and_emoji() {
+        let cells = vec![
+            GraphemeCell {
+                grapheme_idx: 0,
+                text: "ก้",
+                visual_col: 0,
+                width: 1,
+                is_tab: false,
+            },
+            GraphemeCell {
+                grapheme_idx: 1,
+                text: "a",
+                visual_col: 1,
+                width: 1,
+                is_tab: false,
+            },
+            GraphemeCell {
+                grapheme_idx: 2,
+                text: "b",
+                visual_col: 2,
+                width: 1,
+                is_tab: false,
+            },
+            // Width-2 emoji at col 3 when wrap_cols = 4 must wrap cleanly to row 1 col 0!
+            GraphemeCell {
+                grapheme_idx: 3,
+                text: "👨‍👩‍👧‍👦",
+                visual_col: 3,
+                width: 2,
+                is_tab: false,
+            },
+            GraphemeCell {
+                grapheme_idx: 4,
+                text: "ผู้",
+                visual_col: 5,
+                width: 1,
+                is_tab: false,
+            },
+        ];
+
+        let wrapped = wrap_line_cells(&cells, 4);
+        assert_eq!(wrapped.len(), 2);
+        assert_eq!(wrapped[0].len(), 3);
+        assert_eq!(wrapped[0][0].text, "ก้");
+        assert_eq!(wrapped[0][0].row_col, 0);
+        assert_eq!(wrapped[1].len(), 2);
+        assert_eq!(wrapped[1][0].text, "👨‍👩‍👧‍👦");
+        assert_eq!(wrapped[1][0].row_col, 0);
+        assert_eq!(wrapped[1][0].width, 2);
+        assert_eq!(wrapped[1][1].text, "ผู้");
+        assert_eq!(wrapped[1][1].row_col, 2);
+
+        // Empty line still produces 1 visual row.
+        assert_eq!(wrap_line_cells(&[], 80).len(), 1);
+    }
+
+    #[test]
+    fn slice_unwrapped_cells_respects_horizontal_scroll_and_wide_boundary() {
+        let cells = vec![
+            GraphemeCell {
+                grapheme_idx: 0,
+                text: "a",
+                visual_col: 0,
+                width: 1,
+                is_tab: false,
+            },
+            GraphemeCell {
+                grapheme_idx: 1,
+                text: "中",
+                visual_col: 1,
+                width: 2,
+                is_tab: false,
+            },
+            GraphemeCell {
+                grapheme_idx: 2,
+                text: "ก้",
+                visual_col: 3,
+                width: 1,
+                is_tab: false,
+            },
+            GraphemeCell {
+                grapheme_idx: 3,
+                text: "z",
+                visual_col: 4,
+                width: 1,
+                is_tab: false,
+            },
+        ];
+
+        // Scroll to col 2 (right half of '中' at vcol 1..3 is visible as 1-cell padding, 'ก้' at col 1).
+        let sliced = slice_unwrapped_cells(&cells, 2, 3);
+        assert_eq!(sliced.len(), 3);
+        assert_eq!(sliced[0].row_col, 0);
+        assert_eq!(sliced[0].width, 1);
+        assert_eq!(sliced[1].text, "ก้");
+        assert_eq!(sliced[1].row_col, 1);
+        assert_eq!(sliced[2].text, "z");
+        assert_eq!(sliced[2].row_col, 2);
+    }
+
+    #[test]
+    fn syntax_span_and_search_match_bucketing_restricts_to_visible_lines() {
+        let spans = vec![
+            Span::new(
+                Range::new(Position::new(0, 0), Position::new(0, 2)),
+                HighlightGroup::Keyword,
+            ),
+            Span::new(
+                Range::new(Position::new(10, 2), Position::new(12, 4)),
+                HighlightGroup::Comment,
+            ),
+        ];
+        let kw_color = egui::Color32::RED;
+        let cmt_color = egui::Color32::GRAY;
+        let buckets = bucket_syntax_spans(&spans, 10, 5, |g| match g {
+            HighlightGroup::Keyword => kw_color,
+            HighlightGroup::Comment => cmt_color,
+            _ => egui::Color32::WHITE,
+        });
+
+        assert_eq!(buckets.len(), 5);
+        assert_eq!(
+            syntax_color_at(&buckets[0], 1, egui::Color32::WHITE),
+            egui::Color32::WHITE
+        );
+        assert_eq!(
+            syntax_color_at(&buckets[0], 2, egui::Color32::WHITE),
+            cmt_color
+        );
+        assert_eq!(
+            syntax_color_at(&buckets[1], 0, egui::Color32::WHITE),
+            cmt_color
+        );
+        assert_eq!(
+            syntax_color_at(&buckets[2], 3, egui::Color32::WHITE),
+            cmt_color
+        );
+        assert_eq!(
+            syntax_color_at(&buckets[2], 4, egui::Color32::WHITE),
+            egui::Color32::WHITE
+        );
+        assert!(buckets[3].is_empty());
+
+        let matches = vec![SearchMatch {
+            range: Range::new(Position::new(11, 3), Position::new(11, 6)),
+        }];
+        let mb = bucket_search_matches(&matches, 10, 5);
+        assert!(mb[0].is_empty());
+        assert!(!is_in_search_match(&mb[1], 2));
+        assert!(is_in_search_match(&mb[1], 3));
+        assert!(is_in_search_match(&mb[1], 5));
+        assert!(!is_in_search_match(&mb[1], 6));
+    }
+
+    #[test]
+    fn cursor_rect_shapes_match_block_bar_and_underline() {
+        let cell =
+            egui::Rect::from_min_size(egui::Pos2::new(100.0, 40.0), egui::Vec2::new(10.0, 20.0));
+
+        let block = cursor_rect_for_shape(cell, CursorShape::Block, 2.0);
+        assert_eq!(block, cell);
+
+        let bar = cursor_rect_for_shape(cell, CursorShape::Bar, 2.0);
+        assert_eq!(bar.min, cell.min);
+        assert_eq!(bar.width(), 2.0);
+        assert_eq!(bar.height(), 20.0);
+
+        let ul = cursor_rect_for_shape(cell, CursorShape::Underline, 2.0);
+        assert_eq!(ul.min.x, 100.0);
+        assert_eq!(ul.max, cell.max);
+        assert_eq!(ul.width(), 10.0);
+        assert_eq!(ul.height(), 2.0);
+    }
+
+    #[test]
+    fn grid_metrics_measure_works_with_headless_egui_context() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let m = GridMetrics::measure(ctx, 14.0);
+            assert!(m.cell_width > 0.0);
+            assert!(m.cell_height >= 14.0);
+        });
+    }
 }
