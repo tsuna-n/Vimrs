@@ -1367,4 +1367,159 @@ pub fn greet<'a>(user: &'a User) -> bool {
             .iter()
             .any(|(t, g)| t == "// น้ำแข็ง ก้" && *g == HighlightGroup::Comment));
     }
+
+    #[test]
+    fn version_change_without_apply_edit_refreshes_tree_and_undo() {
+        let mut buf = Buffer::from_text(BufferId(9), "let x = 1;\n");
+        let mut hl = Highlighter::new(LanguageId::Rust).unwrap();
+        let vis = Range::lines(0, 2);
+
+        let before = hl.highlight_range(&buf, vis);
+        assert!(span_texts(&buf, &before)
+            .iter()
+            .any(|(t, g)| t == "1" && *g == HighlightGroup::Number));
+
+        // Mutate buffer without calling `apply_edit` — `highlight_range` must detect version change.
+        let tx = Transaction::single(
+            Edit::replace(Range::new(Position::new(0, 8), Position::new(0, 9)), "true"),
+            Position::new(0, 8),
+            Position::new(0, 12),
+        );
+        buf.apply(tx).unwrap();
+
+        let after_edit = hl.highlight_range(&buf, vis);
+        assert_spans_well_formed(&after_edit, vis);
+        assert!(span_texts(&buf, &after_edit)
+            .iter()
+            .any(|(t, g)| t == "true" && *g == HighlightGroup::Boolean));
+
+        // Undo and verify syntax updates back cleanly.
+        assert!(buf.undo().is_some());
+        let after_undo = hl.highlight_range(&buf, vis);
+        assert_spans_well_formed(&after_undo, vis);
+        assert!(span_texts(&buf, &after_undo)
+            .iter()
+            .any(|(t, g)| t == "1" && *g == HighlightGroup::Number));
+    }
+
+    #[test]
+    fn markdown_large_document_scopes_inline_highlighting_to_visible_lines() {
+        let mut lines = Vec::with_capacity(2000);
+        for i in 0..2000 {
+            if i % 20 == 0 {
+                lines.push(format!("## Section {i}"));
+            } else {
+                lines.push(format!(
+                    "Line {i} has **bold_{i}**, *em_{i}*, `code_{i}`, and [link](https://example.com/{i})."
+                ));
+            }
+        }
+        let text = lines.join("\n");
+        let buf = Buffer::from_text(BufferId(10), &text);
+        let mut hl = Highlighter::new(LanguageId::Markdown).unwrap();
+
+        let vis = Range::lines(1000, 1060);
+        let spans = hl.highlight_range(&buf, vis);
+        assert_spans_well_formed(&spans, vis);
+        assert!(spans
+            .iter()
+            .all(|s| s.range.start.line >= 1000 && s.range.end.line < 1060));
+
+        let tokens = span_texts(&buf, &spans);
+        assert!(tokens
+            .iter()
+            .any(|(t, g)| t.contains("Section 1000") && *g == HighlightGroup::Heading));
+        assert!(tokens
+            .iter()
+            .any(|(t, g)| t == "bold_1001" && *g == HighlightGroup::Strong));
+        assert!(tokens
+            .iter()
+            .any(|(t, g)| t == "em_1001" && *g == HighlightGroup::Emphasis));
+        assert!(tokens
+            .iter()
+            .any(|(t, g)| t == "code_1001" && *g == HighlightGroup::Code));
+        assert!(tokens
+            .iter()
+            .any(|(t, g)| t == "https://example.com/1001" && *g == HighlightGroup::Link));
+        assert!(!tokens
+            .iter()
+            .any(|(t, _)| t == "bold_1" || t == "bold_1999"));
+    }
+
+    #[test]
+    fn handles_empty_reversed_partial_and_out_of_bounds_visible_ranges() {
+        let empty_buf = Buffer::new(BufferId(11));
+        let mut hl = Highlighter::new(LanguageId::Rust).unwrap();
+        assert!(hl
+            .highlight_range(&empty_buf, Range::lines(0, 10))
+            .is_empty());
+
+        let buf = Buffer::from_text(BufferId(12), "pub fn alpha() -> i32 { 7 }\n");
+        // Empty visible range
+        assert!(hl
+            .highlight_range(&buf, Range::new(Position::new(0, 4), Position::new(0, 4)))
+            .is_empty());
+        // Out-of-bounds visible range
+        assert!(hl.highlight_range(&buf, Range::lines(50, 100)).is_empty());
+
+        // Reversed visible range normalizes cleanly
+        let rev = Range::new(Position::new(0, 12), Position::new(0, 0));
+        let rev_spans = hl.highlight_range(&buf, rev);
+        assert_spans_well_formed(&rev_spans, rev);
+        let rev_tokens = span_texts(&buf, &rev_spans);
+        assert!(rev_tokens
+            .iter()
+            .any(|(t, g)| t == "pub" && *g == HighlightGroup::Keyword));
+        assert!(rev_tokens
+            .iter()
+            .any(|(t, g)| t == "fn" && *g == HighlightGroup::Keyword));
+        assert!(rev_tokens
+            .iter()
+            .any(|(t, g)| t == "alpha" && *g == HighlightGroup::Function));
+
+        // Partial line visible range clamps cleanly (`fn al` -> cols 4..9)
+        let partial = Range::new(Position::new(0, 4), Position::new(0, 9));
+        let partial_spans = hl.highlight_range(&buf, partial);
+        assert_spans_well_formed(&partial_spans, partial);
+        let partial_tokens = span_texts(&buf, &partial_spans);
+        assert!(partial_tokens
+            .iter()
+            .any(|(t, g)| t == "fn" && *g == HighlightGroup::Keyword));
+        assert!(partial_tokens
+            .iter()
+            .any(|(t, g)| t == "al" && *g == HighlightGroup::Function));
+    }
+
+    #[test]
+    fn streams_multi_chunk_rope_with_predicates_and_unicode() {
+        // Generate > 32 KB of Rust code so `ropey::Rope` spans dozens of internal chunks,
+        // exercising both chunk streaming in `parse_buffer_rope` and `BufferTextProvider`
+        // for `#match?` predicates on constants/constructors/types across chunk boundaries.
+        let mut src = String::new();
+        for i in 0..600 {
+            src.push_str(&format!(
+                "const LIMIT_{i}: usize = {i}; // ข้อความภาษาไทย {i} 🚀\n"
+            ));
+        }
+        assert!(src.len() > 30_000);
+        let buf = Buffer::from_text(BufferId(13), &src);
+        let mut hl = Highlighter::new(LanguageId::Rust).unwrap();
+
+        let vis = Range::lines(550, 560);
+        let spans = hl.highlight_range(&buf, vis);
+        assert_spans_well_formed(&spans, vis);
+        let tokens = span_texts(&buf, &spans);
+        assert!(tokens
+            .iter()
+            .any(|(t, g)| t == "LIMIT_555" && *g == HighlightGroup::Constant));
+        assert!(tokens
+            .iter()
+            .any(|(t, g)| t == "usize" && *g == HighlightGroup::Type));
+        assert!(tokens
+            .iter()
+            .any(|(t, g)| t == "555" && *g == HighlightGroup::Number));
+        assert!(tokens
+            .iter()
+            .any(|(t, g)| t == "// ข้อความภาษาไทย 555 🚀" && *g == HighlightGroup::Comment));
+    }
 }
