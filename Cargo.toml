@@ -70,5 +70,9 @@ proptest.workspace = true
 criterion.workspace = true
 tempfile.workspace = true
 
+[[bench]]
+name = "large_file"
+harness = false
+
 [lints]
 workspace = true
