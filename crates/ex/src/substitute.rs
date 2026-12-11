@@ -442,5 +442,59 @@ mod tests {
         .unwrap();
         assert_eq!(res.replacements, 3);
         assert_eq!(zw.text(), "XกX้X");
+
+        // Multiple scalar matches inside one grapheme cluster coalesce cleanly and undo atomically.
+        let mut dots = Buffer::from_text(BufferId(1), "ก้");
+        let res = substitute(
+            &mut dots,
+            0,
+            LineRange::Current,
+            ".",
+            "x",
+            SubstituteFlags {
+                global: true,
+                case_insensitive: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(res.replacements, 2);
+        assert_eq!(dots.text(), "xx");
+        assert!(dots.undo().is_some());
+        assert_eq!(dots.text(), "ก้");
+    }
+
+    #[test]
+    fn substitute_dollar_ranges_and_invalid_regex_leaves_buffer_clean() {
+        let mut buf = Buffer::from_text(BufferId(1), "one\ntwo\nthree");
+        assert!(matches!(
+            substitute(
+                &mut buf,
+                0,
+                LineRange::All,
+                "[bad",
+                "x",
+                SubstituteFlags::default()
+            ),
+            Err(ExError::InvalidRegex(_))
+        ));
+        assert!(!buf.is_dirty());
+        assert_eq!(buf.text(), "one\ntwo\nthree");
+
+        let res = substitute(
+            &mut buf,
+            0,
+            LineRange::Lines {
+                start: 2,
+                end: usize::MAX,
+            },
+            "t",
+            "T",
+            SubstituteFlags::default(),
+        )
+        .unwrap();
+        assert_eq!(res.replacements, 2);
+        assert_eq!(res.lines_changed, 2);
+        assert_eq!(res.cursor_after, Position::new(2, 0));
+        assert_eq!(buf.text(), "one\nTwo\nThree");
     }
 }

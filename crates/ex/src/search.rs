@@ -540,5 +540,56 @@ mod tests {
             SearchEngine::word_pattern_under_cursor(&buf, Position::new(1, 1)),
             Some(r"\bสวัสดี\b".to_string())
         );
+        // Past EOL and out-of-bounds line return None.
+        assert_eq!(
+            SearchEngine::word_pattern_under_cursor(&buf, Position::new(0, 99)),
+            None
+        );
+        assert_eq!(
+            SearchEngine::word_pattern_under_cursor(&buf, Position::new(5, 0)),
+            None
+        );
+        // Emoji is not a word character.
+        let emoji_buf = Buffer::from_text(BufferId(2), "a 👨‍👩‍👧‍👦 b");
+        assert_eq!(
+            SearchEngine::word_pattern_under_cursor(&emoji_buf, Position::new(0, 2)),
+            None
+        );
+    }
+
+    #[test]
+    fn find_next_works_after_clear_highlight_and_on_unicode_lines() {
+        let buf = Buffer::from_text(BufferId(1), "ก้ foo 👍🏽 foo\nfoo_bar foo");
+        let pat = SearchEngine::word_pattern_under_cursor(&buf, Position::new(0, 3)).unwrap();
+        assert_eq!(pat, r"\bfoo\b");
+
+        let mut engine = SearchEngine::new();
+        engine.set_pattern(&pat, SearchDirection::Forward).unwrap();
+        engine.clear_highlight();
+        assert!(engine.matches_in_lines(&buf, 0..2).is_empty());
+
+        // Whole-word pattern skips `foo_bar` on line 1 and hits standalone `foo` at col 8.
+        let m1 = engine
+            .find_next(&buf, Position::new(0, 2), false, 1)
+            .unwrap();
+        assert_eq!(
+            m1.range,
+            Range::new(Position::new(0, 8), Position::new(0, 11))
+        );
+
+        let m2 = engine.find_next(&buf, m1.range.start, false, 1).unwrap();
+        assert_eq!(
+            m2.range,
+            Range::new(Position::new(1, 8), Position::new(1, 11))
+        );
+
+        // Cursor strictly inside match `(0, 9)` going backward lands on `(0, 8)`.
+        let m3 = engine
+            .find_next(&buf, Position::new(0, 9), true, 1)
+            .unwrap();
+        assert_eq!(
+            m3.range,
+            Range::new(Position::new(0, 8), Position::new(0, 11))
+        );
     }
 }
