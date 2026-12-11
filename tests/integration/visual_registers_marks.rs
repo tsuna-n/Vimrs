@@ -192,8 +192,8 @@ fn registers_unnamed_named_append_yank_blackhole_and_memory_clipboard() {
 fn marks_set_exact_jump_linewise_jump_and_adjustment_on_edit() {
     let mut ed = editor_with("line zero\n    indented target\nline two\nline three");
 
-    // Move to line 1, col 13 ('t' of "target") and set mark 'a'.
-    keys(&mut ed, "jftma");
+    // Move to line 1, col 13 ('t' of "target"; first 't' is at col 9 in "indented") and set mark 'a'.
+    keys(&mut ed, "j2ftma");
     assert_eq!(cursor(&ed), Position::new(1, 13));
 
     // Move away to last line.
@@ -210,7 +210,7 @@ fn marks_set_exact_jump_linewise_jump_and_adjustment_on_edit() {
     assert_eq!(cursor(&ed), Position::new(1, 4));
 
     // Set mark 'b' on line 2 col 5 ('t' of "two"), then insert a new line above line 0.
-    keys(&mut ed, "jftmb");
+    keys(&mut ed, "j0ftmb");
     assert_eq!(cursor(&ed), Position::new(2, 5));
     keys(&mut ed, "ggOinserted<Esc>");
 

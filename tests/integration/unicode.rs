@@ -147,12 +147,12 @@ fn mixed_thai_and_emoji_visual_yank_paste_and_disk_round_trip() {
     ed.open_file(&path).expect("open unicode file");
     assert_eq!(text(&ed), format!("{THAI_SAMPLE}\n{EMOJI_SAMPLE}"));
 
-    // Visual-char select "สวัส" (4 graphemes), yank, and append to line 2.
+    // Visual-char select "สวัสดี" (4 graphemes: 0:ส, 1:วั, 2:ส, 3:ดี), yank, and append to line 2.
     keys(&mut ed, "vlllyj$p");
-    assert_eq!(text(&ed), format!("{THAI_SAMPLE}\n{EMOJI_SAMPLE}สวัส"));
+    assert_eq!(text(&ed), format!("{THAI_SAMPLE}\n{EMOJI_SAMPLE}สวัสดี"));
 
     // Save atomically and verify exact UTF-8 bytes on disk.
     keys(&mut ed, ":w<CR>");
     let saved = std::fs::read_to_string(&path).expect("read saved unicode file");
-    assert_eq!(saved, format!("{THAI_SAMPLE}\n{EMOJI_SAMPLE}สวัส\n"));
+    assert_eq!(saved, format!("{THAI_SAMPLE}\n{EMOJI_SAMPLE}สวัสดี\n"));
 }
