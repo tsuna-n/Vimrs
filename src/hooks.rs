@@ -3,9 +3,7 @@
 //! Out of scope for MVP implementation; traits and event types are defined here so
 //! future plugin and language-server subsystems plug into [`crate::Editor`] without
 //! breaking core crate boundaries.
-
 use std::path::PathBuf;
-
 use vimrs_core::{BufferId, Position, Range};
 use vimrs_modal::Mode;
 

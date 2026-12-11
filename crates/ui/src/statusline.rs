@@ -23,13 +23,13 @@ pub const fn mode_badge_color(mode: Mode, theme: &Theme) -> Color {
 
 /// Computes a high-contrast foreground color (dark or light) for text painted over `bg`.
 #[must_use]
-pub fn contrasting_badge_fg(bg: Color, theme: &Theme) -> egui::Color32 {
+pub fn contrasting_badge_fg(bg: Color, _theme: &Theme) -> egui::Color32 {
     // Standard Rec. 601 perceived luminance in 0..=255.
     let luminance = 0.299 * f32::from(bg.r) + 0.587 * f32::from(bg.g) + 0.114 * f32::from(bg.b);
-    if luminance >= 128.0 {
-        to_color32(theme.ui.background)
+    if luminance >= 145.0 {
+        egui::Color32::from_rgb(0x1C, 0x1C, 0x1E)
     } else {
-        to_color32(theme.ui.foreground)
+        egui::Color32::WHITE
     }
 }
 
@@ -58,7 +58,22 @@ pub fn format_position_segment(status: &StatusInfo) -> String {
     format!("{}:{} / {}  {}", status.line, status.col, total, pct)
 }
 
-/// Paints the Vimrs Neovim-style statusline inside `rect`.
+/// Action emitted when clicking interactive pills inside the status bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusBarAction {
+    /// No click occurred on an interactive status bar control.
+    None,
+    /// Toggle soft line wrapping.
+    ToggleWrap,
+    /// Toggle between beginner-friendly Standard coding mode and Vim modal mode.
+    ToggleVimMode,
+    /// Toggle GitHub Copilot inline AI suggestions.
+    ToggleCopilot,
+    /// Open the Ex command prompt (`:`).
+    OpenCommand,
+}
+
+/// Paints the Vimrs macOS-refined statusline inside `rect`.
 pub fn paint_statusline(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -66,20 +81,72 @@ pub fn paint_statusline(
     theme: &Theme,
     font_size: f32,
 ) {
+    let _ = paint_statusline_interactive(
+        painter,
+        rect,
+        status,
+        theme,
+        font_size,
+        false,
+        true,
+        4,
+        true,
+        "Copilot: Off",
+        false,
+        None,
+        None,
+    );
+}
+
+/// Paints the macOS-refined statusline with clickable interactive pills (`Mode`, `Copilot`, `Wrap`).
+///
+/// Returns `(action, hovering_clickable)` so the caller can update pointer cursor state.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn paint_statusline_interactive(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    status: &StatusInfo,
+    theme: &Theme,
+    font_size: f32,
+    wrap_enabled: bool,
+    vim_mode: bool,
+    tabstop: usize,
+    expandtab: bool,
+    copilot_label: &str,
+    copilot_active: bool,
+    hover_pos: Option<egui::Pos2>,
+    primary_click: Option<egui::Pos2>,
+) -> (StatusBarAction, bool) {
     let painter = painter.with_clip_rect(rect);
-    let size = font_size.max(6.0);
-    let font_id = egui::FontId::monospace(size);
+    let ui_size = (font_size - 1.5).clamp(11.0, 14.0);
+    let ui_font = egui::FontId::proportional(ui_size);
+    let mono_font = egui::FontId::monospace((ui_size - 0.5).max(10.5));
+    let badge_font = egui::FontId::proportional((ui_size - 1.0).max(10.0));
     let center_y = rect.center().y;
 
     let bg = to_color32(theme.ui.statusline_bg);
     let fg = to_color32(theme.ui.statusline_fg);
-    let accent_fg = to_color32(theme.ui.gutter_active_fg);
+    let accent_fg = to_color32(theme.ui.split_border_active);
     let muted_fg = to_color32(theme.ui.gutter_fg);
+    let is_light = theme.is_light();
 
-    // 1. Background bar.
+    let pill_hover_bg = if is_light {
+        egui::Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x10)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 0x14)
+    };
+    let pill_active_bg = if is_light {
+        egui::Color32::from_rgba_unmultiplied(0x00, 0x7A, 0xFF, 0x1A)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(0x0A, 0x84, 0xFF, 0x24)
+    };
+
+    let mut action = StatusBarAction::None;
+    let mut hovering_clickable = false;
+
+    // 1. Background bar + subtle 1px hairline top border.
     painter.rect_filled(rect, egui::CornerRadius::ZERO, bg);
-
-    // Subtle top border separating editor canvas from statusline.
     let ppp = painter.pixels_per_point().max(1.0);
     let top_y = snap_to_pixel(rect.min.y, ppp);
     painter.hline(
@@ -88,38 +155,53 @@ pub fn paint_statusline(
         egui::Stroke::new(1.0_f32 / ppp, to_color32(theme.ui.split_border)),
     );
 
-    // 2. Left side: color-coded mode badge.
-    let badge_color = mode_badge_color(status.mode, theme);
+    // 2. Left side: clickable macOS rounded pill mode badge (`STANDARD` vs Vim mode).
+    let (badge_color, mode_label) = if vim_mode || matches!(status.mode, Mode::CommandLine(_)) {
+        (mode_badge_color(status.mode, theme), status.mode.display_name())
+    } else {
+        (theme.ui.statusline_mode_normal, "STANDARD")
+    };
     let badge_fg = contrasting_badge_fg(badge_color, theme);
-    let mode_label = status.mode.display_name();
-    let mode_galley = painter.layout_no_wrap(mode_label.to_owned(), font_id.clone(), badge_fg);
-    let badge_width = mode_galley.size().x + SEGMENT_PAD_X * 2.0;
+    let mode_galley = painter.layout_no_wrap(mode_label.to_owned(), badge_font, badge_fg);
+    let badge_h = (rect.height() - 6.0).clamp(16.0, 20.0);
+    let badge_w = mode_galley.size().x + SEGMENT_PAD_X * 1.75;
     let badge_rect = snap_rect_to_pixels(
-        egui::Rect::from_min_max(
-            rect.min,
-            egui::Pos2::new((rect.min.x + badge_width).min(rect.max.x), rect.max.y),
+        egui::Rect::from_min_size(
+            egui::Pos2::new(rect.min.x + 8.0, center_y - badge_h * 0.5),
+            egui::Vec2::new(badge_w.min((rect.width() - 16.0).max(0.0)), badge_h),
         ),
         ppp,
     );
+    let badge_hovered = hover_pos.is_some_and(|p| badge_rect.contains(p));
     painter.rect_filled(
         badge_rect,
-        egui::CornerRadius::ZERO,
-        to_color32(badge_color),
+        egui::CornerRadius::same(5),
+        if badge_hovered {
+            to_color32(badge_color).linear_multiply(1.1)
+        } else {
+            to_color32(badge_color)
+        },
     );
     painter.galley(
         egui::Pos2::new(
-            badge_rect.min.x + SEGMENT_PAD_X,
+            badge_rect.center().x - mode_galley.size().x * 0.5,
             center_y - mode_galley.size().y * 0.5,
         ),
         mode_galley,
         badge_fg,
     );
+    if badge_hovered {
+        hovering_clickable = true;
+    }
+    if primary_click.is_some_and(|p| badge_rect.contains(p)) {
+        action = StatusBarAction::ToggleVimMode;
+    }
 
-    // 3. Right side (laid out right-to-left so position & filetype never get clipped awkwardly).
-    let mut right_cursor_x = rect.max.x - SEGMENT_PAD_X;
+    // 3. Right side (laid out right-to-left: position | filetype | clickable Wrap pill | pending keys).
+    let mut right_cursor_x = rect.max.x - 10.0;
 
     let pos_text = format_position_segment(status);
-    let pos_galley = painter.layout_no_wrap(pos_text, font_id.clone(), fg);
+    let pos_galley = painter.layout_no_wrap(pos_text, mono_font.clone(), fg);
     right_cursor_x -= pos_galley.size().x;
     painter.galley(
         egui::Pos2::new(right_cursor_x, center_y - pos_galley.size().y * 0.5),
@@ -128,16 +210,16 @@ pub fn paint_statusline(
     );
 
     right_cursor_x -= SEGMENT_PAD_X;
-    let sep_galley = painter.layout_no_wrap(String::from("|"), font_id.clone(), muted_fg);
-    right_cursor_x -= sep_galley.size().x;
+    let dot_sep = painter.layout_no_wrap(String::from("·"), ui_font.clone(), muted_fg);
+    right_cursor_x -= dot_sep.size().x;
     painter.galley(
-        egui::Pos2::new(right_cursor_x, center_y - sep_galley.size().y * 0.5),
-        sep_galley,
+        egui::Pos2::new(right_cursor_x, center_y - dot_sep.size().y * 0.5),
+        dot_sep,
         muted_fg,
     );
 
     right_cursor_x -= SEGMENT_PAD_X;
-    let ft_galley = painter.layout_no_wrap(status.filetype.to_owned(), font_id.clone(), fg);
+    let ft_galley = painter.layout_no_wrap(status.filetype.to_owned(), ui_font.clone(), fg);
     right_cursor_x -= ft_galley.size().x;
     painter.galley(
         egui::Pos2::new(right_cursor_x, center_y - ft_galley.size().y * 0.5),
@@ -145,11 +227,142 @@ pub fn paint_statusline(
         fg,
     );
 
+    // Indentation indicator (`Spaces: 4` or `Tabs: 4`).
+    right_cursor_x -= SEGMENT_PAD_X;
+    let indent_label = if expandtab {
+        format!("Spaces: {tabstop}")
+    } else {
+        format!("Tabs: {tabstop}")
+    };
+    let indent_galley = painter.layout_no_wrap(indent_label, ui_font.clone(), muted_fg);
+    right_cursor_x -= indent_galley.size().x;
+    if right_cursor_x > badge_rect.max.x + 140.0 {
+        painter.galley(
+            egui::Pos2::new(right_cursor_x, center_y - indent_galley.size().y * 0.5),
+            indent_galley,
+            muted_fg,
+        );
+    }
+
+    // Interactive Vim/Standard toggle pill.
+    right_cursor_x -= SEGMENT_PAD_X;
+    let vim_label = if vim_mode { "Vim: On" } else { "Vim: Off" };
+    let vim_color = if vim_mode { accent_fg } else { muted_fg };
+    let vim_galley = painter.layout_no_wrap(vim_label.to_owned(), ui_font.clone(), vim_color);
+    let vim_w = vim_galley.size().x + 12.0;
+    let vim_h = (rect.height() - 6.0).clamp(16.0, 20.0);
+    right_cursor_x -= vim_w;
+    if right_cursor_x > badge_rect.max.x + 110.0 {
+        let vim_rect = snap_rect_to_pixels(
+            egui::Rect::from_min_size(
+                egui::Pos2::new(right_cursor_x, center_y - vim_h * 0.5),
+                egui::Vec2::new(vim_w, vim_h),
+            ),
+            ppp,
+        );
+        let vim_hovered = hover_pos.is_some_and(|p| vim_rect.contains(p));
+        if vim_mode {
+            painter.rect_filled(vim_rect, egui::CornerRadius::same(5), pill_active_bg);
+        } else if vim_hovered {
+            painter.rect_filled(vim_rect, egui::CornerRadius::same(5), pill_hover_bg);
+        }
+        painter.galley(
+            egui::Pos2::new(vim_rect.min.x + 6.0, center_y - vim_galley.size().y * 0.5),
+            vim_galley,
+            vim_color,
+        );
+        if vim_hovered {
+            hovering_clickable = true;
+        }
+        if primary_click.is_some_and(|p| vim_rect.contains(p)) {
+            action = StatusBarAction::ToggleVimMode;
+        }
+    }
+
+    // Interactive GitHub Copilot AI status pill.
+    right_cursor_x -= SEGMENT_PAD_X;
+    let cop_color = if copilot_active {
+        to_color32(theme.ui.statusline_mode_insert)
+    } else {
+        muted_fg
+    };
+    let cop_galley = painter.layout_no_wrap(copilot_label.to_owned(), ui_font.clone(), cop_color);
+    let cop_w = cop_galley.size().x + 12.0;
+    let cop_h = (rect.height() - 6.0).clamp(16.0, 20.0);
+    right_cursor_x -= cop_w;
+    if right_cursor_x > badge_rect.max.x + 110.0 {
+        let cop_rect = snap_rect_to_pixels(
+            egui::Rect::from_min_size(
+                egui::Pos2::new(right_cursor_x, center_y - cop_h * 0.5),
+                egui::Vec2::new(cop_w, cop_h),
+            ),
+            ppp,
+        );
+        let cop_hovered = hover_pos.is_some_and(|p| cop_rect.contains(p));
+        if copilot_active {
+            let active_tint = egui::Color32::from_rgba_unmultiplied(
+                cop_color.r(),
+                cop_color.g(),
+                cop_color.b(),
+                0x22,
+            );
+            painter.rect_filled(cop_rect, egui::CornerRadius::same(5), active_tint);
+        } else if cop_hovered {
+            painter.rect_filled(cop_rect, egui::CornerRadius::same(5), pill_hover_bg);
+        }
+        painter.galley(
+            egui::Pos2::new(cop_rect.min.x + 6.0, center_y - cop_galley.size().y * 0.5),
+            cop_galley,
+            cop_color,
+        );
+        if cop_hovered {
+            hovering_clickable = true;
+        }
+        if primary_click.is_some_and(|p| cop_rect.contains(p)) {
+            action = StatusBarAction::ToggleCopilot;
+        }
+    }
+
+    // Interactive Wrap toggle pill.
+    right_cursor_x -= SEGMENT_PAD_X + 2.0;
+    let wrap_label = if wrap_enabled { "Wrap: On" } else { "Wrap" };
+    let wrap_color = if wrap_enabled { accent_fg } else { muted_fg };
+    let wrap_galley = painter.layout_no_wrap(wrap_label.to_owned(), ui_font.clone(), wrap_color);
+    let wrap_w = wrap_galley.size().x + 12.0;
+    let wrap_h = (rect.height() - 6.0).clamp(16.0, 20.0);
+    right_cursor_x -= wrap_w;
+    if right_cursor_x > badge_rect.max.x + 80.0 {
+        let wrap_rect = snap_rect_to_pixels(
+            egui::Rect::from_min_size(
+                egui::Pos2::new(right_cursor_x, center_y - wrap_h * 0.5),
+                egui::Vec2::new(wrap_w, wrap_h),
+            ),
+            ppp,
+        );
+        let wrap_hovered = hover_pos.is_some_and(|p| wrap_rect.contains(p));
+        if wrap_enabled {
+            painter.rect_filled(wrap_rect, egui::CornerRadius::same(5), pill_active_bg);
+        } else if wrap_hovered {
+            painter.rect_filled(wrap_rect, egui::CornerRadius::same(5), pill_hover_bg);
+        }
+        painter.galley(
+            egui::Pos2::new(wrap_rect.min.x + 6.0, center_y - wrap_galley.size().y * 0.5),
+            wrap_galley,
+            wrap_color,
+        );
+        if wrap_hovered {
+            hovering_clickable = true;
+        }
+        if primary_click.is_some_and(|p| wrap_rect.contains(p)) {
+            action = StatusBarAction::ToggleWrap;
+        }
+    }
+
     // Optional pending keys segment (e.g. `d2`, `"a`, `g`).
     if !status.pending_keys.is_empty() {
-        right_cursor_x -= SEGMENT_PAD_X * 1.5;
+        right_cursor_x -= SEGMENT_PAD_X * 1.25;
         let pending_galley =
-            painter.layout_no_wrap(status.pending_keys.clone(), font_id.clone(), accent_fg);
+            painter.layout_no_wrap(status.pending_keys.clone(), mono_font, accent_fg);
         right_cursor_x -= pending_galley.size().x;
         if right_cursor_x > badge_rect.max.x + SEGMENT_PAD_X {
             painter.galley(
@@ -160,8 +373,8 @@ pub fn paint_statusline(
         }
     }
 
-    // 4. Left-middle: filename + `[+]` dirty flag clipped safely before the right section.
-    let file_area_min_x = badge_rect.max.x + SEGMENT_PAD_X;
+    // 4. Left-middle: filename + subtle modified dot clipped safely before the right section.
+    let file_area_min_x = badge_rect.max.x + 10.0;
     let file_area_max_x = (right_cursor_x - SEGMENT_PAD_X).max(file_area_min_x);
     if file_area_max_x > file_area_min_x {
         let file_clip = egui::Rect::from_min_max(
@@ -170,7 +383,7 @@ pub fn paint_statusline(
         );
         let file_painter = painter.with_clip_rect(file_clip);
         let file_galley =
-            file_painter.layout_no_wrap(status.file_name.clone(), font_id.clone(), fg);
+            file_painter.layout_no_wrap(status.file_name.clone(), ui_font.clone(), fg);
         let file_w = file_galley.size().x;
         file_painter.galley(
             egui::Pos2::new(file_area_min_x, center_y - file_galley.size().y * 0.5),
@@ -179,18 +392,14 @@ pub fn paint_statusline(
         );
 
         if status.is_dirty {
-            let dirty_galley =
-                file_painter.layout_no_wrap(String::from(" [+]"), font_id, accent_fg);
-            file_painter.galley(
-                egui::Pos2::new(
-                    file_area_min_x + file_w,
-                    center_y - dirty_galley.size().y * 0.5,
-                ),
-                dirty_galley,
-                accent_fg,
-            );
+            let dot_x = file_area_min_x + file_w + 8.0;
+            if dot_x + 4.0 < file_area_max_x {
+                file_painter.circle_filled(egui::Pos2::new(dot_x, center_y), 3.2, accent_fg);
+            }
         }
     }
+
+    (action, hovering_clickable)
 }
 
 #[cfg(test)]

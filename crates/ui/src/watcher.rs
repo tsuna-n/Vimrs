@@ -38,6 +38,24 @@ impl FileWatcher {
     ///
     /// Returns an error if the OS filesystem watcher cannot be initialized.
     pub fn new() -> Result<Self> {
+        Self::create_inner(None)
+    }
+
+    /// Creates a new event-driven [`FileWatcher`] that invokes `on_event` whenever a relevant
+    /// filesystem notification arrives (allowing the UI to wake only on actual changes instead of
+    /// polling on a timer).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the OS filesystem watcher cannot be initialized.
+    pub fn with_wake<F>(on_event: F) -> Result<Self>
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        Self::create_inner(Some(Box::new(on_event)))
+    }
+
+    fn create_inner(on_event: Option<Box<dyn Fn() + Send + Sync>>) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             let Ok(event) = res else {
@@ -46,8 +64,16 @@ impl FileWatcher {
             if !is_relevant_event_kind(event.kind) {
                 return;
             }
+            let mut sent_any = false;
             for path in event.paths {
-                let _ = tx.send(path);
+                if tx.send(path).is_ok() {
+                    sent_any = true;
+                }
+            }
+            if sent_any {
+                if let Some(wake) = on_event.as_ref() {
+                    wake();
+                }
             }
         })
         .context("failed to initialize filesystem watcher")?;

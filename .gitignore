@@ -1,5 +1,7 @@
 /target
 /.worktrees
+/.agents/sessions/
+/.agents/worktrees/
 Cargo.lock.bak
 **/*.rs.bk
 *.swp

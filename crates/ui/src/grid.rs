@@ -10,10 +10,19 @@ use vimrs::syntax::Span;
 use vimrs::{Editor, Window, WindowId};
 
 /// Left horizontal padding in logical pixels between the gutter divider and text column 0.
-const TEXT_LEFT_PADDING: f32 = 6.0;
+const TEXT_LEFT_PADDING: f32 = 10.0;
 
 /// Minimum bar/underline cursor thickness in logical pixels.
 const CURSOR_THIN_THICKNESS: f32 = 2.0;
+
+/// Width of the slender macOS overlay scrollbar thumb in logical pixels.
+const SCROLLBAR_WIDTH: f32 = 5.0;
+
+/// Right margin between the overlay scrollbar thumb and the pane edge.
+const SCROLLBAR_MARGIN: f32 = 4.0;
+
+/// Minimum overlay scrollbar thumb height in logical pixels.
+const SCROLLBAR_MIN_THUMB: f32 = 28.0;
 
 /// Converts a toolkit-agnostic [`Color`] to an opaque [`egui::Color32`].
 #[must_use]
@@ -712,6 +721,53 @@ pub fn cursor_rect_for_shape(
     }
 }
 
+/// Computes the slender macOS overlay scrollbar thumb rectangle for a pane when the buffer
+/// exceeds the visible viewport height.
+#[must_use]
+pub fn scrollbar_thumb_rect(
+    window_rect: egui::Rect,
+    scroll_line: usize,
+    visible_rows: usize,
+    total_lines: usize,
+    pixels_per_point: f32,
+) -> Option<egui::Rect> {
+    if total_lines <= visible_rows || window_rect.height() < SCROLLBAR_MIN_THUMB + 12.0 {
+        return None;
+    }
+    let track_top = window_rect.min.y + 6.0;
+    let track_bot = window_rect.max.y - 6.0;
+    let track_h = (track_bot - track_top).max(1.0);
+
+    let ratio = (visible_rows as f32 / total_lines as f32).clamp(0.05, 1.0);
+    let thumb_h = (track_h * ratio).clamp(SCROLLBAR_MIN_THUMB, track_h);
+    let max_scroll = total_lines.saturating_sub(1).max(1) as f32;
+    let progress = (scroll_line as f32 / max_scroll).clamp(0.0, 1.0);
+    let thumb_y = track_top + progress * (track_h - thumb_h);
+
+    let thumb = egui::Rect::from_min_size(
+        egui::Pos2::new(window_rect.max.x - SCROLLBAR_MARGIN - SCROLLBAR_WIDTH, thumb_y),
+        egui::Vec2::new(SCROLLBAR_WIDTH, thumb_h),
+    );
+    Some(snap_rect_to_pixels(thumb, pixels_per_point))
+}
+
+/// Converts a vertical pointer coordinate inside `window_rect` to a target 0-based `scroll_line`
+/// when dragging the macOS overlay scrollbar.
+#[must_use]
+pub fn scroll_line_from_pointer_y(
+    window_rect: egui::Rect,
+    pointer_y: f32,
+    total_lines: usize,
+) -> usize {
+    let track_top = window_rect.min.y + 6.0;
+    let track_h = (window_rect.height() - 12.0).max(1.0);
+    let t = ((pointer_y - track_top) / track_h).clamp(0.0, 1.0);
+    let max_scroll = total_lines.saturating_sub(1);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let target = (t * max_scroll as f32).round() as usize;
+    target.min(max_scroll)
+}
+
 /// Paints a single editor [`vimrs::Window`] inside `rect` using custom `egui::Painter` primitives.
 ///
 /// Only renders visible lines within the viewport so >50 MB files maintain smooth 60fps.
@@ -737,12 +793,33 @@ pub fn paint_window_and_cursor_rect(
     is_active: bool,
     metrics: GridMetrics,
 ) -> Option<egui::Rect> {
+    let spans = editor.highlights_for_window(window_id);
+    paint_window_with_spans(painter, rect, editor, window_id, is_active, metrics, &spans, None)
+}
+
+/// Paints a single editor [`vimrs::Window`] using precomputed syntax `spans` (avoiding per-frame
+/// tree-sitter re-queries and allocations when buffer content and scroll position are unchanged).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn paint_window_with_spans(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    editor: &Editor,
+    window_id: WindowId,
+    is_active: bool,
+    metrics: GridMetrics,
+    spans: &[Span],
+    hover_pos: Option<egui::Pos2>,
+) -> Option<egui::Rect> {
     let painter = painter.with_clip_rect(rect);
     let ppp = painter.pixels_per_point().max(1.0);
 
-    // Fetch mutable-borrow syntax highlights first, then snapshot immutable rendering state.
-    let spans = editor.highlights_for_window(window_id);
     let search_matches = editor.search_matches_for_window(window_id);
+    let matching_brackets = if is_active {
+        editor.matching_bracket_for_window(window_id)
+    } else {
+        None
+    };
     let selection = if is_active {
         editor.visual_selection()
     } else {
@@ -751,11 +828,12 @@ pub fn paint_window_and_cursor_rect(
 
     let mode = editor.mode();
     let cursor_shape = mode.cursor_shape();
-    let config = editor.config().editor.clone();
-    let theme = editor.theme().clone();
+    let config = &editor.config().editor;
+    let theme = editor.theme();
     let ui_colors = theme.ui;
+    let is_light = theme.is_light();
 
-    let window = editor.windows().iter().find(|w| w.id == window_id)?.clone();
+    let window = editor.windows().iter().find(|w| w.id == window_id)?;
 
     let buffer = editor.buffer(window.buffer_id)?;
     let total_lines = buffer.len_lines().max(1);
@@ -772,23 +850,26 @@ pub fn paint_window_and_cursor_rect(
         ppp,
     );
 
-    // 1. Background and gutter fills.
+    // 1. Background and seamless gutter fill.
     painter.rect_filled(
         rect,
         egui::CornerRadius::ZERO,
         to_color32(ui_colors.background),
     );
     if layout.gutter_cols > 0 {
-        painter.rect_filled(
-            layout.gutter_rect,
-            egui::CornerRadius::ZERO,
-            to_color32(ui_colors.gutter_bg),
-        );
+        if ui_colors.gutter_bg != ui_colors.background {
+            painter.rect_filled(
+                layout.gutter_rect,
+                egui::CornerRadius::ZERO,
+                to_color32(ui_colors.gutter_bg),
+            );
+        }
         let sep_x = snap_to_pixel(layout.gutter_rect.max.x, ppp);
+        let sep_color = to_color32(ui_colors.split_border).linear_multiply(0.55);
         painter.vline(
             sep_x,
             rect.y_range(),
-            egui::Stroke::new(1.0_f32 / ppp, to_color32(ui_colors.split_border)),
+            egui::Stroke::new(1.0_f32 / ppp, sep_color),
         );
     }
 
@@ -804,7 +885,7 @@ pub fn paint_window_and_cursor_rect(
     });
 
     let start_line = window.scroll_line;
-    let span_buckets = bucket_syntax_spans(&spans, start_line, layout.visible_rows, |group| {
+    let span_buckets = bucket_syntax_spans(spans, start_line, layout.visible_rows, |group| {
         to_color32(editor.color_for_highlight(group))
     });
     let match_buckets = bucket_search_matches(&search_matches, start_line, layout.visible_rows);
@@ -822,6 +903,9 @@ pub fn paint_window_and_cursor_rect(
     let text_origin_x = snap_to_pixel(layout.text_rect.min.x, ppp);
     let text_origin_y = snap_to_pixel(layout.text_rect.min.y, ppp);
     let gutter_right_x = snap_to_pixel(layout.gutter_rect.max.x - metrics.cell_width * 0.75, ppp);
+
+    // Reusable ASCII run buffer across all visible lines to minimize per-frame heap allocations.
+    let mut ascii_run = String::with_capacity(128);
 
     let mut rendered_cursor_rect: Option<egui::Rect> = None;
     let mut visual_row = 0usize;
@@ -872,9 +956,48 @@ pub fn paint_window_and_cursor_rect(
                 ppp,
             );
 
-            // 2. Current line highlight on active window.
-            if is_active && is_cursor_line {
-                painter.rect_filled(row_rect, egui::CornerRadius::ZERO, current_line_bg);
+            // 2. Current line highlight on active window (respects `:set cursorline`).
+            if is_active && is_cursor_line && config.cursorline {
+                let full_row_rect = snap_rect_to_pixels(
+                    egui::Rect::from_min_size(
+                        egui::Pos2::new(rect.min.x, row_y),
+                        egui::Vec2::new(rect.width(), metrics.cell_height),
+                    ),
+                    ppp,
+                );
+                painter.rect_filled(full_row_rect, egui::CornerRadius::ZERO, current_line_bg);
+            }
+
+            // 2b. Subtle vertical indentation guides on leading whitespace (like VS Code / Zed).
+            if subrow_idx == 0 && !line_text.is_empty() && tabstop >= 2 {
+                let mut lead_vcols = 0usize;
+                for ch in line_text.chars() {
+                    if ch == ' ' {
+                        lead_vcols += 1;
+                    } else if ch == '\t' {
+                        lead_vcols += tabstop - (lead_vcols % tabstop);
+                    } else {
+                        break;
+                    }
+                }
+                let guide_col_color = to_color32(ui_colors.split_border).linear_multiply(0.45);
+                let mut gcol = tabstop;
+                while gcol < lead_vcols {
+                    if gcol >= window.scroll_col
+                        && gcol < window.scroll_col.saturating_add(layout.visible_cols)
+                    {
+                        let gx = snap_to_pixel(
+                            text_origin_x + (gcol - window.scroll_col) as f32 * metrics.cell_width,
+                            ppp,
+                        );
+                        painter.vline(
+                            gx,
+                            row_y..=(row_y + metrics.cell_height),
+                            egui::Stroke::new(1.0_f32 / ppp, guide_col_color),
+                        );
+                    }
+                    gcol += tabstop;
+                }
             }
 
             // 3. Gutter line number (shown on the first visual sub-row of the logical line).
@@ -930,7 +1053,28 @@ pub fn paint_window_and_cursor_rect(
                 }
 
                 if is_in_search_match(line_matches, cell.grapheme_idx) {
-                    painter.rect_filled(cell_rect, egui::CornerRadius::ZERO, search_match_bg);
+                    painter.rect_filled(cell_rect, egui::CornerRadius::same(2), search_match_bg);
+                }
+
+                // Matching bracket pair outline (`()`, `[]`, `{}`).
+                if let Some((b1, b2)) = matching_brackets {
+                    let here = Position::new(line_idx, cell.grapheme_idx);
+                    if here == b1 || here == b2 {
+                        let accent = to_color32(ui_colors.split_border_active);
+                        let fill = egui::Color32::from_rgba_unmultiplied(
+                            accent.r(),
+                            accent.g(),
+                            accent.b(),
+                            if is_light { 0x22 } else { 0x2A },
+                        );
+                        painter.rect_filled(cell_rect, egui::CornerRadius::same(3), fill);
+                        painter.rect_stroke(
+                            cell_rect,
+                            egui::CornerRadius::same(3),
+                            egui::Stroke::new(1.0_f32 / ppp, accent.linear_multiply(0.85)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                 }
 
                 if is_cursor_line && cell.grapheme_idx == window.cursor.pos.col_grapheme {
@@ -974,7 +1118,7 @@ pub fn paint_window_and_cursor_rect(
             // 5. Text glyphs: batch contiguous single-width ASCII runs with the same color,
             //    and place non-ASCII graphemes (Thai combining clusters, CJK, emoji) at their
             //    exact grid cell coordinate to prevent column drift.
-            let mut ascii_run = String::new();
+            ascii_run.clear();
             let mut run_start_col = 0usize;
             let mut run_next_col = 0usize;
             let mut run_color = default_fg;
@@ -1046,7 +1190,7 @@ pub fn paint_window_and_cursor_rect(
 
             // 6. Cursor on a cell inside this visual sub-row.
             if let Some((cur_cell, cur_rect)) = active_block_cursor_cell {
-                painter.rect_filled(cur_rect, egui::CornerRadius::ZERO, cursor_bg);
+                painter.rect_filled(cur_rect, egui::CornerRadius::same(2), cursor_bg);
                 if !cur_cell.is_tab && cur_cell.text != " " {
                     painter.text(
                         egui::Pos2::new(cur_rect.min.x, row_center_y),
@@ -1069,8 +1213,6 @@ pub fn paint_window_and_cursor_rect(
             }
 
             // Handle EOL / empty-line cursor on the final visual sub-row of `cursor_line`.
-            // Guard `col_grapheme >= cells.len()` so a cursor scrolled off-screen to the left
-            // is never mistakenly drawn at end-of-line.
             if is_cursor_line
                 && !cursor_painted_on_line
                 && subrow_idx == last_subrow_idx
@@ -1101,7 +1243,7 @@ pub fn paint_window_and_cursor_rect(
                     );
                     rendered_cursor_rect = Some(cur_rect);
                     if is_active && cursor_shape == CursorShape::Block {
-                        painter.rect_filled(cur_rect, egui::CornerRadius::ZERO, cursor_bg);
+                        painter.rect_filled(cur_rect, egui::CornerRadius::same(2), cursor_bg);
                     } else {
                         paint_non_block_or_inactive_cursor(
                             &painter,
@@ -1122,21 +1264,118 @@ pub fn paint_window_and_cursor_rect(
         line_idx += 1;
     }
 
-    // Paint Vim-style `~` markers for viewport rows past end-of-file.
-    while visual_row < layout.visible_rows {
-        let row_y = snap_to_pixel(text_origin_y + visual_row as f32 * metrics.cell_height, ppp);
-        let row_center_y = row_y + metrics.cell_height * 0.5;
+    // 7. Calm beginner-friendly empty-scratch welcome hint (adapts to Standard vs Vim mode).
+    if is_active && buffer.path().is_none() && buffer.is_empty() && layout.text_rect.height() > 160.0
+    {
+        let center = layout.text_rect.center();
+        let whisper_title = default_fg.linear_multiply(0.55);
+        let whisper_sub = gutter_fg.linear_multiply(0.95);
+        let whisper_hint = gutter_fg.linear_multiply(0.75);
+        let subtitle = if editor.is_vim_mode() {
+            "Vim Mode  ·  Press i to type  ·  Ctrl+Shift+V for Standard Mode"
+        } else {
+            "Start typing right away  ·  Ctrl+S Save  ·  Ctrl+F Find  ·  Ctrl+/ Comment"
+        };
+        let extra = "F2 Files   ·   Ctrl+Shift+X VS Code Themes   ·   Ctrl+, Settings   ·   F1 Shortcuts";
         painter.text(
-            egui::Pos2::new(text_origin_x, row_center_y),
-            egui::Align2::LEFT_CENTER,
-            "~",
-            font_id.clone(),
-            gutter_fg,
+            egui::Pos2::new(center.x, center.y - 24.0),
+            egui::Align2::CENTER_CENTER,
+            "Vimrs Code Editor",
+            egui::FontId::proportional(20.0),
+            whisper_title,
         );
-        visual_row += 1;
+        painter.text(
+            egui::Pos2::new(center.x, center.y + 4.0),
+            egui::Align2::CENTER_CENTER,
+            subtitle,
+            egui::FontId::proportional(13.0),
+            whisper_sub,
+        );
+        painter.text(
+            egui::Pos2::new(center.x, center.y + 26.0),
+            egui::Align2::CENTER_CENTER,
+            extra,
+            egui::FontId::proportional(11.5),
+            whisper_hint,
+        );
+    }
+
+    // 8. Slender macOS overlay scrollbar thumb when the document overflows the viewport.
+    if let Some(thumb_rect) = scrollbar_thumb_rect(
+        rect,
+        window.scroll_line,
+        layout.visible_rows,
+        total_lines,
+        ppp,
+    ) {
+        let hovered = hover_pos.is_some_and(|p| thumb_rect.expand(4.0).contains(p));
+        let alpha = if hovered { 0x88 } else { 0x44 };
+        let thumb_color = if is_light {
+            egui::Color32::from_rgba_unmultiplied(0x1D, 0x1D, 0x1F, alpha)
+        } else {
+            egui::Color32::from_rgba_unmultiplied(0xE6, 0xE8, 0xEE, alpha)
+        };
+        painter.rect_filled(thumb_rect, egui::CornerRadius::same(3), thumb_color);
     }
 
     rendered_cursor_rect
+}
+
+/// Paints muted inline AI ghost text (e.g. GitHub Copilot) directly after `cursor_rect`.
+pub fn paint_inline_ghost_text(
+    painter: &egui::Painter,
+    clip_rect: egui::Rect,
+    cursor_rect: egui::Rect,
+    first_line: &str,
+    extra_lines: usize,
+    font_size: f32,
+    theme: &vimrs::config::Theme,
+) {
+    if first_line.is_empty() && extra_lines == 0 {
+        return;
+    }
+    let painter = painter.with_clip_rect(clip_rect);
+    let ghost_col = to_color32(theme.ui.gutter_fg).linear_multiply(1.05);
+    let font_id = egui::FontId::monospace(font_size.max(6.0));
+    let center_y = cursor_rect.center().y;
+    let start_x = cursor_rect.min.x + 2.0;
+
+    let mut next_x = start_x;
+    if !first_line.is_empty() {
+        let galley = painter.layout_no_wrap(first_line.to_owned(), font_id, ghost_col);
+        next_x += galley.size().x + 8.0;
+        painter.galley(
+            egui::Pos2::new(start_x, center_y - galley.size().y * 0.5),
+            galley,
+            ghost_col,
+        );
+    }
+
+    let hint = if extra_lines > 0 {
+        format!("+{extra_lines}L · Tab")
+    } else {
+        String::from("Tab")
+    };
+    let hint_font = egui::FontId::proportional(10.0);
+    let hint_galley = painter.layout_no_wrap(hint, hint_font, ghost_col);
+    let pill = egui::Rect::from_min_size(
+        egui::Pos2::new(next_x, center_y - 7.5),
+        egui::Vec2::new(hint_galley.size().x + 8.0, 15.0),
+    );
+    if pill.max.x < clip_rect.max.x - 4.0 {
+        let pill_bg = egui::Color32::from_rgba_unmultiplied(
+            ghost_col.r(),
+            ghost_col.g(),
+            ghost_col.b(),
+            0x22,
+        );
+        painter.rect_filled(pill, egui::CornerRadius::same(4), pill_bg);
+        painter.galley(
+            egui::Pos2::new(pill.min.x + 4.0, center_y - hint_galley.size().y * 0.5),
+            hint_galley,
+            ghost_col,
+        );
+    }
 }
 
 fn paint_non_block_or_inactive_cursor(
@@ -1150,11 +1389,11 @@ fn paint_non_block_or_inactive_cursor(
 ) {
     if is_active {
         let geom = snap_rect_to_pixels(cursor_rect_for_shape(cell_rect, shape, ppp), ppp);
-        painter.rect_filled(geom, egui::CornerRadius::ZERO, cursor_bg);
+        painter.rect_filled(geom, egui::CornerRadius::same(1), cursor_bg);
     } else {
         painter.rect_stroke(
             cell_rect,
-            egui::CornerRadius::ZERO,
+            egui::CornerRadius::same(2),
             egui::Stroke::new(1.0_f32, inactive_color),
             egui::StrokeKind::Inside,
         );

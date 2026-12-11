@@ -9,6 +9,7 @@
 
 pub mod highlighter;
 pub mod language;
+pub mod lexical;
 
 pub use highlighter::{
     highlight, highlight_with_language, HighlightGroup, Highlighter, Span, TreeEdit,

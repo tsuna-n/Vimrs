@@ -8,8 +8,13 @@
 #![warn(missing_docs)]
 
 pub mod theme;
+pub mod vscode_theme;
 
 pub use theme::{Color, SyntaxPalette, Theme, UiPalette};
+pub use vscode_theme::{
+    find_installed_theme_by_name, load_vscode_theme_file, scan_extensions_dir, InstalledExtension,
+    InstalledThemeEntry,
+};
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -31,6 +36,10 @@ pub enum ConfigError {
     /// Invalid hex color string (expected `#RRGGBB`).
     #[error("invalid color '{0}': expected '#RRGGBB'")]
     InvalidColor(String),
+
+    /// Failed to serialize configuration back to TOML.
+    #[error("failed to serialize TOML configuration: {0}")]
+    TomlSerialize(#[from] toml::ser::Error),
 }
 
 /// Editable behavioral and display options persisted in `config.toml`.
@@ -49,6 +58,25 @@ pub struct EditorConfig {
     pub expandtab: bool,
     /// Minimum visible lines kept above/below cursor while scrolling.
     pub scrolloff: usize,
+    /// Highlight the active cursor line (`:set cursorline`).
+    pub cursorline: bool,
+    /// Case-insensitive search default (`:set ignorecase`).
+    pub ignorecase: bool,
+    /// Override `ignorecase` when search pattern contains uppercase letters (`:set smartcase`).
+    pub smartcase: bool,
+    /// Enable Neovim modal editing (`false` = beginner-friendly Standard coding mode).
+    pub vim_mode: bool,
+    /// Automatically close brackets/quotes and auto-indent on Enter while coding.
+    pub auto_pairs: bool,
+    /// Automatically close & rename HTML/JSX tags and enable Emmet-lite + Tailwind autocomplete.
+    pub auto_tag: bool,
+    /// Enable GitHub Copilot inline AI suggestions via local `copilot-language-server`.
+    pub copilot_enabled: bool,
+    /// Map Thai (Kedmanee) physical keys to US Vim commands in Normal/Visual/Operator-pending modes.
+    pub thai_langmap: bool,
+    /// Enable custom `h/u/j/k` movement (`l` = Undo), `<Space>` leader keymaps, `<C-h/u/j/k>`
+    /// window focus, `<CR>` next match, `<C-a>` select all, and `<C-z>` insert undo.
+    pub hujk_navigation: bool,
     /// Monospace font family name.
     pub font_family: String,
     /// Monospace font size in logical points.
@@ -66,6 +94,15 @@ impl Default for EditorConfig {
             tabstop: 4,
             expandtab: true,
             scrolloff: 3,
+            cursorline: true,
+            ignorecase: false,
+            smartcase: false,
+            vim_mode: true,
+            auto_pairs: false,
+            auto_tag: false,
+            copilot_enabled: false,
+            thai_langmap: false,
+            hujk_navigation: false,
             font_family: String::from("Monospace"),
             font_size: 14.0,
             theme: String::from("classic-dark"),
@@ -126,6 +163,77 @@ impl Config {
     /// Returns [`ConfigError::Toml`] if the TOML is malformed.
     pub fn from_toml(toml_str: &str) -> Result<Self, ConfigError> {
         Ok(toml::from_str(toml_str)?)
+    }
+
+    /// Returns the effective [`Theme`] honoring `editor.theme` preset names (and installed VS Code
+    /// themes) when no explicit `[theme]` overrides were configured.
+    #[must_use]
+    pub fn resolved_theme(&self) -> Theme {
+        if self.theme == Theme::classic_dark() && self.editor.theme != "classic-dark" {
+            if let Some(preset) = Theme::by_name(&self.editor.theme) {
+                return preset;
+            }
+            if let Some(ext_dir) = Self::extensions_dir() {
+                if let Some(installed) =
+                    find_installed_theme_by_name(&[ext_dir], &self.editor.theme)
+                {
+                    return installed;
+                }
+            }
+        }
+        self.theme.clone()
+    }
+
+    /// Returns the default directory where Vimrs stores installed extensions
+    /// (`~/.config/vimrs/extensions`).
+    #[must_use]
+    pub fn extensions_dir() -> Option<PathBuf> {
+        Self::default_path()
+            .and_then(|p| p.parent().map(|dir| dir.join("extensions")))
+    }
+
+    /// Returns the standard VS Code user extensions directory (`~/.vscode/extensions`), if `$HOME`
+    /// is available.
+    #[must_use]
+    pub fn vscode_extensions_dir() -> Option<PathBuf> {
+        #[cfg(windows)]
+        let home = std::env::var_os("USERPROFILE");
+        #[cfg(not(windows))]
+        let home = std::env::var_os("HOME");
+        home.filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join(".vscode").join("extensions"))
+    }
+
+    /// Persists this [`Config`] to [`Config::default_path`], creating parent directories if needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] if the path cannot be resolved, serialized, or written.
+    pub fn save_default(&self) -> Result<PathBuf, ConfigError> {
+        let Some(path) = Self::default_path() else {
+            return Err(ConfigError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "could not resolve config directory",
+            )));
+        };
+        self.save_to_path(&path)?;
+        Ok(path)
+    }
+
+    /// Persists this [`Config`] atomically to `path` in pretty TOML format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::TomlSerialize`] or [`ConfigError::Io`] on failure.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), ConfigError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let body = toml::to_string_pretty(self)?;
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, body)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
     }
 
     fn load_or_default(path: Option<&Path>) -> Self {

@@ -14,6 +14,7 @@ members = [
     "crates/syntax",
     "crates/config",
     "crates/ui",
+    "crates/agents",
 ]
 
 [workspace.package]
@@ -31,6 +32,14 @@ vimrs-modal = { path = "crates/modal" }
 vimrs-ex = { path = "crates/ex" }
 vimrs-syntax = { path = "crates/syntax" }
 vimrs-config = { path = "crates/config" }
+vimrs-agents = { path = "crates/agents" }
+
+agent-client-protocol = "5.8"
+rmcp = { version = "3.13", default-features = false, features = ["server", "macros", "transport-async-rw", "transport-io"] }
+schemars = "1"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 
 ropey = "1.6"
 unicode-segmentation = "1.12"
@@ -43,6 +52,7 @@ tree-sitter-toml-ng = "0.7"
 tree-sitter-json = "0.24"
 regex = "1.12"
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 toml = "0.8"
 thiserror = "2.0"
 anyhow = "1.0"

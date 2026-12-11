@@ -252,7 +252,6 @@ static JSON_SPEC: OnceLock<Result<LanguageSpec, String>> = OnceLock::new();
 
 fn language_spec(language: LanguageId) -> Result<Option<&'static LanguageSpec>, SyntaxError> {
     let slot = match language {
-        LanguageId::PlainText => return Ok(None),
         LanguageId::Rust => RUST_SPEC.get_or_init(|| {
             let query = format!(
                 "{}\n\
@@ -289,6 +288,7 @@ fn language_spec(language: LanguageId) -> Result<Option<&'static LanguageSpec>, 
             );
             LanguageSpec::compile(tree_sitter_json::LANGUAGE.into(), "json", &query)
         }),
+        _ => return Ok(None),
     };
 
     match slot {
@@ -724,6 +724,11 @@ impl Highlighter {
         }
 
         let Some(spec) = language_spec(language)? else {
+            self.parser.reset();
+            self.inline_parser = None;
+            self.language = language;
+            self.tree = None;
+            self.last_version = None;
             return Ok(());
         };
         let mut next_inline = None;
@@ -760,7 +765,7 @@ impl Highlighter {
     ///
     /// Returns [`SyntaxError`] if incremental re-parsing fails.
     pub fn apply_edit(&mut self, buffer: &Buffer, edit: TreeEdit) -> Result<(), SyntaxError> {
-        if self.language == LanguageId::PlainText {
+        if matches!(language_spec(self.language), Ok(None)) {
             self.tree = None;
             self.last_version = Some(buffer.version());
             return Ok(());
@@ -808,7 +813,9 @@ impl Highlighter {
 
         let spec = match language_spec(self.language) {
             Ok(Some(spec)) => spec,
-            Ok(None) => return Vec::new(),
+            Ok(None) => {
+                return crate::lexical::highlight_lexical_lines(buffer, visible, self.language);
+            }
             Err(err) => {
                 tracing::warn!(
                     language = self.language.display_name(),

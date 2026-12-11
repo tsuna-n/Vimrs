@@ -5,21 +5,38 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use vimrs_config::{Color, Config, Theme};
+use vimrs_config::{find_installed_theme_by_name, Color, Config, Theme};
 use vimrs_core::grapheme::{grapheme_count, prev_grapheme_boundary};
-use vimrs_core::{Buffer, BufferId, CoreError, Cursor, Position, Range, Selection};
+use vimrs_core::{
+    Buffer, BufferId, CoreError, Cursor, Edit, Position, Range, Selection, SelectionKind,
+    Transaction,
+};
 use vimrs_ex::{
     check_dirty_guard, read_file, substitute, write_file_atomic, ExCommand, ExError, History,
-    OptionToggle, SearchDirection, SearchEngine, SearchMatch, SetOption,
+    OptionToggle, SearchDirection, SearchEngine, SearchMatch, SetOption, SetOptionQuery,
 };
 use vimrs_modal::{
-    Action, CommandLineEvent, CommandLineKind, CursorShape, KeyEvent, ModalEngine, ModalError,
-    ModalOutcome, Mode, Motion, ScrollAction, SearchRequest, ViewportContext, WindowAction,
+    Action, CommandLineEvent, CommandLineKind, CursorShape, KeyCode, KeyEvent, ModalEngine,
+    ModalError, ModalOutcome, Mode, Motion, ScrollAction, SearchRequest, ViewportContext,
+    WindowAction,
 };
 use vimrs_syntax::{HighlightGroup, Highlighter, LanguageId, Span};
 
 use crate::clipboard::{Clipboard, MemoryClipboard};
+use crate::coding::{
+    build_duplicate_lines_transaction, build_indent_transaction, build_toggle_comment_transaction,
+    closing_pair_for, find_matching_bracket, is_closing_pair_char, smart_enter_plan,
+    word_bounds_at,
+};
 use crate::hooks::{EditorEvent, EditorHook};
+use crate::keymap::{
+    apply_hujk_remap, apply_thai_langmap, match_leader_sequence, LeaderCommand, LeaderStep,
+};
+use crate::web_assist::{
+    compute_web_completions, detect_auto_close_tag, extract_opening_tag_at_cursor,
+    find_matching_closing_tag, find_unclosed_outer_tag, smart_html_tag_enter, supports_html_tags,
+    try_emmet_expand, CompletionItem,
+};
 use crate::window::{NavDirection, SplitDirection, SplitLayout, Window, WindowId};
 
 /// Errors returned by high-level [`Editor`] operations.
@@ -78,6 +95,24 @@ pub struct CommandLineState {
     pub cursor_col: usize,
 }
 
+/// One-shot UI panel/action request triggered by an Ex command (e.g. `:ext`, `:settings`, `:Runcode`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum UiPanelRequest {
+    /// No panel requested.
+    #[default]
+    None,
+    /// Open the VS Code / Open VSX Extensions panel.
+    OpenExtensions,
+    /// Open the interactive Neovim / macOS Settings panel.
+    OpenSettings,
+    /// Open or toggle the AI Team / Agents workspace (`:Agents`).
+    OpenAgents,
+    /// Stop all running AI agents immediately (`:AgentStop`).
+    AgentStop,
+    /// Run the saved active source file in an external terminal (`:Runcode [args...]`).
+    Runcode(Vec<String>),
+}
+
 /// Complete headless Vimrs editor instance.
 ///
 /// Data flow:
@@ -102,6 +137,10 @@ pub struct Editor {
     message: Option<String>,
     is_error_message: bool,
     should_quit: bool,
+    pending_ui_request: UiPanelRequest,
+    leader_active: bool,
+    leader_seq: String,
+    standard_selection: Option<Selection>,
     clipboard: Box<dyn Clipboard>,
     hooks: Vec<Box<dyn EditorHook>>,
 }
@@ -142,6 +181,11 @@ impl Editor {
             highlighters.insert(buf_id, hl);
         }
 
+        let mut modal = ModalEngine::new();
+        if !config.editor.vim_mode {
+            modal.set_mode(Mode::Insert);
+        }
+
         Self {
             config,
             buffers: vec![buffer],
@@ -150,7 +194,7 @@ impl Editor {
             split_layout: SplitLayout::new(win_id),
             next_buffer_id: 2,
             next_window_id: 2,
-            modal: ModalEngine::new(),
+            modal,
             search: SearchEngine::new(),
             ex_history: History::new(),
             search_history: History::new(),
@@ -161,6 +205,10 @@ impl Editor {
             message: None,
             is_error_message: false,
             should_quit: false,
+            pending_ui_request: UiPanelRequest::None,
+            leader_active: false,
+            leader_seq: String::new(),
+            standard_selection: None,
             clipboard: Box::new(MemoryClipboard::new()),
             hooks: Vec::new(),
         }
@@ -279,6 +327,185 @@ impl Editor {
     /// Returns [`EditorError`] if an unexpected internal error occurs (user-facing Ex errors
     /// such as dirty-buffer protection are captured into the status message).
     pub fn handle_key(&mut self, key: KeyEvent) -> Result<(), EditorError> {
+        let cur_mode = self.modal.mode();
+
+        // Standard (beginner-friendly, modeless) coding mode handles editing directly unless
+        // the Spotlight command/search prompt (`:` / `/`) is currently open.
+        if !self.config.editor.vim_mode {
+            if self.cmdline.active {
+                let res = self.handle_key_inner(key);
+                if !self.cmdline.active && !self.config.editor.vim_mode {
+                    self.modal.set_mode(Mode::Insert);
+                }
+                return res;
+            }
+            return self.handle_standard_key(key);
+        }
+
+        // Vim Insert mode smart auto-pairs / auto-tag when enabled.
+        if matches!(cur_mode, Mode::Insert)
+            && (self.config.editor.auto_pairs || self.config.editor.auto_tag)
+            && self.try_handle_smart_insert_key(key)
+        {
+            return Ok(());
+        }
+
+        let pending_snapshot = self.modal.pending_keys().to_owned();
+
+        // 1. Optional Thai Kedmanee `langmap` (Normal/Visual/Operator-pending only; Insert stays Thai).
+        let key = if self.config.editor.thai_langmap {
+            apply_thai_langmap(key, cur_mode, &pending_snapshot)
+        } else {
+            key
+        };
+
+        // 2. Optional user Neovim profile (`h/u/j/k` + `<Space>` leader + `<C-h/u/j/k>` + `<C-a>` + `<C-z>`).
+        if self.config.editor.hujk_navigation {
+            // `<C-a>` in Normal / Insert / Visual -> Select all (`<Esc>ggVG`).
+            if key.modifiers.ctrl
+                && !key.modifiers.alt
+                && key.code == KeyCode::Char('a')
+                && !matches!(cur_mode, Mode::CommandLine(_))
+            {
+                self.leader_active = false;
+                self.leader_seq.clear();
+                for raw in [
+                    KeyEvent::esc(),
+                    KeyEvent::char('g'),
+                    KeyEvent::char('g'),
+                    KeyEvent::char('V'),
+                    KeyEvent::char('G'),
+                ] {
+                    self.handle_key_inner(raw)?;
+                }
+                return Ok(());
+            }
+
+            // `<C-z>` in Insert mode -> Undo while remaining in Insert mode (`<C-o>u`).
+            if matches!(cur_mode, Mode::Insert)
+                && key.modifiers.ctrl
+                && !key.modifiers.alt
+                && key.code == KeyCode::Char('z')
+            {
+                let buf_idx = self.active_buffer_index();
+                let win_idx = self.active_window_index();
+                if let Some(pos) = self.buffers[buf_idx].undo() {
+                    let tabstop = self.config.editor.tabstop.max(1);
+                    let clamped = self.buffers[buf_idx].clamp_position(pos, true);
+                    self.windows[win_idx].cursor.pos = clamped;
+                    self.windows[win_idx].cursor.desired_col =
+                        self.buffers[buf_idx].visual_col(clamped, tabstop);
+                    let buf_id = self.buffers[buf_idx].id();
+                    let active_id = self.active_window;
+                    self.clamp_windows_for_buffer(buf_id, Some(active_id));
+                    self.ensure_active_cursor_visible();
+                }
+                return Ok(());
+            }
+
+            // `<C-h/u/j/k>` in Normal mode -> move focus between split windows.
+            if matches!(cur_mode, Mode::Normal)
+                && pending_snapshot.is_empty()
+                && !self.leader_active
+                && key.modifiers.ctrl
+                && !key.modifiers.alt
+            {
+                let win_act = match key.code {
+                    KeyCode::Char('h') => Some(WindowAction::FocusLeft),
+                    KeyCode::Char('u') => Some(WindowAction::FocusUp),
+                    KeyCode::Char('j') => Some(WindowAction::FocusDown),
+                    KeyCode::Char('k') => Some(WindowAction::FocusRight),
+                    _ => None,
+                };
+                if let Some(act) = win_act {
+                    self.handle_window_action(act);
+                    return Ok(());
+                }
+            }
+
+            // `<Space>` Leader key sequences in Normal mode.
+            if matches!(cur_mode, Mode::Normal) && pending_snapshot.is_empty() {
+                if self.leader_active {
+                    self.clear_message();
+                    if key.code == KeyCode::Escape {
+                        self.leader_active = false;
+                        self.leader_seq.clear();
+                        return Ok(());
+                    }
+                    if let KeyCode::Char(ch) = key.code {
+                        if !key.modifiers.ctrl && !key.modifiers.alt {
+                            self.leader_seq.push(ch);
+                            match match_leader_sequence(&self.leader_seq) {
+                                LeaderStep::Pending => return Ok(()),
+                                LeaderStep::Matched(cmd) => {
+                                    self.leader_active = false;
+                                    self.leader_seq.clear();
+                                    self.execute_leader_command(cmd);
+                                    return Ok(());
+                                }
+                                LeaderStep::Cancelled => {
+                                    self.leader_active = false;
+                                    self.leader_seq.clear();
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                    self.leader_active = false;
+                    self.leader_seq.clear();
+                    return Ok(());
+                } else if key == KeyEvent::char(' ') {
+                    self.clear_message();
+                    self.leader_active = true;
+                    self.leader_seq.clear();
+                    return Ok(());
+                }
+            } else {
+                self.leader_active = false;
+                self.leader_seq.clear();
+            }
+
+            let remapped = apply_hujk_remap(key, cur_mode, &pending_snapshot);
+            return self.handle_key_inner(remapped);
+        }
+
+        self.handle_key_inner(key)
+    }
+
+    fn execute_leader_command(&mut self, cmd: LeaderCommand) {
+        match cmd {
+            LeaderCommand::Save => {
+                let _ = self.save_active_buffer();
+            }
+            LeaderCommand::Quit => {
+                self.close_active_window(false);
+            }
+            LeaderCommand::Search => {
+                self.open_search_prompt();
+            }
+            LeaderCommand::NoHighlight => {
+                self.search.clear_highlight();
+            }
+            LeaderCommand::BufferNext => {
+                self.cycle_buffer(true);
+            }
+            LeaderCommand::BufferPrev => {
+                self.cycle_buffer(false);
+            }
+            LeaderCommand::BufferDelete => {
+                let active_buf = self.active_window().buffer_id;
+                let _ = self.close_buffer(active_buf, false);
+            }
+            LeaderCommand::SplitVertical => {
+                self.split_vertical();
+            }
+            LeaderCommand::SplitHorizontal => {
+                self.split_horizontal();
+            }
+        }
+    }
+
+    fn handle_key_inner(&mut self, key: KeyEvent) -> Result<(), EditorError> {
         let prev_mode = self.modal.mode();
         let prev_win_idx = self.active_window_index();
         let prev_buf_id = self.windows[prev_win_idx].buffer_id;
@@ -474,6 +701,12 @@ impl Editor {
                     .display_name()
             });
 
+        let pending_keys = if self.leader_active {
+            format!("<Space>{}", self.leader_seq)
+        } else {
+            self.modal.pending_keys().to_owned()
+        };
+
         StatusInfo {
             mode,
             cursor_shape: mode.cursor_shape(),
@@ -483,7 +716,7 @@ impl Editor {
             col: win.cursor.pos.col_grapheme.saturating_add(1),
             total_lines: buf.len_lines(),
             filetype,
-            pending_keys: self.modal.pending_keys().to_owned(),
+            pending_keys,
             message: self.message.clone(),
             is_error_message: self.is_error_message,
         }
@@ -537,10 +770,20 @@ impl Editor {
         }
     }
 
-    /// Returns the active visual [`Selection`] if the editor is in a Visual mode.
+    /// Returns the active visual [`Selection`] if the editor is in a Visual mode or has an
+    /// active mouse / Standard-mode selection.
     #[must_use]
     pub fn visual_selection(&self) -> Option<Selection> {
-        self.modal.visual_selection(self.active_window().cursor.pos)
+        self.standard_selection
+            .or_else(|| self.modal.visual_selection(self.active_window().cursor.pos))
+    }
+
+    /// Finds the matching bracket pair `(origin, partner)` for the cursor in `window_id`.
+    #[must_use]
+    pub fn matching_bracket_for_window(&self, window_id: WindowId) -> Option<(Position, Position)> {
+        let win = self.windows.iter().find(|w| w.id == window_id)?;
+        let buf = self.buffer(win.buffer_id)?;
+        find_matching_bracket(buf, win.cursor.pos)
     }
 
     /// Returns tree-sitter highlight [`Span`]s restricted to the visible lines of `window_id`.
@@ -593,7 +836,8 @@ impl Editor {
                     return Vec::new();
                 }
                 let mut preview = SearchEngine::new();
-                if preview.set_pattern(&self.cmdline.text, dir).is_ok() {
+                let pat = self.effective_search_pattern(&self.cmdline.text);
+                if preview.set_pattern(&pat, dir).is_ok() {
                     return preview.matches_in_lines(buf, visible);
                 }
                 return Vec::new();
@@ -628,6 +872,624 @@ impl Editor {
             cur.saturating_sub(delta_lines.unsigned_abs())
         };
         self.windows[win_idx].scroll_line = next;
+    }
+
+    /// Sets the top visible 0-based `scroll_line` of `window_id`, clamped to valid buffer lines.
+    pub fn set_window_scroll_line(&mut self, window_id: WindowId, scroll_line: usize) {
+        let Some(win_idx) = self.windows.iter().position(|w| w.id == window_id) else {
+            return;
+        };
+        let buf_id = self.windows[win_idx].buffer_id;
+        let max_scroll = self
+            .buffer(buf_id)
+            .map_or(0, |b| b.len_lines().saturating_sub(1));
+        self.windows[win_idx].scroll_line = scroll_line.min(max_scroll);
+    }
+
+    /// Scrolls `window_id` horizontally by `delta_cols` (positive scrolls right, negative left)
+    /// when soft-wrap is disabled (matches `<S-ScrollWheelUp/Down>` horizontal scrolling).
+    pub fn scroll_window_horizontal(&mut self, window_id: WindowId, delta_cols: isize) {
+        if self.config.editor.wrap {
+            return;
+        }
+        let Some(win_idx) = self.windows.iter().position(|w| w.id == window_id) else {
+            return;
+        };
+        let cur = self.windows[win_idx].scroll_col;
+        let next = if delta_cols >= 0 {
+            cur.saturating_add(delta_cols.unsigned_abs())
+        } else {
+            cur.saturating_sub(delta_cols.unsigned_abs())
+        };
+        self.windows[win_idx].scroll_col = next;
+    }
+
+    /// Replaces the active color [`Theme`] and updates `config.editor.theme`.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.config.editor.theme.clone_from(&theme.name);
+        self.config.theme = theme;
+    }
+
+    /// Sets the monospace editor font size in logical points, clamped to `8.0..=36.0`.
+    pub fn set_font_size(&mut self, font_size: f32) {
+        if font_size.is_finite() {
+            self.config.editor.font_size = font_size.clamp(8.0, 36.0);
+        }
+    }
+
+    /// Toggles soft line wrapping (`:set wrap!`).
+    pub fn toggle_wrap(&mut self) {
+        self.config.editor.wrap = !self.config.editor.wrap;
+    }
+
+    /// Toggles absolute line numbers in the gutter (`:set number!`).
+    pub fn toggle_line_numbers(&mut self) {
+        self.config.editor.number = !self.config.editor.number;
+    }
+
+    /// Toggles relative line numbers in the gutter (`:set relativenumber!`).
+    pub fn toggle_relative_numbers(&mut self) {
+        self.config.editor.relativenumber = !self.config.editor.relativenumber;
+    }
+
+    /// Toggles expanding tabs into spaces (`:set expandtab!`).
+    pub fn toggle_expandtab(&mut self) {
+        self.config.editor.expandtab = !self.config.editor.expandtab;
+    }
+
+    /// Toggles active cursor-line highlight (`:set cursorline!`).
+    pub fn toggle_cursorline(&mut self) {
+        self.config.editor.cursorline = !self.config.editor.cursorline;
+    }
+
+    /// Toggles case-insensitive search (`:set ignorecase!`).
+    pub fn toggle_ignorecase(&mut self) {
+        self.config.editor.ignorecase = !self.config.editor.ignorecase;
+    }
+
+    /// Toggles smart-case search (`:set smartcase!`).
+    pub fn toggle_smartcase(&mut self) {
+        self.config.editor.smartcase = !self.config.editor.smartcase;
+    }
+
+    /// Toggles Thai Kedmanee Normal/Visual key mapping (`:set thailangmap!`).
+    pub fn toggle_thai_langmap(&mut self) {
+        self.config.editor.thai_langmap = !self.config.editor.thai_langmap;
+    }
+
+    /// Toggles custom `h/u/j/k` (`l` = Undo) + `<Space>` leader keymaps (`:set hujk!`).
+    pub fn toggle_hujk_navigation(&mut self) {
+        self.config.editor.hujk_navigation = !self.config.editor.hujk_navigation;
+        self.leader_active = false;
+        self.leader_seq.clear();
+    }
+
+    /// Returns `true` when Neovim modal editing is active (`false` = Standard coding mode).
+    #[must_use]
+    pub const fn is_vim_mode(&self) -> bool {
+        self.config.editor.vim_mode
+    }
+
+    /// Switches between Neovim modal mode (`true`) and beginner-friendly Standard mode (`false`).
+    pub fn set_vim_mode(&mut self, enabled: bool) {
+        self.config.editor.vim_mode = enabled;
+        self.leader_active = false;
+        self.leader_seq.clear();
+        self.standard_selection = None;
+        if enabled {
+            if !self.cmdline.active {
+                self.modal.set_mode(Mode::Normal);
+            }
+            self.set_info("Mode: Vim (Modal)".to_owned());
+        } else {
+            if !self.cmdline.active {
+                self.modal.set_mode(Mode::Insert);
+            }
+            self.set_info("Mode: Standard Coding (Beginner-friendly)".to_owned());
+        }
+    }
+
+    /// Toggles between Standard coding mode and Vim modal mode (`:set vim!`).
+    pub fn toggle_vim_mode(&mut self) {
+        self.set_vim_mode(!self.config.editor.vim_mode);
+    }
+
+    /// Toggles auto-closing brackets/quotes and smart auto-indent (`:set autopairs!`).
+    pub fn toggle_auto_pairs(&mut self) {
+        self.config.editor.auto_pairs = !self.config.editor.auto_pairs;
+    }
+
+    /// Toggles HTML/JSX auto-close/rename tag & Web/Tailwind autocomplete (`:set autotag!`).
+    pub fn toggle_auto_tag(&mut self) {
+        self.config.editor.auto_tag = !self.config.editor.auto_tag;
+    }
+
+    /// Toggles GitHub Copilot AI inline suggestions (`:set copilot!`).
+    pub fn toggle_copilot(&mut self) {
+        self.config.editor.copilot_enabled = !self.config.editor.copilot_enabled;
+    }
+
+    /// Returns the detected [`LanguageId`] of the active buffer.
+    #[must_use]
+    pub fn active_language(&self) -> LanguageId {
+        let buf = self.active_buffer();
+        self.highlighters
+            .get(&buf.id())
+            .map(Highlighter::language)
+            .unwrap_or_else(|| {
+                buf.path()
+                    .map_or(LanguageId::PlainText, LanguageId::from_path)
+            })
+    }
+
+    /// Computes live HTML / CSS / Tailwind CSS completion suggestions at the active cursor.
+    #[must_use]
+    pub fn web_completions(&self) -> Vec<CompletionItem> {
+        if !self.config.editor.auto_tag || self.cmdline.active {
+            return Vec::new();
+        }
+        if self.config.editor.vim_mode && !matches!(self.modal.mode(), Mode::Insert) {
+            return Vec::new();
+        }
+        let lang = self.active_language();
+        compute_web_completions(self.active_buffer(), self.active_window().cursor.pos, lang)
+    }
+
+    /// Applies an accepted [`CompletionItem`] atomically at the active cursor.
+    pub fn apply_completion(&mut self, item: &CompletionItem) {
+        let cursor = self.active_window().cursor.pos;
+        let start = Position::new(cursor.line, item.replace_start_col.min(cursor.col_grapheme));
+        let range = Range::new(start, cursor);
+        let after_raw = position_after_insert(start, &item.insert_text);
+        let after = Position::new(
+            after_raw.line,
+            after_raw.col_grapheme.saturating_sub(item.cursor_back_chars),
+        );
+        self.standard_selection = None;
+        let tx = Transaction::single(
+            Edit::replace(range, item.insert_text.clone()),
+            cursor,
+            after,
+        );
+        self.apply_coding_transaction(tx);
+    }
+
+    /// Inserts arbitrary text (e.g. an accepted GitHub Copilot inline completion) atomically at
+    /// the active cursor.
+    pub fn insert_text_at_cursor(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.replace_selection_or_insert(&normalized);
+    }
+
+    /// Clears any active mouse / Standard-mode selection.
+    pub fn clear_selection(&mut self) {
+        self.standard_selection = None;
+    }
+
+    /// Starts a mouse selection at `pos` inside `window_id` (single press).
+    pub fn begin_mouse_selection(&mut self, window_id: WindowId, pos: Position) {
+        self.focus_window(window_id);
+        self.standard_selection = None;
+        self.set_cursor_in_window(window_id, pos);
+    }
+
+    /// Extends a mouse drag selection from `anchor` to `head` inside `window_id`.
+    pub fn extend_mouse_selection(
+        &mut self,
+        window_id: WindowId,
+        anchor: Position,
+        head: Position,
+    ) {
+        self.focus_window(window_id);
+        self.set_cursor_in_window(window_id, head);
+        let cur = self.active_window().cursor.pos;
+        if anchor != cur {
+            self.standard_selection = Some(Selection::new(anchor, cur, SelectionKind::Char));
+        } else {
+            self.standard_selection = None;
+        }
+    }
+
+    /// Selects the word under `pos` inside `window_id` (double-click).
+    pub fn select_word_at(&mut self, window_id: WindowId, pos: Position) {
+        self.focus_window(window_id);
+        let line_text = self
+            .windows
+            .iter()
+            .find(|w| w.id == window_id)
+            .and_then(|w| self.buffer(w.buffer_id))
+            .and_then(|b| b.line_text(pos.line));
+        let Some(line) = line_text else {
+            return;
+        };
+        if let Some((start_col, end_col)) = word_bounds_at(&line, pos.col_grapheme) {
+            let anchor = Position::new(pos.line, start_col);
+            let head = Position::new(pos.line, end_col);
+            self.set_cursor_in_window(window_id, head);
+            self.standard_selection = Some(Selection::new(anchor, head, SelectionKind::Char));
+        }
+    }
+
+    /// Toggles line comments (`// `, `# `, `-- `) on the active line or selected lines (`Ctrl+/`).
+    pub fn toggle_line_comment(&mut self) {
+        let (start_line, end_line) = self.selected_line_bounds();
+        let buf_idx = self.active_buffer_index();
+        let buf_id = self.buffers[buf_idx].id();
+        let lang = self
+            .highlighters
+            .get(&buf_id)
+            .map(Highlighter::language)
+            .unwrap_or_else(|| {
+                self.buffers[buf_idx]
+                    .path()
+                    .map_or(LanguageId::PlainText, LanguageId::from_path)
+            });
+        let prefix = lang.line_comment_prefix();
+        let cursor_before = self.active_window().cursor.pos;
+        if let Some(tx) = build_toggle_comment_transaction(
+            &self.buffers[buf_idx],
+            start_line,
+            end_line,
+            prefix,
+            cursor_before,
+        ) {
+            self.apply_coding_transaction(tx);
+        }
+    }
+
+    /// Duplicates the active line or selected lines directly below (`Ctrl+D` in Standard mode).
+    pub fn duplicate_line(&mut self) {
+        let (start_line, end_line) = self.selected_line_bounds();
+        let buf_idx = self.active_buffer_index();
+        let cursor_before = self.active_window().cursor.pos;
+        if let Some(tx) = build_duplicate_lines_transaction(
+            &self.buffers[buf_idx],
+            start_line,
+            end_line,
+            cursor_before,
+        ) {
+            self.standard_selection = None;
+            self.apply_coding_transaction(tx);
+        }
+    }
+
+    /// Indents or dedents the active line or selected lines (`Tab` / `Shift+Tab`).
+    pub fn indent_lines(&mut self, dedent: bool) {
+        let (start_line, end_line) = self.selected_line_bounds();
+        let buf_idx = self.active_buffer_index();
+        let cursor_before = self.active_window().cursor.pos;
+        let ts = self.config.editor.tabstop.max(1);
+        let et = self.config.editor.expandtab;
+        if let Some(tx) = build_indent_transaction(
+            &self.buffers[buf_idx],
+            start_line,
+            end_line,
+            ts,
+            et,
+            dedent,
+            cursor_before,
+        ) {
+            self.apply_coding_transaction(tx);
+        }
+    }
+
+    /// Opens the command bar prefilled with `:w ` so beginners can save an untitled buffer easily.
+    pub fn open_save_as_prompt(&mut self) {
+        self.clear_message();
+        self.modal.set_mode(Mode::CommandLine(CommandLineKind::Ex));
+        self.handle_cmdline_event(CommandLineEvent::Open(CommandLineKind::Ex));
+        self.cmdline.text = String::from("w ");
+        self.cmdline.cursor_col = 2;
+    }
+
+    /// Copies the active selection (or current line if nothing is selected) to the system clipboard.
+    pub fn copy_selection(&mut self) {
+        let buf_idx = self.active_buffer_index();
+        let text = if let Some(sel) = self.visual_selection() {
+            let range = selection_to_half_open_range(&self.buffers[buf_idx], sel);
+            let s = self.buffers[buf_idx].pos_to_byte(range.start);
+            let e = self.buffers[buf_idx].pos_to_byte(range.end);
+            self.buffers[buf_idx]
+                .rope()
+                .byte_slice(s..e)
+                .to_string()
+        } else {
+            let line = self.active_window().cursor.pos.line;
+            let mut s = self.buffers[buf_idx].line_text(line).unwrap_or_default();
+            s.push('\n');
+            s
+        };
+        if let Err(err) = self.clipboard.set_text(&text) {
+            self.set_error(format!("Copy failed: {err}"));
+        } else {
+            self.set_info("Copied to clipboard".to_owned());
+        }
+    }
+
+    /// Cuts the active selection (or current line) to the system clipboard.
+    pub fn cut_selection(&mut self) {
+        self.copy_selection();
+        let buf_idx = self.active_buffer_index();
+        let cursor_before = self.active_window().cursor.pos;
+        if let Some(sel) = self.visual_selection() {
+            let range = selection_to_half_open_range(&self.buffers[buf_idx], sel);
+            self.standard_selection = None;
+            let tx = Transaction::single(Edit::delete(range), cursor_before, range.start);
+            self.apply_coding_transaction(tx);
+        } else {
+            let line = cursor_before.line;
+            let total = self.buffers[buf_idx].len_lines();
+            let range = if line + 1 < total {
+                Range::new(Position::new(line, 0), Position::new(line + 1, 0))
+            } else if line > 0 {
+                let prev_len = self.buffers[buf_idx].line_grapheme_len(line - 1);
+                let cur_len = self.buffers[buf_idx].line_grapheme_len(line);
+                Range::new(Position::new(line - 1, prev_len), Position::new(line, cur_len))
+            } else {
+                let cur_len = self.buffers[buf_idx].line_grapheme_len(0);
+                Range::new(Position::new(0, 0), Position::new(0, cur_len))
+            };
+            let tx = Transaction::single(Edit::delete(range), cursor_before, range.start);
+            self.apply_coding_transaction(tx);
+        }
+    }
+
+    /// Pastes text from the system clipboard at the cursor (replacing any active selection).
+    pub fn paste_clipboard(&mut self) {
+        let text = match self.clipboard.get_text() {
+            Ok(t) => t,
+            Err(err) => {
+                self.set_error(format!("Paste failed: {err}"));
+                return;
+            }
+        };
+        if text.is_empty() {
+            return;
+        }
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.replace_selection_or_insert(&normalized);
+    }
+
+    /// Undoes the last transaction in the active buffer.
+    pub fn undo_active(&mut self) {
+        let buf_idx = self.active_buffer_index();
+        let win_idx = self.active_window_index();
+        let allow_eol = !self.config.editor.vim_mode || matches!(self.modal.mode(), Mode::Insert);
+        self.standard_selection = None;
+        if let Some(pos) = self.buffers[buf_idx].undo() {
+            let ts = self.config.editor.tabstop.max(1);
+            let clamped = self.buffers[buf_idx].clamp_position(pos, allow_eol);
+            self.windows[win_idx].cursor.pos = clamped;
+            self.windows[win_idx].cursor.desired_col =
+                self.buffers[buf_idx].visual_col(clamped, ts);
+            let buf_id = self.buffers[buf_idx].id();
+            let active_id = self.active_window;
+            self.clamp_windows_for_buffer(buf_id, Some(active_id));
+            self.ensure_active_cursor_visible();
+        }
+    }
+
+    /// Redoes the last undone transaction in the active buffer.
+    pub fn redo_active(&mut self) {
+        let buf_idx = self.active_buffer_index();
+        let win_idx = self.active_window_index();
+        let allow_eol = !self.config.editor.vim_mode || matches!(self.modal.mode(), Mode::Insert);
+        self.standard_selection = None;
+        if let Some(pos) = self.buffers[buf_idx].redo() {
+            let ts = self.config.editor.tabstop.max(1);
+            let clamped = self.buffers[buf_idx].clamp_position(pos, allow_eol);
+            self.windows[win_idx].cursor.pos = clamped;
+            self.windows[win_idx].cursor.desired_col =
+                self.buffers[buf_idx].visual_col(clamped, ts);
+            let buf_id = self.buffers[buf_idx].id();
+            let active_id = self.active_window;
+            self.clamp_windows_for_buffer(buf_id, Some(active_id));
+            self.ensure_active_cursor_visible();
+        }
+    }
+
+    /// Selects the entire active buffer.
+    pub fn select_all(&mut self) {
+        let buf_idx = self.active_buffer_index();
+        let last_line = self.buffers[buf_idx].len_lines().saturating_sub(1);
+        let last_col = self.buffers[buf_idx]
+            .line_grapheme_len(last_line)
+            .saturating_sub(1);
+        let head = Position::new(last_line, last_col);
+        self.standard_selection = Some(Selection::new(
+            Position::new(0, 0),
+            head,
+            SelectionKind::Line,
+        ));
+        let win_idx = self.active_window_index();
+        self.windows[win_idx].cursor.pos = head;
+    }
+
+    /// Saves the active named buffer if dirty and emits [`UiPanelRequest::Runcode`].
+    pub fn trigger_runcode(&mut self, args: Vec<String>) {
+        if self.active_buffer().path().is_none() {
+            self.set_error("Runcode: open or save a named source file first".to_owned());
+            return;
+        }
+        if self.active_buffer().is_dirty() && !self.save_active_buffer() {
+            return;
+        }
+        self.pending_ui_request = UiPanelRequest::Runcode(args);
+    }
+
+    /// Sets tab width in cells (`:set tabstop=N`), clamped to `1..=16`.
+    pub fn set_tabstop(&mut self, tabstop: usize) {
+        self.config.editor.tabstop = tabstop.clamp(1, 16);
+    }
+
+    /// Sets vertical scroll margin (`:set scrolloff=N`), clamped to `0..=50`.
+    pub fn set_scrolloff(&mut self, scrolloff: usize) {
+        self.config.editor.scrolloff = scrolloff.min(50);
+    }
+
+    /// Takes and resets any one-shot UI panel request triggered by Ex commands (`:ext`, `:settings`).
+    pub fn take_ui_request(&mut self) -> UiPanelRequest {
+        std::mem::take(&mut self.pending_ui_request)
+    }
+
+    /// Saves the active configuration and theme to `~/.config/vimrs/config.toml`.
+    pub fn save_config(&mut self) -> bool {
+        match self.config.save_default() {
+            Ok(path) => {
+                self.set_info(format!("Config saved to {}", path.display()));
+                true
+            }
+            Err(err) => {
+                self.set_error(format!("Failed to save config: {err}"));
+                false
+            }
+        }
+    }
+
+    /// Reloads configuration and theme from `~/.config/vimrs/config.toml`.
+    pub fn reload_config(&mut self) -> bool {
+        let Some(path) = Config::default_path() else {
+            self.set_error("Config path unavailable".to_owned());
+            return false;
+        };
+        if !path.exists() {
+            self.set_info("No config.toml found yet (use :saveconfig to create)".to_owned());
+            return false;
+        }
+        match Config::load_from_path(&path) {
+            Ok(mut loaded) => {
+                loaded.theme = loaded.resolved_theme();
+                self.config = loaded;
+                self.set_info(format!("Reloaded {}", path.display()));
+                true
+            }
+            Err(err) => {
+                self.set_error(format!("Config reload failed: {err}"));
+                false
+            }
+        }
+    }
+
+    /// Opens `~/.config/vimrs/config.toml` directly in a buffer (creating it from current settings
+    /// if it does not yet exist), just like Neovim's `:e $MYVIMRC`.
+    pub fn open_config_file(&mut self) {
+        let Some(path) = Config::default_path() else {
+            self.set_error("Config path unavailable".to_owned());
+            return;
+        };
+        if !path.exists() {
+            if let Err(err) = self.config.save_to_path(&path) {
+                self.set_error(format!("Failed to initialize config.toml: {err}"));
+                return;
+            }
+        }
+        if let Err(err) = self.open_file(&path) {
+            self.set_error(err.to_string());
+        } else {
+            self.set_info(format!("Editing {} (:w auto-reloads)", path.display()));
+        }
+    }
+
+    /// Sets an informational status toast message on the editor.
+    pub fn notify_info(&mut self, msg: impl Into<String>) {
+        self.set_info(msg.into());
+    }
+
+    /// Sets an error status toast message on the editor.
+    pub fn notify_error(&mut self, msg: impl Into<String>) {
+        self.set_error(msg.into());
+    }
+
+    /// Focuses an already-open buffer in the active window (e.g. clicking a tab).
+    pub fn focus_buffer(&mut self, buffer_id: BufferId) {
+        if self.buffers.iter().any(|b| b.id() == buffer_id) {
+            self.focus_buffer_in_active_window(buffer_id);
+        }
+    }
+
+    /// Creates a new untitled scratch buffer and focuses it in the active window.
+    pub fn new_scratch_buffer(&mut self) -> BufferId {
+        let id = BufferId(self.next_buffer_id);
+        self.next_buffer_id = self.next_buffer_id.saturating_add(1);
+        self.buffers.push(Buffer::new(id));
+        self.ensure_highlighter(id, LanguageId::PlainText);
+        self.focus_buffer_in_active_window(id);
+        self.emit_event(&EditorEvent::BufferOpened {
+            buffer_id: id,
+            path: None,
+        });
+        id
+    }
+
+    /// Closes `buffer_id` (respecting the dirty-buffer guard unless `force` is `true`).
+    ///
+    /// Any windows displaying the closed buffer switch to an adjacent open buffer; if it was the
+    /// last open buffer, a fresh empty scratch buffer is created in its place.
+    pub fn close_buffer(&mut self, buffer_id: BufferId, force: bool) -> bool {
+        let Some(idx) = self.buffers.iter().position(|b| b.id() == buffer_id) else {
+            return false;
+        };
+        if let Err(err) = check_dirty_guard(self.buffers[idx].is_dirty(), force) {
+            self.set_error(err.to_string());
+            return false;
+        }
+
+        self.buffers.remove(idx);
+        self.highlighters.remove(&buffer_id);
+
+        let fallback_id = if self.buffers.is_empty() {
+            let fresh_id = BufferId(self.next_buffer_id);
+            self.next_buffer_id = self.next_buffer_id.saturating_add(1);
+            self.buffers.push(Buffer::new(fresh_id));
+            self.ensure_highlighter(fresh_id, LanguageId::PlainText);
+            fresh_id
+        } else {
+            let next_idx = idx.min(self.buffers.len() - 1);
+            self.buffers[next_idx].id()
+        };
+
+        for win in &mut self.windows {
+            if win.buffer_id == buffer_id {
+                win.buffer_id = fallback_id;
+                win.cursor = Cursor::at(0, 0);
+                win.scroll_line = 0;
+                win.scroll_col = 0;
+            }
+        }
+        true
+    }
+
+    /// Saves the active buffer to disk (equivalent to `:w`). Returns `true` on success.
+    pub fn save_active_buffer(&mut self) -> bool {
+        self.write_active_buffer(None, false)
+    }
+
+    /// Splits the active window vertically (side-by-side panes).
+    pub fn split_vertical(&mut self) {
+        self.split_active_window(SplitDirection::Vertical, None);
+    }
+
+    /// Splits the active window horizontally (stacked panes).
+    pub fn split_horizontal(&mut self) {
+        self.split_active_window(SplitDirection::Horizontal, None);
+    }
+
+    /// Opens the Ex command prompt (`:`) directly from a GUI control.
+    pub fn open_command_prompt(&mut self) {
+        self.clear_message();
+        self.modal.set_mode(Mode::CommandLine(CommandLineKind::Ex));
+        self.handle_cmdline_event(CommandLineEvent::Open(CommandLineKind::Ex));
+    }
+
+    /// Opens the incremental forward search prompt (`/`) directly from a GUI control.
+    pub fn open_search_prompt(&mut self) {
+        self.clear_message();
+        self.modal
+            .set_mode(Mode::CommandLine(CommandLineKind::SearchForward));
+        self.handle_cmdline_event(CommandLineEvent::Open(CommandLineKind::SearchForward));
     }
 
     /// Focuses `window_id` if it exists (e.g. on mouse click).
@@ -1037,9 +1899,10 @@ impl Editor {
             return;
         };
 
+        let pat = self.effective_search_pattern(&self.cmdline.text);
         let preview_match = SearchEngine::incremental_preview(
             self.active_buffer(),
-            &self.cmdline.text,
+            &pat,
             dir,
             orig_cursor.pos,
         );
@@ -1197,7 +2060,8 @@ impl Editor {
                 }
 
                 self.search_history.push(input.clone());
-                if let Err(err) = self.search.set_pattern(&input, dir) {
+                let pat = self.effective_search_pattern(&input);
+                if let Err(err) = self.search.set_pattern(&pat, dir) {
                     if let Some((orig_cursor, orig_scroll)) = origin {
                         let win_idx = self.active_window_index();
                         self.windows[win_idx].cursor = orig_cursor;
@@ -1303,6 +2167,14 @@ impl Editor {
             buffer_id: buf_id,
             path: dest.clone(),
         });
+        if Config::default_path().is_some_and(|cfg_path| paths_match(&cfg_path, &dest)) {
+            if let Ok(mut reloaded) = Config::load_from_path(&dest) {
+                reloaded.theme = reloaded.resolved_theme();
+                self.config = reloaded;
+                self.set_info(format!("\"{}\" {lines}L written & reloaded", dest.display()));
+                return true;
+            }
+        }
         self.set_info(format!("\"{}\" {lines}L written", dest.display()));
         true
     }
@@ -1381,6 +2253,7 @@ impl Editor {
                 }
             }
             ExCommand::Set(options) => {
+                let mut query_msgs = Vec::new();
                 for opt in options {
                     match opt {
                         SetOption::Number(toggle) => {
@@ -1392,8 +2265,82 @@ impl Editor {
                         SetOption::Wrap(toggle) => {
                             apply_option_toggle(&mut self.config.editor.wrap, toggle);
                         }
+                        SetOption::ExpandTab(toggle) => {
+                            apply_option_toggle(&mut self.config.editor.expandtab, toggle);
+                        }
+                        SetOption::CursorLine(toggle) => {
+                            apply_option_toggle(&mut self.config.editor.cursorline, toggle);
+                        }
+                        SetOption::IgnoreCase(toggle) => {
+                            apply_option_toggle(&mut self.config.editor.ignorecase, toggle);
+                        }
+                        SetOption::SmartCase(toggle) => {
+                            apply_option_toggle(&mut self.config.editor.smartcase, toggle);
+                        }
+                        SetOption::ThaiLangmap(toggle) => {
+                            apply_option_toggle(&mut self.config.editor.thai_langmap, toggle);
+                        }
+                        SetOption::HujkNav(toggle) => {
+                            apply_option_toggle(&mut self.config.editor.hujk_navigation, toggle);
+                            self.leader_active = false;
+                            self.leader_seq.clear();
+                        }
+                        SetOption::VimMode(toggle) => {
+                            let mut next = self.config.editor.vim_mode;
+                            apply_option_toggle(&mut next, toggle);
+                            self.set_vim_mode(next);
+                        }
+                        SetOption::AutoPairs(toggle) => {
+                            apply_option_toggle(&mut self.config.editor.auto_pairs, toggle);
+                        }
+                        SetOption::AutoTag(toggle) => {
+                            apply_option_toggle(&mut self.config.editor.auto_tag, toggle);
+                        }
+                        SetOption::Copilot(toggle) => {
+                            apply_option_toggle(&mut self.config.editor.copilot_enabled, toggle);
+                        }
+                        SetOption::TabStop(ts) => {
+                            self.set_tabstop(ts);
+                        }
+                        SetOption::ScrollOff(so) => {
+                            self.set_scrolloff(so);
+                        }
+                        SetOption::FontSize(fs) => {
+                            self.set_font_size(f32::from(fs));
+                        }
+                        SetOption::Query(q) => {
+                            query_msgs.push(self.format_set_query(q));
+                        }
                     }
                 }
+                if !query_msgs.is_empty() {
+                    self.set_info(query_msgs.join("  "));
+                }
+            }
+            ExCommand::Colorscheme(name_opt) => {
+                self.execute_colorscheme(name_opt.as_deref());
+            }
+            ExCommand::SaveConfig => {
+                let _ = self.save_config();
+            }
+            ExCommand::EditConfig => {
+                self.open_config_file();
+            }
+            ExCommand::ReloadConfig => {
+                let _ = self.reload_config();
+            }
+            ExCommand::OpenExtensions => {
+                self.pending_ui_request = UiPanelRequest::OpenExtensions;
+            }
+            ExCommand::OpenSettings => {
+                self.pending_ui_request = UiPanelRequest::OpenSettings;
+            }
+            ExCommand::OpenAgents => {
+                self.pending_ui_request = UiPanelRequest::OpenAgents;
+            }
+            ExCommand::AgentStop => {
+                self.pending_ui_request = UiPanelRequest::AgentStop;
+                self.set_info("หยุดการทำงานของทีม AI ทั้งหมดแล้ว (Stop All)".to_string());
             }
             ExCommand::Split { vertical, path } => {
                 let dir = if vertical {
@@ -1408,6 +2355,10 @@ impl Editor {
             }
             ExCommand::BufferPrev => {
                 self.cycle_buffer(false);
+            }
+            ExCommand::BufferDelete { force } => {
+                let active_buf = self.active_window().buffer_id;
+                let _ = self.close_buffer(active_buf, force);
             }
             ExCommand::BufferList => {
                 let active_buf_id = self.active_window().buffer_id;
@@ -1427,6 +2378,9 @@ impl Editor {
             ExCommand::NoHighlight => {
                 self.search.clear_highlight();
             }
+            ExCommand::Runcode(args) => {
+                self.trigger_runcode(args);
+            }
         }
     }
 
@@ -1445,6 +2399,635 @@ impl Editor {
         let next_id = self.buffers[next_idx].id();
         self.focus_buffer_in_active_window(next_id);
     }
+
+    fn effective_search_pattern(&self, raw: &str) -> String {
+        let case_insensitive = self.config.editor.ignorecase
+            && (!self.config.editor.smartcase || !raw.chars().any(char::is_uppercase));
+        if case_insensitive && !raw.is_empty() && !raw.starts_with("(?") {
+            format!("(?i){raw}")
+        } else {
+            raw.to_owned()
+        }
+    }
+
+    fn format_set_query(&self, query: SetOptionQuery) -> String {
+        let e = &self.config.editor;
+        let fmt_bool = |flag: bool, name: &str| {
+            if flag {
+                name.to_owned()
+            } else {
+                format!("no{name}")
+            }
+        };
+        match query {
+            SetOptionQuery::All => format!(
+                "{} {} {} {} {} {} {} {} {} ts={} so={} fs={} theme={}",
+                fmt_bool(e.number, "nu"),
+                fmt_bool(e.relativenumber, "rnu"),
+                fmt_bool(e.wrap, "wrap"),
+                fmt_bool(e.expandtab, "et"),
+                fmt_bool(e.cursorline, "cul"),
+                fmt_bool(e.ignorecase, "ic"),
+                fmt_bool(e.smartcase, "scs"),
+                fmt_bool(e.thai_langmap, "thai"),
+                fmt_bool(e.hujk_navigation, "hujk"),
+                e.tabstop,
+                e.scrolloff,
+                e.font_size.round(),
+                self.config.theme.name,
+            ),
+            SetOptionQuery::Number => fmt_bool(e.number, "number"),
+            SetOptionQuery::RelativeNumber => fmt_bool(e.relativenumber, "relativenumber"),
+            SetOptionQuery::Wrap => fmt_bool(e.wrap, "wrap"),
+            SetOptionQuery::ExpandTab => fmt_bool(e.expandtab, "expandtab"),
+            SetOptionQuery::CursorLine => fmt_bool(e.cursorline, "cursorline"),
+            SetOptionQuery::IgnoreCase => fmt_bool(e.ignorecase, "ignorecase"),
+            SetOptionQuery::SmartCase => fmt_bool(e.smartcase, "smartcase"),
+            SetOptionQuery::ThaiLangmap => fmt_bool(e.thai_langmap, "thailangmap"),
+            SetOptionQuery::HujkNav => fmt_bool(e.hujk_navigation, "hujk"),
+            SetOptionQuery::VimMode => fmt_bool(e.vim_mode, "vim"),
+            SetOptionQuery::AutoPairs => fmt_bool(e.auto_pairs, "autopairs"),
+            SetOptionQuery::AutoTag => fmt_bool(e.auto_tag, "autotag"),
+            SetOptionQuery::Copilot => fmt_bool(e.copilot_enabled, "copilot"),
+            SetOptionQuery::TabStop => format!("tabstop={}", e.tabstop),
+            SetOptionQuery::ScrollOff => format!("scrolloff={}", e.scrolloff),
+            SetOptionQuery::FontSize => format!("fontsize={}", e.font_size.round()),
+            SetOptionQuery::Theme => format!("theme={}", self.config.theme.name),
+        }
+    }
+
+    fn execute_colorscheme(&mut self, name: Option<&str>) {
+        let Some(raw_name) = name.map(str::trim).filter(|s| !s.is_empty()) else {
+            self.set_info(format!(
+                "colorscheme: {}  (built-in: macos-dark, macos-light, classic-dark; :ext for VS Code themes)",
+                self.config.theme.name
+            ));
+            return;
+        };
+
+        if let Some(preset) = Theme::by_name(raw_name) {
+            let label = preset.name.clone();
+            self.set_theme(preset);
+            self.set_info(format!("colorscheme: {label}"));
+            return;
+        }
+
+        let mut dirs = Vec::new();
+        if let Some(d) = Config::extensions_dir() {
+            dirs.push(d);
+        }
+        if let Some(d) = Config::vscode_extensions_dir() {
+            dirs.push(d);
+        }
+        if let Some(installed) = find_installed_theme_by_name(&dirs, raw_name) {
+            let label = installed.name.clone();
+            self.set_theme(installed);
+            self.set_info(format!("colorscheme: {label} (VS Code)"));
+            return;
+        }
+
+        self.set_error(format!("E185: Cannot find color scheme '{raw_name}'"));
+    }
+
+    fn selected_line_bounds(&self) -> (usize, usize) {
+        if let Some(sel) = self.visual_selection() {
+            let norm = sel.normalized_range();
+            (norm.start.line, norm.end.line)
+        } else {
+            let line = self.active_window().cursor.pos.line;
+            (line, line)
+        }
+    }
+
+    fn apply_coding_transaction(&mut self, tx: Transaction) {
+        let buf_idx = self.active_buffer_index();
+        let win_idx = self.active_window_index();
+        let allow_eol = !self.config.editor.vim_mode || matches!(self.modal.mode(), Mode::Insert);
+        if let Ok(pos) = self.buffers[buf_idx].apply(tx) {
+            let ts = self.config.editor.tabstop.max(1);
+            let clamped = self.buffers[buf_idx].clamp_position(pos, allow_eol);
+            self.windows[win_idx].cursor.pos = clamped;
+            self.windows[win_idx].cursor.desired_col =
+                self.buffers[buf_idx].visual_col(clamped, ts);
+            let buf_id = self.buffers[buf_idx].id();
+            let active_id = self.active_window;
+            let version = self.buffers[buf_idx].version();
+            self.clamp_windows_for_buffer(buf_id, Some(active_id));
+            self.ensure_active_cursor_visible();
+            self.emit_event(&EditorEvent::BufferChanged {
+                buffer_id: buf_id,
+                version,
+            });
+        }
+    }
+
+    fn replace_selection_or_insert(&mut self, replacement: &str) {
+        let buf_idx = self.active_buffer_index();
+        let cursor_before = self.active_window().cursor.pos;
+        let range = if let Some(sel) = self.standard_selection.take() {
+            selection_to_half_open_range(&self.buffers[buf_idx], sel)
+        } else {
+            Range::new(cursor_before, cursor_before)
+        };
+        let cursor_after = position_after_insert(range.start, replacement);
+        let tx = Transaction::single(
+            Edit::replace(range, replacement.to_owned()),
+            cursor_before,
+            cursor_after,
+        );
+        self.apply_coding_transaction(tx);
+    }
+
+    fn try_handle_smart_insert_key(&mut self, key: KeyEvent) -> bool {
+        if key.modifiers.ctrl || key.modifiers.alt {
+            return false;
+        }
+        let buf_idx = self.active_buffer_index();
+        let cursor = self.active_window().cursor.pos;
+        let line_text = self.buffers[buf_idx]
+            .line_text(cursor.line)
+            .unwrap_or_default();
+        let lang = self.active_language();
+        let html_tag_enabled = self.config.editor.auto_tag && supports_html_tags(lang);
+
+        match key.code {
+            KeyCode::Tab if html_tag_enabled && !key.modifiers.shift => {
+                if let Some((replace_start, expanded, delta_line, new_col)) =
+                    try_emmet_expand(&line_text, cursor.col_grapheme, lang)
+                {
+                    let range = Range::new(Position::new(cursor.line, replace_start), cursor);
+                    let after = Position::new(cursor.line + delta_line, new_col);
+                    let tx = Transaction::single(Edit::replace(range, expanded), cursor, after);
+                    self.apply_coding_transaction(tx);
+                    return true;
+                }
+                false
+            }
+            KeyCode::Enter => {
+                if html_tag_enabled {
+                    if let Some((rep, delta_line, new_col)) = smart_html_tag_enter(
+                        &line_text,
+                        cursor.col_grapheme,
+                        self.config.editor.tabstop,
+                        self.config.editor.expandtab,
+                    ) {
+                        let after = Position::new(cursor.line + delta_line, new_col);
+                        let tx = Transaction::single(Edit::insert(cursor, rep), cursor, after);
+                        self.apply_coding_transaction(tx);
+                        return true;
+                    }
+                }
+                if !self.config.editor.auto_pairs {
+                    return false;
+                }
+                let (rep, delta_line, new_col) = smart_enter_plan(
+                    &line_text,
+                    cursor.col_grapheme,
+                    self.config.editor.tabstop,
+                    self.config.editor.expandtab,
+                );
+                let after = Position::new(cursor.line + delta_line, new_col);
+                let tx = Transaction::single(Edit::insert(cursor, rep), cursor, after);
+                self.apply_coding_transaction(tx);
+                true
+            }
+            KeyCode::Backspace => {
+                // Auto-Rename Tag on Backspace inside opening tag name `<div| ...>`.
+                if html_tag_enabled && cursor.col_grapheme > 0 {
+                    if let Some((old_tag, name_start, name_end)) =
+                        extract_opening_tag_at_cursor(&line_text, cursor.col_grapheme)
+                    {
+                        let byte_idx = vimrs_core::grapheme::grapheme_to_byte_offset(
+                            &line_text,
+                            cursor.col_grapheme,
+                        )
+                        .min(line_text.len());
+                        if byte_idx > name_start && old_tag.len() > 1 {
+                            if let Some((close_line, close_s, close_e)) =
+                                find_matching_closing_tag(
+                                    &self.buffers[buf_idx],
+                                    cursor.line,
+                                    name_end,
+                                    &old_tag,
+                                )
+                            {
+                                let del_open = Edit::delete(Range::new(
+                                    Position::new(cursor.line, cursor.col_grapheme - 1),
+                                    cursor,
+                                ));
+                                let rel_del = byte_idx - name_start - 1;
+                                let mut new_tag = old_tag.clone();
+                                if rel_del < new_tag.len() {
+                                    new_tag.remove(rel_del);
+                                }
+                                let rep_close = Edit::replace(
+                                    Range::new(
+                                        Position::new(close_line, close_s),
+                                        Position::new(close_line, close_e),
+                                    ),
+                                    new_tag,
+                                );
+                                let after = Position::new(cursor.line, cursor.col_grapheme - 1);
+                                let tx = Transaction::new(vec![del_open, rep_close], cursor, after);
+                                self.apply_coding_transaction(tx);
+                                return true;
+                            }
+                        }
+                    }
+                }
+                if !self.config.editor.auto_pairs {
+                    return false;
+                }
+                if cursor.col_grapheme > 0 {
+                    let chars: Vec<char> = line_text.chars().collect();
+                    let prev = chars.get(cursor.col_grapheme - 1).copied();
+                    let next = chars.get(cursor.col_grapheme).copied();
+                    if let (Some(p), Some(n)) = (prev, next) {
+                        if closing_pair_for(p) == Some(n) {
+                            let del = Range::new(
+                                Position::new(cursor.line, cursor.col_grapheme - 1),
+                                Position::new(cursor.line, cursor.col_grapheme + 1),
+                            );
+                            let after = Position::new(cursor.line, cursor.col_grapheme - 1);
+                            let tx = Transaction::single(Edit::delete(del), cursor, after);
+                            self.apply_coding_transaction(tx);
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            KeyCode::Char(ch) => {
+                // 1. HTML Auto-Close Tag on `>` (`<div>` -> `<div>|</div>`).
+                if html_tag_enabled && ch == '>' {
+                    if let Some(tag) = detect_auto_close_tag(&line_text, cursor.col_grapheme) {
+                        let insert = format!("></{tag}>");
+                        let after = Position::new(cursor.line, cursor.col_grapheme + 1);
+                        let tx = Transaction::single(Edit::insert(cursor, insert), cursor, after);
+                        self.apply_coding_transaction(tx);
+                        return true;
+                    }
+                }
+                // 2. HTML Close-on-Slash (`</` -> `</matchingTag>`).
+                if html_tag_enabled && ch == '/' {
+                    if let Some(tag) = find_unclosed_outer_tag(&self.buffers[buf_idx], cursor) {
+                        let insert = format!("/{tag}>");
+                        let after = Position::new(
+                            cursor.line,
+                            cursor.col_grapheme + grapheme_count(&insert),
+                        );
+                        let tx = Transaction::single(Edit::insert(cursor, insert), cursor, after);
+                        self.apply_coding_transaction(tx);
+                        return true;
+                    }
+                }
+                // 3. HTML Auto-Rename Tag when typing tag characters inside `<tagName ...>`.
+                if html_tag_enabled && (ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')) {
+                    if let Some((old_tag, name_start, name_end)) =
+                        extract_opening_tag_at_cursor(&line_text, cursor.col_grapheme)
+                    {
+                        if let Some((close_line, close_s, close_e)) = find_matching_closing_tag(
+                            &self.buffers[buf_idx],
+                            cursor.line,
+                            name_end,
+                            &old_tag,
+                        ) {
+                            let byte_idx = vimrs_core::grapheme::grapheme_to_byte_offset(
+                                &line_text,
+                                cursor.col_grapheme,
+                            )
+                            .min(line_text.len());
+                            let rel_ins = byte_idx.saturating_sub(name_start).min(old_tag.len());
+                            let mut new_tag = old_tag.clone();
+                            new_tag.insert(rel_ins, ch);
+                            let ins_open = Edit::insert(cursor, ch.to_string());
+                            let rep_close = Edit::replace(
+                                Range::new(
+                                    Position::new(close_line, close_s),
+                                    Position::new(close_line, close_e),
+                                ),
+                                new_tag,
+                            );
+                            let after = Position::new(cursor.line, cursor.col_grapheme + 1);
+                            let tx = Transaction::new(vec![ins_open, rep_close], cursor, after);
+                            self.apply_coding_transaction(tx);
+                            return true;
+                        }
+                    }
+                }
+
+                if !self.config.editor.auto_pairs {
+                    return false;
+                }
+                let chars: Vec<char> = line_text.chars().collect();
+                let next_ch = chars.get(cursor.col_grapheme).copied();
+                // Skip over matching closing delimiter instead of duplicating it.
+                if is_closing_pair_char(ch) && next_ch == Some(ch) {
+                    let next_pos = Position::new(cursor.line, cursor.col_grapheme + 1);
+                    self.move_active_cursor(next_pos);
+                    self.ensure_active_cursor_visible();
+                    return true;
+                }
+                // Auto-insert matching closing delimiter when next char isn't alphanumeric.
+                if let Some(close) = closing_pair_for(ch) {
+                    let prev_is_ident = cursor
+                        .col_grapheme
+                        .checked_sub(1)
+                        .and_then(|i| chars.get(i).copied())
+                        .is_some_and(char::is_alphanumeric);
+                    let next_is_ident = next_ch.is_some_and(char::is_alphanumeric);
+                    let is_quote = matches!(ch, '"' | '\'' | '`');
+                    if !next_is_ident && !(is_quote && prev_is_ident) {
+                        let mut pair = String::with_capacity(2);
+                        pair.push(ch);
+                        pair.push(close);
+                        let after = Position::new(cursor.line, cursor.col_grapheme + 1);
+                        let tx = Transaction::single(Edit::insert(cursor, pair), cursor, after);
+                        self.apply_coding_transaction(tx);
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_standard_key(&mut self, key: KeyEvent) -> Result<(), EditorError> {
+        self.clear_message();
+
+        // 1. Standard CUA Ctrl shortcuts (Copy, Cut, Paste, Undo, Redo, Select All, Duplicate, Comment).
+        if key.modifiers.ctrl && !key.modifiers.alt {
+            match key.code {
+                KeyCode::Char('c') => {
+                    self.copy_selection();
+                    return Ok(());
+                }
+                KeyCode::Char('x') => {
+                    self.cut_selection();
+                    return Ok(());
+                }
+                KeyCode::Char('v') => {
+                    self.paste_clipboard();
+                    return Ok(());
+                }
+                KeyCode::Char('z') if key.modifiers.shift => {
+                    self.redo_active();
+                    return Ok(());
+                }
+                KeyCode::Char('z') => {
+                    self.undo_active();
+                    return Ok(());
+                }
+                KeyCode::Char('y') => {
+                    self.redo_active();
+                    return Ok(());
+                }
+                KeyCode::Char('a') => {
+                    self.select_all();
+                    return Ok(());
+                }
+                KeyCode::Char('d') => {
+                    self.duplicate_line();
+                    return Ok(());
+                }
+                KeyCode::Char('/') => {
+                    self.toggle_line_comment();
+                    return Ok(());
+                }
+                _ => return Ok(()),
+            }
+        }
+
+        // 2. Navigation keys (with optional Shift selection!).
+        if matches!(
+            key.code,
+            KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+        ) {
+            self.handle_standard_navigation(key);
+            return Ok(());
+        }
+
+        match key.code {
+            KeyCode::Escape => {
+                self.standard_selection = None;
+                self.search.clear_highlight();
+            }
+            KeyCode::Tab => {
+                if key.modifiers.shift {
+                    self.indent_lines(true);
+                } else if self.standard_selection.is_some() {
+                    self.indent_lines(false);
+                } else if self.config.editor.auto_tag && self.try_handle_smart_insert_key(key) {
+                    return Ok(());
+                } else {
+                    let rep = if self.config.editor.expandtab {
+                        " ".repeat(self.config.editor.tabstop.max(1))
+                    } else {
+                        String::from("\t")
+                    };
+                    self.replace_selection_or_insert(&rep);
+                }
+            }
+            KeyCode::Enter => {
+                if self.standard_selection.is_some() {
+                    self.replace_selection_or_insert("\n");
+                } else if (self.config.editor.auto_pairs || self.config.editor.auto_tag)
+                    && self.try_handle_smart_insert_key(key)
+                {
+                    return Ok(());
+                } else {
+                    self.replace_selection_or_insert("\n");
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(sel) = self.standard_selection.take() {
+                    let buf_idx = self.active_buffer_index();
+                    let range = selection_to_half_open_range(&self.buffers[buf_idx], sel);
+                    let cur = self.active_window().cursor.pos;
+                    let tx = Transaction::single(Edit::delete(range), cur, range.start);
+                    self.apply_coding_transaction(tx);
+                } else if (self.config.editor.auto_pairs || self.config.editor.auto_tag)
+                    && self.try_handle_smart_insert_key(key)
+                {
+                    return Ok(());
+                } else {
+                    let buf_idx = self.active_buffer_index();
+                    let cur = self.active_window().cursor.pos;
+                    if cur.col_grapheme > 0 {
+                        let start = Position::new(cur.line, cur.col_grapheme - 1);
+                        let tx = Transaction::single(Edit::delete(Range::new(start, cur)), cur, start);
+                        self.apply_coding_transaction(tx);
+                    } else if cur.line > 0 {
+                        let prev_len = self.buffers[buf_idx].line_grapheme_len(cur.line - 1);
+                        let start = Position::new(cur.line - 1, prev_len);
+                        let tx = Transaction::single(Edit::delete(Range::new(start, cur)), cur, start);
+                        self.apply_coding_transaction(tx);
+                    }
+                }
+            }
+            KeyCode::Delete => {
+                if let Some(sel) = self.standard_selection.take() {
+                    let buf_idx = self.active_buffer_index();
+                    let range = selection_to_half_open_range(&self.buffers[buf_idx], sel);
+                    let cur = self.active_window().cursor.pos;
+                    let tx = Transaction::single(Edit::delete(range), cur, range.start);
+                    self.apply_coding_transaction(tx);
+                } else {
+                    let buf_idx = self.active_buffer_index();
+                    let cur = self.active_window().cursor.pos;
+                    let line_len = self.buffers[buf_idx].line_grapheme_len(cur.line);
+                    if cur.col_grapheme < line_len {
+                        let end = Position::new(cur.line, cur.col_grapheme + 1);
+                        let tx = Transaction::single(Edit::delete(Range::new(cur, end)), cur, cur);
+                        self.apply_coding_transaction(tx);
+                    } else if cur.line + 1 < self.buffers[buf_idx].len_lines() {
+                        let end = Position::new(cur.line + 1, 0);
+                        let tx = Transaction::single(Edit::delete(Range::new(cur, end)), cur, cur);
+                        self.apply_coding_transaction(tx);
+                    }
+                }
+            }
+            KeyCode::Char(ch) if !key.modifiers.alt => {
+                if self.standard_selection.is_some() {
+                    let mut s = String::with_capacity(4);
+                    s.push(ch);
+                    self.replace_selection_or_insert(&s);
+                } else if (self.config.editor.auto_pairs || self.config.editor.auto_tag)
+                    && self.try_handle_smart_insert_key(key)
+                {
+                    return Ok(());
+                } else {
+                    let mut s = String::with_capacity(4);
+                    s.push(ch);
+                    self.replace_selection_or_insert(&s);
+                }
+            }
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    fn handle_standard_navigation(&mut self, key: KeyEvent) {
+        let buf_idx = self.active_buffer_index();
+        let win_idx = self.active_window_index();
+        let cur = self.windows[win_idx].cursor.pos;
+        let total_lines = self.buffers[buf_idx].len_lines().max(1);
+        let page = self.windows[win_idx].viewport_lines.saturating_sub(2).max(1);
+        let ts = self.config.editor.tabstop.max(1);
+
+        let anchor = if key.modifiers.shift {
+            Some(self.standard_selection.map_or(cur, |s| s.anchor))
+        } else {
+            self.standard_selection = None;
+            None
+        };
+
+        let next = match key.code {
+            KeyCode::Left => {
+                if cur.col_grapheme > 0 {
+                    Position::new(cur.line, cur.col_grapheme - 1)
+                } else if cur.line > 0 {
+                    let prev_len = self.buffers[buf_idx].line_grapheme_len(cur.line - 1);
+                    Position::new(cur.line - 1, prev_len)
+                } else {
+                    cur
+                }
+            }
+            KeyCode::Right => {
+                let len = self.buffers[buf_idx].line_grapheme_len(cur.line);
+                if cur.col_grapheme < len {
+                    Position::new(cur.line, cur.col_grapheme + 1)
+                } else if cur.line + 1 < total_lines {
+                    Position::new(cur.line + 1, 0)
+                } else {
+                    cur
+                }
+            }
+            KeyCode::Up => {
+                let target_line = cur.line.saturating_sub(1);
+                let vcol = self.windows[win_idx].cursor.desired_col;
+                self.buffers[buf_idx].pos_from_visual_col(target_line, vcol, ts, true)
+            }
+            KeyCode::Down => {
+                let target_line = (cur.line + 1).min(total_lines - 1);
+                let vcol = self.windows[win_idx].cursor.desired_col;
+                self.buffers[buf_idx].pos_from_visual_col(target_line, vcol, ts, true)
+            }
+            KeyCode::Home => Position::new(cur.line, 0),
+            KeyCode::End => {
+                let len = self.buffers[buf_idx].line_grapheme_len(cur.line);
+                Position::new(cur.line, len)
+            }
+            KeyCode::PageUp => {
+                let target_line = cur.line.saturating_sub(page);
+                let vcol = self.windows[win_idx].cursor.desired_col;
+                self.buffers[buf_idx].pos_from_visual_col(target_line, vcol, ts, true)
+            }
+            KeyCode::PageDown => {
+                let target_line = (cur.line + page).min(total_lines - 1);
+                let vcol = self.windows[win_idx].cursor.desired_col;
+                self.buffers[buf_idx].pos_from_visual_col(target_line, vcol, ts, true)
+            }
+            _ => cur,
+        };
+
+        self.windows[win_idx].cursor.pos = next;
+        if !matches!(
+            key.code,
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
+        ) {
+            self.windows[win_idx].cursor.desired_col = self.buffers[buf_idx].visual_col(next, ts);
+        }
+
+        if let Some(a) = anchor {
+            if a != next {
+                self.standard_selection = Some(Selection::new(a, next, SelectionKind::Char));
+            } else {
+                self.standard_selection = None;
+            }
+        }
+        self.ensure_active_cursor_visible();
+    }
+}
+
+fn selection_to_half_open_range(buffer: &Buffer, sel: Selection) -> Range {
+    let norm = sel.normalized_range();
+    match sel.kind {
+        SelectionKind::Line => {
+            let last_line = norm.end.line.min(buffer.len_lines().saturating_sub(1));
+            let end_col = buffer.line_grapheme_len(last_line);
+            Range::new(Position::new(norm.start.line, 0), Position::new(last_line, end_col))
+        }
+        SelectionKind::Char | SelectionKind::Block => {
+            let end_line = norm.end.line.min(buffer.len_lines().saturating_sub(1));
+            let line_len = buffer.line_grapheme_len(end_line);
+            let end_col = (norm.end.col_grapheme + 1).min(line_len);
+            Range::new(norm.start, Position::new(end_line, end_col))
+        }
+    }
+}
+
+fn position_after_insert(start: Position, text: &str) -> Position {
+    let mut line = start.line;
+    let mut col = start.col_grapheme;
+    for (idx, part) in text.split('\n').enumerate() {
+        if idx == 0 {
+            col += grapheme_count(part);
+        } else {
+            line += 1;
+            col = grapheme_count(part);
+        }
+    }
+    Position::new(line, col)
 }
 
 fn build_buffer_for_path(
@@ -1667,5 +3250,169 @@ mod tests {
         std::fs::write(&file, "reloaded\n").expect("external write");
         assert!(ed.reload_file_if_clean(&file).expect("reload"));
         assert_eq!(ed.active_buffer().text(), "reloaded");
+    }
+
+    #[test]
+    fn gui_helper_apis_manage_buffers_theme_zoom_and_prompts() {
+        let mut ed = Editor::new(Config::default());
+        let first_id = ed.active_buffer().id();
+
+        let second_id = ed.new_scratch_buffer();
+        assert_ne!(second_id, first_id);
+        assert_eq!(ed.buffers().len(), 2);
+        assert_eq!(ed.active_buffer().id(), second_id);
+
+        ed.focus_buffer(first_id);
+        assert_eq!(ed.active_buffer().id(), first_id);
+
+        assert!(ed.close_buffer(second_id, false));
+        assert_eq!(ed.buffers().len(), 1);
+
+        ed.set_theme(Theme::macos_light());
+        assert_eq!(ed.theme().name, "macos-light");
+        assert!(ed.theme().is_light());
+
+        ed.set_font_size(18.0);
+        assert!((ed.config().editor.font_size - 18.0).abs() < f32::EPSILON);
+        ed.set_font_size(200.0);
+        assert!((ed.config().editor.font_size - 36.0).abs() < f32::EPSILON);
+
+        let before_wrap = ed.config().editor.wrap;
+        ed.toggle_wrap();
+        assert_ne!(ed.config().editor.wrap, before_wrap);
+
+        ed.open_search_prompt();
+        assert!(ed.cmdline().active);
+        assert_eq!(ed.cmdline().prefix, '/');
+
+        ed.open_command_prompt();
+        assert!(ed.cmdline().active);
+        assert_eq!(ed.cmdline().prefix, ':');
+    }
+
+    #[test]
+    fn user_nvim_profile_supports_thai_langmap_hujk_leader_and_smartcase() {
+        let mut cfg = Config::default();
+        cfg.editor.ignorecase = true;
+        cfg.editor.smartcase = true;
+        cfg.editor.thai_langmap = true;
+        cfg.editor.hujk_navigation = true;
+
+        let mut ed = Editor::new(cfg);
+        // Enter Insert via Thai Kedmanee `ร` (= 'i'), type real Thai + English lines.
+        ed.handle_key(KeyEvent::char('ร')).expect("thai i");
+        assert_eq!(ed.mode(), Mode::Insert);
+        for ch in "alpha\nbeta\nAlpha".chars() {
+            if ch == '\n' {
+                ed.handle_key(KeyEvent::enter()).expect("enter");
+            } else {
+                ed.handle_key(KeyEvent::char(ch)).expect("char");
+            }
+        }
+        ed.handle_key(KeyEvent::esc()).expect("esc");
+        assert_eq!(ed.mode(), Mode::Normal);
+
+        // `u` moves UP (from line 2 -> line 1), `0` goes to col 0, `k` moves RIGHT (col 0 -> col 1).
+        assert_eq!(ed.active_window().cursor.pos.line, 2);
+        ed.handle_key(KeyEvent::char('u')).expect("u=up");
+        assert_eq!(ed.active_window().cursor.pos.line, 1);
+        ed.handle_key(KeyEvent::char('0')).expect("col 0");
+        ed.handle_key(KeyEvent::char('k')).expect("k=right");
+        assert_eq!(ed.active_window().cursor.pos.col_grapheme, 1);
+
+        // `<Space>sv` splits vertically and `<C-h>` moves focus left.
+        ed.handle_key(KeyEvent::char(' ')).expect("leader");
+        assert_eq!(ed.status().pending_keys, "<Space>");
+        ed.handle_key(KeyEvent::char('s')).expect("leader s");
+        ed.handle_key(KeyEvent::char('v')).expect("leader sv");
+        assert_eq!(ed.windows().len(), 2);
+        let right_win = ed.active_window_id();
+        ed.handle_key(KeyEvent::ctrl('h')).expect("ctrl-h focus left");
+        assert_ne!(ed.active_window_id(), right_win);
+
+        // Smartcase: lowercase `/alpha` matches both `alpha` and `Alpha`; `<CR>` jumps to next match!
+        ed.handle_keys("gg/alpha<CR>").expect("search alpha");
+        assert_eq!(ed.active_window().cursor.pos.line, 2);
+        ed.handle_key(KeyEvent::enter()).expect("enter = next match");
+        assert_eq!(ed.active_window().cursor.pos.line, 0);
+
+        // `<C-a>` selects all lines in Visual Line mode.
+        ed.handle_key(KeyEvent::ctrl('a')).expect("ctrl-a select all");
+        assert!(ed.visual_selection().is_some());
+    }
+
+    #[test]
+    fn standard_coding_mode_handles_direct_typing_autopairs_comment_duplicate_and_undo() {
+        let mut cfg = Config::default();
+        cfg.editor.vim_mode = false;
+        cfg.editor.auto_pairs = true;
+
+        let mut ed = Editor::new(cfg);
+        assert!(!ed.is_vim_mode());
+
+        // Type directly without pressing `i`: `fn f(` -> `fn f()` with cursor inside.
+        for ch in "fn f(".chars() {
+            ed.handle_key(KeyEvent::char(ch)).expect("type");
+        }
+        assert_eq!(ed.active_buffer().text(), "fn f()");
+        assert_eq!(ed.active_window().cursor.pos, Position::new(0, 5));
+
+        // Typing closing `)` skips over existing `)` instead of duplicating.
+        ed.handle_key(KeyEvent::char(')')).expect("skip )");
+        assert_eq!(ed.active_buffer().text(), "fn f()");
+        assert_eq!(ed.active_window().cursor.pos, Position::new(0, 6));
+
+        // ` {` + Enter expands into a 3-line indented block.
+        ed.handle_key(KeyEvent::char(' ')).expect("space");
+        ed.handle_key(KeyEvent::char('{')).expect("open brace");
+        ed.handle_key(KeyEvent::enter()).expect("smart enter");
+        assert_eq!(ed.active_buffer().text(), "fn f() {\n    \n}");
+        assert_eq!(ed.active_window().cursor.pos, Position::new(1, 4));
+
+        // `Ctrl+/` comments line, `Ctrl+/` again uncomments it.
+        ed.handle_key(KeyEvent::char('x')).expect("type x");
+        ed.toggle_line_comment();
+        assert_eq!(ed.active_buffer().line_text(1).unwrap(), "    // x");
+        ed.toggle_line_comment();
+        assert_eq!(ed.active_buffer().line_text(1).unwrap(), "    x");
+
+        // `Ctrl+D` duplicates the line cleanly, `Ctrl+Z` undoes it.
+        ed.handle_key(KeyEvent::ctrl('d')).expect("duplicate");
+        assert_eq!(ed.active_buffer().len_lines(), 4);
+        ed.handle_key(KeyEvent::ctrl('z')).expect("undo");
+        assert_eq!(ed.active_buffer().len_lines(), 3);
+    }
+
+    #[test]
+    fn html_auto_close_rename_and_emmet_work_end_to_end() {
+        let dir = TempDir::new().expect("tempdir");
+        let html_file = dir.path().join("index.html");
+        std::fs::write(&html_file, "").expect("write empty html");
+
+        let mut cfg = Config::default();
+        cfg.editor.vim_mode = false;
+        cfg.editor.auto_pairs = true;
+        cfg.editor.auto_tag = true;
+
+        let mut ed = Editor::new(cfg);
+        ed.open_file(&html_file).expect("open html");
+        assert_eq!(ed.active_language(), LanguageId::Html);
+
+        // Auto-close `<div>` -> `<div></div>` with cursor between tags.
+        for ch in "<div>".chars() {
+            ed.handle_key(KeyEvent::char(ch)).expect("type div");
+        }
+        assert_eq!(ed.active_buffer().text(), "<div></div>");
+        assert_eq!(ed.active_window().cursor.pos, Position::new(0, 5));
+
+        // Smart Enter inside `<div>|</div>` expands to 3-line indented block.
+        ed.handle_key(KeyEvent::enter()).expect("tag enter");
+        assert_eq!(ed.active_buffer().text(), "<div>\n    \n</div>");
+
+        // Auto-rename opening tag `<div` -> `<divx` updates closing `</div>` -> `</divx>`.
+        ed.set_cursor_in_window(ed.active_window_id(), Position::new(0, 4));
+        ed.handle_key(KeyEvent::char('x')).expect("rename tag");
+        assert_eq!(ed.active_buffer().line_text(0).unwrap(), "<divx>");
+        assert_eq!(ed.active_buffer().line_text(2).unwrap(), "</divx>");
     }
 }

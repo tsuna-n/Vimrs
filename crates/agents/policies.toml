@@ -1,0 +1,81 @@
+# Vimrs AI Team — Official Provider Compliance & Safe Mode Policy Table
+#
+# Easy-to-update declarative policy data file bundled as the default and
+# optionally overridden at `~/.config/vimrs/policies.toml`.
+#
+# Rules:
+# - Only official CLI binaries (`agy`, `codex`, `claude`, `opencode`) may be launched.
+# - Any unlisted (provider, auth) pair is denied by default.
+# - Compliance Guard is mandatory and cannot be disabled.
+
+schema_version = 1
+
+[rate_guard]
+# Maximum concurrent requests per provider (default: 1).
+default_concurrency = 1
+# Minimum delay between consecutive requests to the same provider.
+default_min_interval_ms = 1000
+# Stricter minimum delay when policy status is `allowed_with_rate_limit`.
+rate_limited_min_interval_ms = 3000
+# Initial exponential backoff delay after receiving a 429 / rate-limit signal.
+backoff_base_ms = 2000
+# Maximum capped backoff delay (never retry-storm).
+backoff_max_ms = 60000
+# Maximum automated rounds allowed per UTC day per provider.
+daily_round_budget = 100
+# Require explicit human approval every N rounds.
+human_checkpoint_every = 10
+# Auto-pause orchestration after 30 minutes (1800s) without user interaction.
+idle_auto_pause_secs = 1800
+
+[[rules]]
+provider = "codex"
+auth = "chatgpt"
+status = "allowed"
+reason = "Official Codex CLI with ChatGPT account login is allowed via ACP."
+
+[[rules]]
+provider = "codex"
+auth = "api_key"
+status = "allowed"
+reason = "Official Codex CLI with OpenAI API key is allowed via ACP."
+
+[[rules]]
+provider = "agy"
+auth = "google"
+status = "allowed_with_rate_limit"
+reason = "Official Antigravity CLI with Google account is allowed with stricter rate limiting."
+min_interval_ms = 3000
+
+[[rules]]
+provider = "claude"
+auth = "subscription"
+status = "blocked_in_orchestration"
+reason = "Claude consumer subscription is blocked in multi-agent orchestration; use an API key or terminal-only mode."
+alternatives = ["api_key", "terminal_only"]
+
+[[rules]]
+provider = "claude"
+auth = "api_key"
+status = "allowed"
+reason = "Official Claude Code CLI with Anthropic API key is allowed via ACP."
+
+[[rules]]
+provider = "claude"
+auth = "terminal_only"
+status = "blocked_in_orchestration"
+reason = "Terminal-only mode runs interactively in a terminal pane and is excluded from automated orchestration."
+alternatives = ["api_key"]
+
+[[rules]]
+provider = "opencode"
+auth = "claude_subscription"
+status = "blocked"
+reason = "Using a Claude subscription through OpenCode is blocked by Safe Mode compliance policy."
+alternatives = ["other"]
+
+[[rules]]
+provider = "opencode"
+auth = "other"
+status = "allowed"
+reason = "Official OpenCode CLI with non-Claude-subscription providers is allowed via ACP."

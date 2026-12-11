@@ -250,6 +250,139 @@ impl Theme {
         }
     }
 
+    /// Returns the built-in macOS Sequoia / Xcode-inspired Dark theme (`"macos-dark"`).
+    #[must_use]
+    pub fn macos_dark() -> Self {
+        Self {
+            name: String::from("macos-dark"),
+            ui: UiPalette {
+                background: Color::rgb(0x1E, 0x1E, 0x22),
+                foreground: Color::rgb(0xE6, 0xE8, 0xEE),
+                current_line_bg: Color::rgb(0x26, 0x28, 0x2F),
+                gutter_bg: Color::rgb(0x1E, 0x1E, 0x22),
+                gutter_fg: Color::rgb(0x5E, 0x62, 0x6E),
+                gutter_active_fg: Color::rgb(0xE6, 0xE8, 0xEE),
+                cursor_bg: Color::rgb(0x0A, 0x84, 0xFF),
+                cursor_fg: Color::rgb(0xFF, 0xFF, 0xFF),
+                selection_bg: Color::rgb(0x26, 0x4F, 0x78),
+                search_match_bg: Color::rgb(0xFF, 0xD6, 0x0A),
+                search_match_fg: Color::rgb(0x1C, 0x1C, 0x1E),
+                statusline_bg: Color::rgb(0x25, 0x25, 0x2A),
+                statusline_fg: Color::rgb(0xD1, 0xD5, 0xDB),
+                statusline_mode_normal: Color::rgb(0x0A, 0x84, 0xFF),
+                statusline_mode_insert: Color::rgb(0x30, 0xD1, 0x58),
+                statusline_mode_visual: Color::rgb(0xBF, 0x5A, 0xF2),
+                statusline_mode_command: Color::rgb(0xFF, 0x9F, 0x0A),
+                statusline_mode_replace: Color::rgb(0xFF, 0x45, 0x3A),
+                cmdline_bg: Color::rgb(0x25, 0x25, 0x2A),
+                cmdline_fg: Color::rgb(0xE6, 0xE8, 0xEE),
+                error_fg: Color::rgb(0xFF, 0x69, 0x61),
+                split_border: Color::rgb(0x36, 0x37, 0x3F),
+                split_border_active: Color::rgb(0x0A, 0x84, 0xFF),
+            },
+            syntax: SyntaxPalette {
+                plain: Color::rgb(0xE6, 0xE8, 0xEE),
+                comment: Color::rgb(0x7B, 0x82, 0x90),
+                keyword: Color::rgb(0xFF, 0x7A, 0xB2),
+                function: Color::rgb(0x66, 0xD4, 0xCF),
+                type_name: Color::rgb(0x79, 0xC0, 0xFF),
+                string: Color::rgb(0x98, 0xC3, 0x79),
+                number: Color::rgb(0xD9, 0xC9, 0x7C),
+                boolean: Color::rgb(0xD2, 0xA8, 0xFF),
+                constant: Color::rgb(0xD2, 0xA8, 0xFF),
+                variable: Color::rgb(0xE6, 0xE8, 0xEE),
+                operator: Color::rgb(0xA5, 0xB4, 0xFC),
+                punctuation: Color::rgb(0x90, 0x97, 0xA6),
+                attribute: Color::rgb(0xFF, 0xB8, 0x6C),
+                macro_name: Color::rgb(0x66, 0xD4, 0xCF),
+                property: Color::rgb(0x79, 0xC0, 0xFF),
+                escape: Color::rgb(0xFF, 0xB8, 0x6C),
+                label: Color::rgb(0xFF, 0xB8, 0x6C),
+                heading: Color::rgb(0x79, 0xC0, 0xFF),
+                emphasis: Color::rgb(0xD2, 0xA8, 0xFF),
+                strong: Color::rgb(0xFF, 0xB8, 0x6C),
+                link: Color::rgb(0x5A, 0xC8, 0xFA),
+                code: Color::rgb(0x98, 0xC3, 0x79),
+            },
+        }
+    }
+
+    /// Returns the built-in macOS Sequoia / Xcode-inspired Light theme (`"macos-light"`).
+    #[must_use]
+    pub fn macos_light() -> Self {
+        Self {
+            name: String::from("macos-light"),
+            ui: UiPalette {
+                background: Color::rgb(0xFF, 0xFF, 0xFF),
+                foreground: Color::rgb(0x1D, 0x1D, 0x1F),
+                current_line_bg: Color::rgb(0xF2, 0xF5, 0xFA),
+                gutter_bg: Color::rgb(0xFF, 0xFF, 0xFF),
+                gutter_fg: Color::rgb(0xA1, 0xA1, 0xA8),
+                gutter_active_fg: Color::rgb(0x1D, 0x1D, 0x1F),
+                cursor_bg: Color::rgb(0x00, 0x7A, 0xFF),
+                cursor_fg: Color::rgb(0xFF, 0xFF, 0xFF),
+                selection_bg: Color::rgb(0xB3, 0xD7, 0xFF),
+                search_match_bg: Color::rgb(0xFF, 0xE6, 0x00),
+                search_match_fg: Color::rgb(0x1D, 0x1D, 0x1F),
+                statusline_bg: Color::rgb(0xF5, 0xF5, 0xF7),
+                statusline_fg: Color::rgb(0x3A, 0x3A, 0x3C),
+                statusline_mode_normal: Color::rgb(0x00, 0x7A, 0xFF),
+                statusline_mode_insert: Color::rgb(0x28, 0xA7, 0x45),
+                statusline_mode_visual: Color::rgb(0x9B, 0x38, 0xD6),
+                statusline_mode_command: Color::rgb(0xD9, 0x77, 0x06),
+                statusline_mode_replace: Color::rgb(0xD7, 0x26, 0x3D),
+                cmdline_bg: Color::rgb(0xF5, 0xF5, 0xF7),
+                cmdline_fg: Color::rgb(0x1D, 0x1D, 0x1F),
+                error_fg: Color::rgb(0xD7, 0x00, 0x15),
+                split_border: Color::rgb(0xE2, 0xE2, 0xE7),
+                split_border_active: Color::rgb(0x00, 0x7A, 0xFF),
+            },
+            syntax: SyntaxPalette {
+                plain: Color::rgb(0x1D, 0x1D, 0x1F),
+                comment: Color::rgb(0x6C, 0x73, 0x80),
+                keyword: Color::rgb(0xAD, 0x14, 0x57),
+                function: Color::rgb(0x0F, 0x62, 0x7A),
+                type_name: Color::rgb(0x1C, 0x4E, 0x9C),
+                string: Color::rgb(0x1B, 0x7A, 0x3D),
+                number: Color::rgb(0x1C, 0x00, 0xCF),
+                boolean: Color::rgb(0x6D, 0x28, 0xD9),
+                constant: Color::rgb(0x6D, 0x28, 0xD9),
+                variable: Color::rgb(0x1D, 0x1D, 0x1F),
+                operator: Color::rgb(0x43, 0x38, 0xCA),
+                punctuation: Color::rgb(0x52, 0x58, 0x66),
+                attribute: Color::rgb(0x9A, 0x4E, 0x00),
+                macro_name: Color::rgb(0x0F, 0x62, 0x7A),
+                property: Color::rgb(0x1C, 0x4E, 0x9C),
+                escape: Color::rgb(0x9A, 0x4E, 0x00),
+                label: Color::rgb(0x9A, 0x4E, 0x00),
+                heading: Color::rgb(0x1C, 0x4E, 0x9C),
+                emphasis: Color::rgb(0x6D, 0x28, 0xD9),
+                strong: Color::rgb(0x9A, 0x4E, 0x00),
+                link: Color::rgb(0x00, 0x66, 0xCC),
+                code: Color::rgb(0x1B, 0x7A, 0x3D),
+            },
+        }
+    }
+
+    /// Resolves a built-in theme preset by name (`"macos-dark"`, `"macos-light"`, or `"classic-dark"`).
+    #[must_use]
+    pub fn by_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "macos-dark" | "macos" | "dark" => Some(Self::macos_dark()),
+            "macos-light" | "light" => Some(Self::macos_light()),
+            "classic-dark" | "classic" | "gruvbox" => Some(Self::classic_dark()),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if this theme uses a light background surface.
+    #[must_use]
+    pub fn is_light(&self) -> bool {
+        let bg = self.ui.background;
+        let lum = 0.299 * f32::from(bg.r) + 0.587 * f32::from(bg.g) + 0.114 * f32::from(bg.b);
+        lum >= 128.0
+    }
+
     /// Parses a [`Theme`] from a TOML string (merging omitted fields with [`Theme::classic_dark`]).
     ///
     /// # Errors
@@ -405,5 +538,21 @@ background = "#ZZZZZZ"
         assert_ne!(theme.syntax.keyword, theme.syntax.string);
         assert_ne!(theme.syntax.function, theme.syntax.string);
         assert_ne!(theme.syntax.comment, theme.ui.background);
+    }
+
+    #[test]
+    fn macos_presets_resolve_and_report_luminance_correctly() {
+        let dark = Theme::macos_dark();
+        let light = Theme::macos_light();
+
+        assert_eq!(dark.name, "macos-dark");
+        assert!(!dark.is_light());
+        assert_eq!(light.name, "macos-light");
+        assert!(light.is_light());
+
+        assert_eq!(Theme::by_name("macos-dark"), Some(dark.clone()));
+        assert_eq!(Theme::by_name("macos-light"), Some(light.clone()));
+        assert_eq!(Theme::by_name("classic-dark"), Some(Theme::classic_dark()));
+        assert_eq!(Theme::by_name("unknown-theme"), None);
     }
 }

@@ -9,12 +9,15 @@
 #![warn(missing_docs)]
 
 pub mod clipboard;
+pub mod coding;
 pub mod editor;
 pub mod hooks;
+pub mod keymap;
+pub mod web_assist;
 pub mod window;
 
 pub use clipboard::{Clipboard, MemoryClipboard};
-pub use editor::{CommandLineState, Editor, EditorError, StatusInfo};
+pub use editor::{CommandLineState, Editor, EditorError, StatusInfo, UiPanelRequest};
 pub use hooks::{EditorEvent, EditorHook, LspDiagnostic, LspHook};
 pub use window::{
     NavDirection, SplitDirection, SplitLayout, SplitNode, Window, WindowId, WindowRect,

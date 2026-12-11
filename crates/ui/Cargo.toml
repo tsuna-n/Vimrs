@@ -16,13 +16,21 @@ vimrs-modal.workspace = true
 vimrs-ex.workspace = true
 vimrs-syntax.workspace = true
 vimrs-config.workspace = true
+vimrs-agents.workspace = true
+agent-client-protocol.workspace = true
+tokio.workspace = true
 eframe.workspace = true
 egui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 arboard.workspace = true
 notify.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -43,7 +43,48 @@ pub enum OptionToggle {
     Toggle,
 }
 
-/// Editor options configurable via `:set`.
+/// Target option queried via `:set <opt>?` or `:set all`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SetOptionQuery {
+    /// Print a summary of all key editor options (`:set all` / `:set?`).
+    All,
+    /// Query `number` (`:set nu?`).
+    Number,
+    /// Query `relativenumber` (`:set rnu?`).
+    RelativeNumber,
+    /// Query `wrap` (`:set wrap?`).
+    Wrap,
+    /// Query `expandtab` (`:set et?`).
+    ExpandTab,
+    /// Query `cursorline` (`:set cul?`).
+    CursorLine,
+    /// Query `ignorecase` (`:set ic?`).
+    IgnoreCase,
+    /// Query `smartcase` (`:set scs?`).
+    SmartCase,
+    /// Query `thailangmap` (`:set thailangmap?`).
+    ThaiLangmap,
+    /// Query `hujk` (`:set hujk?`).
+    HujkNav,
+    /// Query `vim` (`:set vim?`).
+    VimMode,
+    /// Query `autopairs` (`:set autopairs?`).
+    AutoPairs,
+    /// Query `autotag` (`:set autotag?`).
+    AutoTag,
+    /// Query `copilot` (`:set copilot?`).
+    Copilot,
+    /// Query `tabstop` (`:set ts?`).
+    TabStop,
+    /// Query `scrolloff` (`:set so?`).
+    ScrollOff,
+    /// Query `fontsize` (`:set fs?`).
+    FontSize,
+    /// Query `theme` (`:set theme?`).
+    Theme,
+}
+
+/// Editor options configurable via Neovim-style `:set`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SetOption {
     /// Absolute line numbers (`number` / `nu`).
@@ -52,6 +93,34 @@ pub enum SetOption {
     RelativeNumber(OptionToggle),
     /// Soft line wrapping (`wrap`).
     Wrap(OptionToggle),
+    /// Expand `<Tab>` into spaces (`expandtab` / `et`).
+    ExpandTab(OptionToggle),
+    /// Highlight the active cursor line (`cursorline` / `cul`).
+    CursorLine(OptionToggle),
+    /// Case-insensitive search (`ignorecase` / `ic`).
+    IgnoreCase(OptionToggle),
+    /// Smart-case search (`smartcase` / `scs`).
+    SmartCase(OptionToggle),
+    /// Thai Kedmanee Normal/Visual key mapping (`thailangmap`).
+    ThaiLangmap(OptionToggle),
+    /// Custom `h/u/j/k` + `<Space>` leader keymaps (`hujk`).
+    HujkNav(OptionToggle),
+    /// Toggle Neovim modal editing vs beginner-friendly Standard mode (`vim`).
+    VimMode(OptionToggle),
+    /// Toggle auto-closing brackets/quotes and smart auto-indent (`autopairs`).
+    AutoPairs(OptionToggle),
+    /// Toggle HTML/JSX auto-close/rename tag & Web autocomplete (`autotag`).
+    AutoTag(OptionToggle),
+    /// Toggle GitHub Copilot AI inline suggestions (`copilot`).
+    Copilot(OptionToggle),
+    /// Tab display width in cells (`tabstop=N` / `ts=N`).
+    TabStop(usize),
+    /// Minimum scroll context lines (`scrolloff=N` / `so=N`).
+    ScrollOff(usize),
+    /// Editor font size in logical points (`fontsize=N` / `fs=N`).
+    FontSize(u16),
+    /// Query one option or all options (`:set ts?`, `:set all`).
+    Query(SetOptionQuery),
 }
 
 /// Parsed Ex command ready for execution by the editor.
@@ -114,10 +183,33 @@ pub enum ExCommand {
     BufferNext,
     /// Switch active window to previous buffer (`:bp` / `:bprev`).
     BufferPrev,
+    /// Close the current buffer (`:bd` / `:bdelete`, with optional `!`).
+    BufferDelete {
+        /// Force closing even if modified (`!`).
+        force: bool,
+    },
     /// Display list of open buffers (`:ls` / `:buffers`).
     BufferList,
     /// Clear active search highlight (`:noh` / `:nohlsearch`).
     NoHighlight,
+    /// Save and run the active source file in an external terminal (`:Runcode [args...]`).
+    Runcode(Vec<String>),
+    /// Switch or inspect color theme (`:colorscheme [name]` / `:colo [name]`).
+    Colorscheme(Option<String>),
+    /// Persist active configuration and theme to `~/.config/vimrs/config.toml` (`:saveconfig`).
+    SaveConfig,
+    /// Open `~/.config/vimrs/config.toml` in a buffer (`:config` / `:editconfig`).
+    EditConfig,
+    /// Reload configuration from `~/.config/vimrs/config.toml` (`:source` / `:reloadconfig`).
+    ReloadConfig,
+    /// Open the VS Code / Open VSX Extensions panel (`:extensions` / `:ext`).
+    OpenExtensions,
+    /// Open the interactive Settings panel (`:settings` / `:prefs`).
+    OpenSettings,
+    /// Open or focus the AI Team / Agents tab (`:Agents`).
+    OpenAgents,
+    /// Immediately trigger Stop All across all running AI agents (`:AgentStop`).
+    AgentStop,
 }
 
 /// Parses an Ex command string (with or without a leading `:`) into an [`ExCommand`].
@@ -372,6 +464,10 @@ fn parse_regular_command(rest: &str) -> Result<ExCommand, ExError> {
             reject_args(verb, args)?;
             Ok(ExCommand::BufferPrev)
         }
+        "bd" | "bdelete" => {
+            reject_args(verb, args)?;
+            Ok(ExCommand::BufferDelete { force })
+        }
         "ls" | "buffers" => {
             reject_force(verb, force)?;
             reject_args(verb, args)?;
@@ -381,6 +477,54 @@ fn parse_regular_command(rest: &str) -> Result<ExCommand, ExError> {
             reject_force(verb, force)?;
             reject_args(verb, args)?;
             Ok(ExCommand::NoHighlight)
+        }
+        "Runcode" | "runcode" => {
+            reject_force(verb, force)?;
+            let run_args = args.split_whitespace().map(str::to_owned).collect();
+            Ok(ExCommand::Runcode(run_args))
+        }
+        "colo" | "colorscheme" | "theme" => {
+            reject_force(verb, force)?;
+            let name = if args.is_empty() {
+                None
+            } else {
+                Some(args.to_owned())
+            };
+            Ok(ExCommand::Colorscheme(name))
+        }
+        "saveconfig" | "mkconfig" | "writeconfig" => {
+            reject_force(verb, force)?;
+            reject_args(verb, args)?;
+            Ok(ExCommand::SaveConfig)
+        }
+        "config" | "editconfig" => {
+            reject_force(verb, force)?;
+            reject_args(verb, args)?;
+            Ok(ExCommand::EditConfig)
+        }
+        "so" | "source" | "reloadconfig" => {
+            reject_force(verb, force)?;
+            Ok(ExCommand::ReloadConfig)
+        }
+        "ext" | "extensions" | "Extensions" => {
+            reject_force(verb, force)?;
+            reject_args(verb, args)?;
+            Ok(ExCommand::OpenExtensions)
+        }
+        "settings" | "prefs" | "preferences" => {
+            reject_force(verb, force)?;
+            reject_args(verb, args)?;
+            Ok(ExCommand::OpenSettings)
+        }
+        "Agents" | "agents" | "Team" | "team" => {
+            reject_force(verb, force)?;
+            reject_args(verb, args)?;
+            Ok(ExCommand::OpenAgents)
+        }
+        "AgentStop" | "agentstop" => {
+            reject_force(verb, force)?;
+            reject_args(verb, args)?;
+            Ok(ExCommand::AgentStop)
         }
         _ => Err(ExError::UnknownCommand(rest.to_string())),
     }
@@ -423,26 +567,123 @@ fn parse_set_options(args: &str) -> Result<ExCommand, ExError> {
 
     let mut options = Vec::new();
     for token in args.split_whitespace() {
-        let opt = match token {
-            "number" | "nu" => SetOption::Number(OptionToggle::Enable),
-            "nonumber" | "nonu" => SetOption::Number(OptionToggle::Disable),
-            "number!" | "nu!" | "invnumber" | "invnu" => SetOption::Number(OptionToggle::Toggle),
-            "relativenumber" | "rnu" => SetOption::RelativeNumber(OptionToggle::Enable),
-            "norelativenumber" | "nornu" => SetOption::RelativeNumber(OptionToggle::Disable),
-            "relativenumber!" | "rnu!" | "invrelativenumber" | "invrnu" => {
-                SetOption::RelativeNumber(OptionToggle::Toggle)
-            }
-            "wrap" => SetOption::Wrap(OptionToggle::Enable),
-            "nowrap" => SetOption::Wrap(OptionToggle::Disable),
-            "wrap!" | "invwrap" => SetOption::Wrap(OptionToggle::Toggle),
-            other => {
-                return Err(ExError::InvalidArgument(format!("unknown option: {other}")));
-            }
-        };
+        let opt = parse_single_set_token(token)?;
         options.push(opt);
     }
 
     Ok(ExCommand::Set(options))
+}
+
+fn parse_single_set_token(token: &str) -> Result<SetOption, ExError> {
+    if let Some((key, raw_val)) = token.split_once('=').or_else(|| token.split_once(':')) {
+        return match key {
+            "tabstop" | "ts" | "shiftwidth" | "sw" => {
+                let n = parse_usize_range(key, raw_val, 1, 16)?;
+                Ok(SetOption::TabStop(n))
+            }
+            "scrolloff" | "so" => {
+                let n = parse_usize_range(key, raw_val, 0, 50)?;
+                Ok(SetOption::ScrollOff(n))
+            }
+            "fontsize" | "fs" => {
+                let n = parse_usize_range(key, raw_val, 8, 36)?;
+                #[allow(clippy::cast_possible_truncation)]
+                Ok(SetOption::FontSize(n as u16))
+            }
+            _ => Err(ExError::InvalidArgument(format!("unknown option: {token}"))),
+        };
+    }
+
+    if let Some(key) = token.strip_suffix('?') {
+        let q = match key {
+            "" | "all" => SetOptionQuery::All,
+            "number" | "nu" => SetOptionQuery::Number,
+            "relativenumber" | "rnu" => SetOptionQuery::RelativeNumber,
+            "wrap" => SetOptionQuery::Wrap,
+            "expandtab" | "et" => SetOptionQuery::ExpandTab,
+            "cursorline" | "cul" => SetOptionQuery::CursorLine,
+            "ignorecase" | "ic" => SetOptionQuery::IgnoreCase,
+            "smartcase" | "scs" => SetOptionQuery::SmartCase,
+            "thailangmap" | "thai" => SetOptionQuery::ThaiLangmap,
+            "hujk" | "hujknav" => SetOptionQuery::HujkNav,
+            "vim" | "vimmode" => SetOptionQuery::VimMode,
+            "autopairs" | "pairs" => SetOptionQuery::AutoPairs,
+            "autotag" | "tags" => SetOptionQuery::AutoTag,
+            "copilot" | "ai" => SetOptionQuery::Copilot,
+            "tabstop" | "ts" => SetOptionQuery::TabStop,
+            "scrolloff" | "so" => SetOptionQuery::ScrollOff,
+            "fontsize" | "fs" => SetOptionQuery::FontSize,
+            "theme" | "colorscheme" => SetOptionQuery::Theme,
+            _ => return Err(ExError::InvalidArgument(format!("unknown option: {token}"))),
+        };
+        return Ok(SetOption::Query(q));
+    }
+
+    match token {
+        "all" => Ok(SetOption::Query(SetOptionQuery::All)),
+        "number" | "nu" => Ok(SetOption::Number(OptionToggle::Enable)),
+        "nonumber" | "nonu" => Ok(SetOption::Number(OptionToggle::Disable)),
+        "number!" | "nu!" | "invnumber" | "invnu" => Ok(SetOption::Number(OptionToggle::Toggle)),
+        "relativenumber" | "rnu" => Ok(SetOption::RelativeNumber(OptionToggle::Enable)),
+        "norelativenumber" | "nornu" => Ok(SetOption::RelativeNumber(OptionToggle::Disable)),
+        "relativenumber!" | "rnu!" | "invrelativenumber" | "invrnu" => {
+            Ok(SetOption::RelativeNumber(OptionToggle::Toggle))
+        }
+        "wrap" => Ok(SetOption::Wrap(OptionToggle::Enable)),
+        "nowrap" => Ok(SetOption::Wrap(OptionToggle::Disable)),
+        "wrap!" | "invwrap" => Ok(SetOption::Wrap(OptionToggle::Toggle)),
+        "expandtab" | "et" => Ok(SetOption::ExpandTab(OptionToggle::Enable)),
+        "noexpandtab" | "noet" => Ok(SetOption::ExpandTab(OptionToggle::Disable)),
+        "expandtab!" | "et!" | "invexpandtab" | "invet" => {
+            Ok(SetOption::ExpandTab(OptionToggle::Toggle))
+        }
+        "cursorline" | "cul" => Ok(SetOption::CursorLine(OptionToggle::Enable)),
+        "nocursorline" | "nocul" => Ok(SetOption::CursorLine(OptionToggle::Disable)),
+        "cursorline!" | "cul!" | "invcursorline" | "invcul" => {
+            Ok(SetOption::CursorLine(OptionToggle::Toggle))
+        }
+        "ignorecase" | "ic" => Ok(SetOption::IgnoreCase(OptionToggle::Enable)),
+        "noignorecase" | "noic" => Ok(SetOption::IgnoreCase(OptionToggle::Disable)),
+        "ignorecase!" | "ic!" | "invignorecase" | "invic" => {
+            Ok(SetOption::IgnoreCase(OptionToggle::Toggle))
+        }
+        "smartcase" | "scs" => Ok(SetOption::SmartCase(OptionToggle::Enable)),
+        "nosmartcase" | "noscs" => Ok(SetOption::SmartCase(OptionToggle::Disable)),
+        "smartcase!" | "scs!" | "invsmartcase" | "invscs" => {
+            Ok(SetOption::SmartCase(OptionToggle::Toggle))
+        }
+        "thailangmap" | "thai" => Ok(SetOption::ThaiLangmap(OptionToggle::Enable)),
+        "nothailangmap" | "nothai" => Ok(SetOption::ThaiLangmap(OptionToggle::Disable)),
+        "thailangmap!" | "thai!" => Ok(SetOption::ThaiLangmap(OptionToggle::Toggle)),
+        "hujk" | "hujknav" => Ok(SetOption::HujkNav(OptionToggle::Enable)),
+        "nohujk" | "nohujknav" => Ok(SetOption::HujkNav(OptionToggle::Disable)),
+        "hujk!" | "hujknav!" => Ok(SetOption::HujkNav(OptionToggle::Toggle)),
+        "vim" | "vimmode" => Ok(SetOption::VimMode(OptionToggle::Enable)),
+        "novim" | "novimmode" => Ok(SetOption::VimMode(OptionToggle::Disable)),
+        "vim!" | "vimmode!" => Ok(SetOption::VimMode(OptionToggle::Toggle)),
+        "autopairs" | "pairs" => Ok(SetOption::AutoPairs(OptionToggle::Enable)),
+        "noautopairs" | "nopairs" => Ok(SetOption::AutoPairs(OptionToggle::Disable)),
+        "autopairs!" | "pairs!" => Ok(SetOption::AutoPairs(OptionToggle::Toggle)),
+        "autotag" | "tags" => Ok(SetOption::AutoTag(OptionToggle::Enable)),
+        "noautotag" | "notags" => Ok(SetOption::AutoTag(OptionToggle::Disable)),
+        "autotag!" | "tags!" => Ok(SetOption::AutoTag(OptionToggle::Toggle)),
+        "copilot" | "ai" => Ok(SetOption::Copilot(OptionToggle::Enable)),
+        "nocopilot" | "noai" => Ok(SetOption::Copilot(OptionToggle::Disable)),
+        "copilot!" | "ai!" => Ok(SetOption::Copilot(OptionToggle::Toggle)),
+        other => Err(ExError::InvalidArgument(format!("unknown option: {other}"))),
+    }
+}
+
+fn parse_usize_range(key: &str, raw: &str, min: usize, max: usize) -> Result<usize, ExError> {
+    let val = raw
+        .parse::<usize>()
+        .map_err(|_| ExError::InvalidArgument(format!("invalid number for {key}: {raw}")))?;
+    if val < min || val > max {
+        return Err(ExError::InvalidArgument(format!(
+            "{key} must be between {min} and {max}, got {val}"
+        )));
+    }
+    Ok(val)
 }
 
 #[cfg(test)]
@@ -737,6 +978,38 @@ mod tests {
     }
 
     #[test]
+    fn parses_neovim_extended_set_and_app_commands() {
+        assert_eq!(
+            parse(":set ts=2 et nocul ic so=5 fs=16").unwrap(),
+            ExCommand::Set(vec![
+                SetOption::TabStop(2),
+                SetOption::ExpandTab(OptionToggle::Enable),
+                SetOption::CursorLine(OptionToggle::Disable),
+                SetOption::IgnoreCase(OptionToggle::Enable),
+                SetOption::ScrollOff(5),
+                SetOption::FontSize(16),
+            ])
+        );
+        assert_eq!(
+            parse(":set ts? all").unwrap(),
+            ExCommand::Set(vec![
+                SetOption::Query(SetOptionQuery::TabStop),
+                SetOption::Query(SetOptionQuery::All),
+            ])
+        );
+        assert_eq!(
+            parse(":colo Tokyo Night").unwrap(),
+            ExCommand::Colorscheme(Some(String::from("Tokyo Night")))
+        );
+        assert_eq!(parse(":colorscheme").unwrap(), ExCommand::Colorscheme(None));
+        assert_eq!(parse(":saveconfig").unwrap(), ExCommand::SaveConfig);
+        assert_eq!(parse(":config").unwrap(), ExCommand::EditConfig);
+        assert_eq!(parse(":source").unwrap(), ExCommand::ReloadConfig);
+        assert_eq!(parse(":ext").unwrap(), ExCommand::OpenExtensions);
+        assert_eq!(parse(":settings").unwrap(), ExCommand::OpenSettings);
+    }
+
+    #[test]
     fn parses_splits_buffers_and_noh() {
         assert_eq!(
             parse(":sp").unwrap(),
@@ -774,6 +1047,10 @@ mod tests {
         assert_eq!(parse(":buffers").unwrap(), ExCommand::BufferList);
         assert_eq!(parse(":noh").unwrap(), ExCommand::NoHighlight);
         assert_eq!(parse(":nohlsearch").unwrap(), ExCommand::NoHighlight);
+        assert_eq!(parse(":Agents").unwrap(), ExCommand::OpenAgents);
+        assert_eq!(parse(":agents").unwrap(), ExCommand::OpenAgents);
+        assert_eq!(parse(":AgentStop").unwrap(), ExCommand::AgentStop);
+        assert_eq!(parse(":agentstop").unwrap(), ExCommand::AgentStop);
     }
 
     #[test]

@@ -13,7 +13,9 @@ pub mod history;
 pub mod search;
 pub mod substitute;
 
-pub use command::{parse, ExCommand, LineRange, OptionToggle, SetOption, SubstituteFlags};
+pub use command::{
+    parse, ExCommand, LineRange, OptionToggle, SetOption, SetOptionQuery, SubstituteFlags,
+};
 pub use file_io::{check_dirty_guard, read_file, write_file_atomic, LoadedFile};
 pub use history::History;
 pub use search::{SearchDirection, SearchEngine, SearchMatch};
