@@ -86,20 +86,75 @@ impl RegisterBank {
 
     /// Writes `content` to `register` (also updating unnamed `""` and `"0` on yank per Neovim rules).
     pub fn write(&mut self, register: Register, content: RegisterContent, is_yank: bool) {
-        let _ = (self, register, content, is_yank);
-        todo!("Phase 1 (MODAL): implement RegisterBank::write")
+        match register {
+            Register::BlackHole => {}
+            Register::Unnamed => {
+                if is_yank {
+                    self.yank = Some(content.clone());
+                }
+                self.unnamed = Some(content);
+            }
+            Register::Yank => {
+                self.yank = Some(content.clone());
+                self.unnamed = Some(content);
+            }
+            Register::Named(ch) => {
+                let key = ch.to_ascii_lowercase();
+                self.named.insert(key, content.clone());
+                self.unnamed = Some(content);
+            }
+            Register::NamedAppend(ch) => {
+                let key = ch.to_ascii_lowercase();
+                let updated = if let Some(existing) = self.named.get_mut(&key) {
+                    let becomes_linewise = existing.kind == RegisterKind::Linewise
+                        || content.kind == RegisterKind::Linewise;
+                    if becomes_linewise {
+                        if (existing.kind == RegisterKind::Linewise || !existing.text.is_empty())
+                            && !existing.text.ends_with('\n')
+                            && !content.text.starts_with('\n')
+                        {
+                            existing.text.push('\n');
+                        }
+                        existing.text.push_str(&content.text);
+                        existing.kind = RegisterKind::Linewise;
+                    } else {
+                        existing.text.push_str(&content.text);
+                    }
+                    existing.clone()
+                } else {
+                    self.named.insert(key, content.clone());
+                    content
+                };
+                self.unnamed = Some(updated);
+            }
+            Register::SystemClipboard => {
+                self.clipboard_cache = Some(content.clone());
+                self.unnamed = Some(content);
+            }
+        }
     }
 
     /// Reads the stored [`RegisterContent`] for `register`.
     #[must_use]
     pub fn read(&self, register: Register) -> Option<&RegisterContent> {
-        let _ = (self, register);
-        todo!("Phase 1 (MODAL): implement RegisterBank::read")
+        match register {
+            Register::Unnamed => self.unnamed.as_ref(),
+            Register::Yank => self.yank.as_ref(),
+            Register::Named(ch) | Register::NamedAppend(ch) => {
+                self.named.get(&ch.to_ascii_lowercase())
+            }
+            Register::SystemClipboard => self.clipboard_cache.as_ref(),
+            Register::BlackHole => None,
+        }
     }
 
     /// Updates the cached system clipboard content synchronized from the OS clipboard.
     pub fn set_clipboard_cache(&mut self, text: String) {
-        self.clipboard_cache = Some(RegisterContent::new(text, RegisterKind::Charwise));
+        let kind = match &self.clipboard_cache {
+            Some(existing) if existing.text == text => existing.kind,
+            _ => RegisterKind::Charwise,
+        };
+        self.clipboard_cache = Some(RegisterContent::new(text, kind));
     }
 
     /// Reads the cached system clipboard slot without touching unnamed/named slots.
@@ -124,5 +179,131 @@ impl RegisterBank {
     #[must_use]
     pub fn yank_slot(&self) -> Option<&RegisterContent> {
         self.yank.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unnamed_and_yank_register_semantics() {
+        let mut bank = RegisterBank::new();
+        bank.write(
+            Register::Unnamed,
+            RegisterContent::new("yanked", RegisterKind::Charwise),
+            true,
+        );
+        assert_eq!(
+            bank.read(Register::Unnamed).map(|c| c.text.as_str()),
+            Some("yanked")
+        );
+        assert_eq!(
+            bank.read(Register::Yank).map(|c| c.text.as_str()),
+            Some("yanked")
+        );
+
+        // A subsequent delete updates unnamed `""`, but preserves yank `"0`.
+        bank.write(
+            Register::Unnamed,
+            RegisterContent::new("deleted", RegisterKind::Charwise),
+            false,
+        );
+        assert_eq!(
+            bank.read(Register::Unnamed).map(|c| c.text.as_str()),
+            Some("deleted")
+        );
+        assert_eq!(
+            bank.read(Register::Yank).map(|c| c.text.as_str()),
+            Some("yanked")
+        );
+    }
+
+    #[test]
+    fn named_overwrite_and_append_semantics() {
+        let mut bank = RegisterBank::new();
+        bank.write(
+            Register::Named('a'),
+            RegisterContent::new("hello", RegisterKind::Charwise),
+            true,
+        );
+        bank.write(
+            Register::NamedAppend('A'),
+            RegisterContent::new(" world", RegisterKind::Charwise),
+            true,
+        );
+        assert_eq!(
+            bank.read(Register::Named('a')).map(|c| c.text.as_str()),
+            Some("hello world")
+        );
+        assert_eq!(
+            bank.read(Register::Unnamed).map(|c| c.text.as_str()),
+            Some("hello world")
+        );
+
+        // Linewise append inserts newline separator and promotes kind to Linewise.
+        bank.write(
+            Register::Named('b'),
+            RegisterContent::new("line1", RegisterKind::Linewise),
+            true,
+        );
+        bank.write(
+            Register::NamedAppend('B'),
+            RegisterContent::new("line2", RegisterKind::Linewise),
+            false,
+        );
+        let b = bank.read(Register::Named('b')).expect("register b exists");
+        assert_eq!(b.text, "line1\nline2");
+        assert_eq!(b.kind, RegisterKind::Linewise);
+    }
+
+    #[test]
+    fn black_hole_and_system_clipboard_semantics() {
+        let mut bank = RegisterBank::new();
+        bank.write(
+            Register::Unnamed,
+            RegisterContent::new("keep", RegisterKind::Charwise),
+            true,
+        );
+        bank.write(
+            Register::BlackHole,
+            RegisterContent::new("discard", RegisterKind::Charwise),
+            false,
+        );
+        assert!(bank.read(Register::BlackHole).is_none());
+        assert_eq!(
+            bank.read(Register::Unnamed).map(|c| c.text.as_str()),
+            Some("keep")
+        );
+
+        bank.write(
+            Register::SystemClipboard,
+            RegisterContent::new("clip", RegisterKind::Linewise),
+            true,
+        );
+        assert_eq!(
+            bank.read(Register::SystemClipboard)
+                .map(|c| c.text.as_str()),
+            Some("clip")
+        );
+        assert_eq!(
+            bank.read(Register::Unnamed).map(|c| c.text.as_str()),
+            Some("clip")
+        );
+
+        // Refreshing clipboard cache with identical text preserves Linewise kind.
+        bank.set_clipboard_cache(String::from("clip"));
+        assert_eq!(
+            bank.read(Register::SystemClipboard).map(|c| c.kind),
+            Some(RegisterKind::Linewise)
+        );
+
+        // External clipboard text switches to Charwise.
+        bank.set_clipboard_cache(String::from("external"));
+        assert_eq!(
+            bank.read(Register::SystemClipboard)
+                .map(|c| (c.text.as_str(), c.kind)),
+            Some(("external", RegisterKind::Charwise))
+        );
     }
 }

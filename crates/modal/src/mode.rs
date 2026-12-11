@@ -93,3 +93,40 @@ impl Mode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_cursor_shapes_and_display_names() {
+        assert_eq!(Mode::Normal.cursor_shape(), CursorShape::Block);
+        assert_eq!(Mode::Normal.display_name(), "NORMAL");
+        assert_eq!(Mode::Insert.cursor_shape(), CursorShape::Bar);
+        assert_eq!(Mode::Insert.display_name(), "INSERT");
+        assert_eq!(
+            Mode::Visual(VisualKind::Char).cursor_shape(),
+            CursorShape::Block
+        );
+        assert_eq!(Mode::Visual(VisualKind::Char).display_name(), "VISUAL");
+        assert_eq!(Mode::Visual(VisualKind::Line).display_name(), "V-LINE");
+        assert_eq!(Mode::Visual(VisualKind::Block).display_name(), "V-BLOCK");
+        assert_eq!(Mode::Replace.cursor_shape(), CursorShape::Underline);
+        assert_eq!(Mode::Replace.display_name(), "REPLACE");
+        assert_eq!(
+            Mode::OperatorPending(Operator::Delete).cursor_shape(),
+            CursorShape::Underline
+        );
+        assert_eq!(
+            Mode::OperatorPending(Operator::Delete).display_name(),
+            "OP-PENDING"
+        );
+        assert_eq!(
+            Mode::CommandLine(CommandLineKind::Ex).cursor_shape(),
+            CursorShape::Bar
+        );
+        assert_eq!(CommandLineKind::Ex.prefix(), ':');
+        assert_eq!(CommandLineKind::SearchForward.prefix(), '/');
+        assert_eq!(CommandLineKind::SearchBackward.prefix(), '?');
+    }
+}

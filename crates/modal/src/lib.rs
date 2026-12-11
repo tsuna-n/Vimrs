@@ -10,9 +10,13 @@
 
 pub mod action;
 pub mod engine;
+mod execute;
 pub mod key;
 pub mod mode;
+mod motion;
+mod parser;
 pub mod register;
+mod text_object;
 
 pub use action::{
     Action, CommandLineEvent, InsertEntry, Motion, MotionResult, Operator, OperatorTarget,
