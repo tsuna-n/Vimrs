@@ -1,14 +1,18 @@
 //! Modal input state machine, motion/text-object resolver, and action executor.
 
-use vimrs_core::{Buffer, Cursor, Position, Range, Selection};
+use vimrs_core::{Buffer, Cursor, Position, Range, Selection, SelectionKind};
 
 use crate::action::{
     Action, CommandLineEvent, Motion, MotionResult, ScrollAction, SearchRequest, TextObject,
     TextObjectScope, ViewportContext, WindowAction,
 };
+use crate::execute::{self, InsertSession, RepeatableChange, ReplaceSession};
 use crate::key::KeyEvent;
-use crate::mode::Mode;
+use crate::mode::{Mode, VisualKind};
+use crate::motion::{self, LastFind};
+use crate::parser::{self, ParserState};
 use crate::register::{Register, RegisterBank};
+use crate::text_object;
 use crate::ModalError;
 
 /// Side effect returned by [`ModalEngine::execute_action`] for the host `Editor` to handle.
@@ -38,10 +42,16 @@ pub enum ModalOutcome {
 /// character search (`;` / `,`), visual anchor, [`RegisterBank`], and dot-repeat (`.`) buffer.
 #[derive(Clone, Debug, Default)]
 pub struct ModalEngine {
-    mode: Mode,
-    pending_keys: String,
-    registers: RegisterBank,
-    visual_anchor: Option<Position>,
+    pub(crate) mode: Mode,
+    pub(crate) pending_keys: String,
+    pub(crate) registers: RegisterBank,
+    pub(crate) visual_anchor: Option<Position>,
+    pub(crate) pending_visual: Option<(Option<Position>, VisualKind)>,
+    pub(crate) parser: ParserState,
+    pub(crate) last_find: Option<LastFind>,
+    pub(crate) last_change: Option<RepeatableChange>,
+    pub(crate) insert_session: Option<InsertSession>,
+    pub(crate) replace_session: Option<ReplaceSession>,
 }
 
 impl ModalEngine {
@@ -60,9 +70,22 @@ impl ModalEngine {
     /// Explicitly sets the active editing [`Mode`] (e.g. when returning from command-line submit).
     pub fn set_mode(&mut self, mode: Mode) {
         self.mode = mode;
+        self.pending_keys.clear();
+        self.parser.reset();
         if !matches!(mode, Mode::Visual(_)) {
             self.visual_anchor = None;
+            self.pending_visual = None;
         }
+        if mode != Mode::Insert {
+            self.insert_session = None;
+        }
+        if mode != Mode::Replace {
+            self.replace_session = None;
+        }
+    }
+
+    pub(crate) fn set_mode_keep_anchor(&mut self, mode: Mode) {
+        self.mode = mode;
     }
 
     /// Returns pending unconsumed prefix keys (e.g. `"d2"`, `"\"a"`) for statusline display.
@@ -92,14 +115,29 @@ impl ModalEngine {
     /// Builds a [`Selection`] from the current Visual mode and `cursor`, if in Visual mode.
     #[must_use]
     pub fn visual_selection(&self, cursor: Position) -> Option<Selection> {
-        let _ = (self, cursor);
-        todo!("Phase 1 (MODAL): implement ModalEngine::visual_selection")
+        let kind = match self.mode {
+            Mode::Visual(VisualKind::Char) => SelectionKind::Char,
+            Mode::Visual(VisualKind::Line) => SelectionKind::Line,
+            Mode::Visual(VisualKind::Block) => SelectionKind::Block,
+            _ => return None,
+        };
+        let anchor = self.visual_anchor?;
+        Some(Selection::new(anchor, cursor, kind))
     }
 
     /// Feeds a single [`KeyEvent`] into the modal state machine and returns zero or more [`Action`]s.
     pub fn feed_key(&mut self, key: KeyEvent) -> Vec<Action> {
-        let _ = (self, key);
-        todo!("Phase 1 (MODAL): implement ModalEngine::feed_key")
+        let output = parser::feed_key(
+            &mut self.mode,
+            &mut self.pending_keys,
+            &mut self.parser,
+            &mut self.visual_anchor,
+            key,
+        );
+        if let Some(pending) = output.pending_visual {
+            self.pending_visual = Some(pending);
+        }
+        output.actions
     }
 
     /// Resolves `motion` repeated `count` times from `cursor` within `buffer` and `viewport`.
@@ -112,8 +150,8 @@ impl ModalEngine {
         count: usize,
         viewport: ViewportContext,
     ) -> MotionResult {
-        let _ = (self, buffer, cursor, motion, count, viewport);
-        todo!("Phase 1 (MODAL): implement ModalEngine::resolve_motion")
+        motion::resolve_motion_internal(buffer, cursor, motion, count, viewport, self.last_find)
+            .result
     }
 
     /// Resolves a text object (`iw`, `aw`, `i"`, `a"`, `i(`, `a(`, `i{`, `a{`, `i[`, `a[`, `ip`, `ap`)
@@ -127,8 +165,7 @@ impl ModalEngine {
         object: TextObject,
         count: usize,
     ) -> Option<Range> {
-        let _ = (self, buffer, pos, scope, object, count);
-        todo!("Phase 1 (MODAL): implement ModalEngine::resolve_text_object")
+        text_object::resolve_text_object(buffer, pos, scope, object, count)
     }
 
     /// Executes a parsed [`Action`] against `buffer` and `cursor`, applying buffer edits as
@@ -147,8 +184,7 @@ impl ModalEngine {
         action: &Action,
         viewport: ViewportContext,
     ) -> Result<ModalOutcome, ModalError> {
-        let _ = (self, buffer, cursor, action, viewport);
-        todo!("Phase 1 (MODAL): implement ModalEngine::execute_action")
+        execute::execute_action(self, buffer, cursor, action, viewport)
     }
 
     /// Convenience helper for table-driven tests: feeds a Neovim key sequence string
@@ -164,8 +200,16 @@ impl ModalEngine {
         keys: &str,
         viewport: ViewportContext,
     ) -> Result<Vec<ModalOutcome>, ModalError> {
-        let _ = (self, buffer, cursor, keys, viewport);
-        todo!("Phase 1 (MODAL): implement ModalEngine::run_key_sequence")
+        let events = KeyEvent::parse_sequence(keys)?;
+        let mut outcomes = Vec::new();
+        for event in events {
+            let actions = self.feed_key(event);
+            for action in actions {
+                let outcome = self.execute_action(buffer, cursor, &action, viewport)?;
+                outcomes.push(outcome);
+            }
+        }
+        Ok(outcomes)
     }
 
     /// Returns `true` if the action will read from [`Register::SystemClipboard`].
