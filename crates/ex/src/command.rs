@@ -126,6 +126,667 @@ pub enum ExCommand {
 ///
 /// Returns [`ExError`] if the command is empty, unknown, or has invalid syntax/range/arguments.
 pub fn parse(input: &str) -> Result<ExCommand, ExError> {
-    let _ = input;
-    todo!("Phase 1 (EX): implement ex::parse")
+    let trimmed = input.trim();
+    let rest = trimmed.strip_prefix(':').unwrap_or(trimmed).trim();
+    if rest.is_empty() {
+        return Err(ExError::EmptyCommand);
+    }
+
+    let (range, after_range) = parse_optional_range(rest)?;
+    let cmd_str = after_range.trim_start();
+
+    if cmd_str.is_empty() {
+        return match range {
+            Some(LineRange::Single(line)) => Ok(ExCommand::GotoLine(line)),
+            Some(_) => Err(ExError::InvalidRange(rest.to_string())),
+            None => Err(ExError::EmptyCommand),
+        };
+    }
+
+    if let Some(sub_tail) = match_substitute_command(cmd_str) {
+        return parse_substitute(range.unwrap_or(LineRange::Current), sub_tail);
+    }
+
+    if range.is_some() {
+        return Err(ExError::InvalidRange(rest.to_string()));
+    }
+
+    parse_regular_command(rest)
+}
+
+fn parse_optional_range(input: &str) -> Result<(Option<LineRange>, &str), ExError> {
+    if let Some(after_pct) = input.strip_prefix('%') {
+        return Ok((Some(LineRange::All), after_pct));
+    }
+    if let Some(after_dot) = input.strip_prefix('.') {
+        return Ok((Some(LineRange::Current), after_dot));
+    }
+
+    let first_byte = input.as_bytes().first().copied();
+    if !matches!(first_byte, Some(b'0'..=b'9' | b'$')) {
+        return Ok((None, input));
+    }
+
+    let (start, after_start) = parse_address(input)?;
+    let trimmed_after = after_start.trim_start();
+    if let Some(after_comma) = trimmed_after.strip_prefix(',') {
+        let after_comma = after_comma.trim_start();
+        let (end, after_end) = parse_address(after_comma)?;
+        if start > end {
+            return Err(ExError::InvalidRange(input.to_string()));
+        }
+        Ok((Some(LineRange::Lines { start, end }), after_end))
+    } else {
+        Ok((Some(LineRange::Single(start)), after_start))
+    }
+}
+
+fn parse_address(input: &str) -> Result<(usize, &str), ExError> {
+    if let Some(rest) = input.strip_prefix('$') {
+        return Ok((usize::MAX, rest));
+    }
+
+    let digit_end = input.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_end == 0 {
+        return Err(ExError::InvalidRange(input.to_string()));
+    }
+
+    let num_str = &input[..digit_end];
+    let num = num_str
+        .parse::<usize>()
+        .map_err(|_| ExError::InvalidRange(num_str.to_string()))?;
+    if num == 0 {
+        return Err(ExError::InvalidRange("0".to_string()));
+    }
+
+    Ok((num, &input[digit_end..]))
+}
+
+fn match_substitute_command(cmd_str: &str) -> Option<&str> {
+    let verb_end = cmd_str.bytes().take_while(u8::is_ascii_alphabetic).count();
+    if verb_end == 0 {
+        return None;
+    }
+
+    let verb = &cmd_str[..verb_end];
+    let tail = &cmd_str[verb_end..];
+    if !"substitute".starts_with(verb) {
+        return None;
+    }
+
+    match tail.chars().next() {
+        Some(ch) if !ch.is_alphanumeric() && !ch.is_whitespace() && ch != '\\' => Some(tail),
+        None if verb == "s" || verb == "substitute" => Some(tail),
+        _ => None,
+    }
+}
+
+fn parse_substitute(range: LineRange, tail: &str) -> Result<ExCommand, ExError> {
+    let mut chars = tail.chars().peekable();
+    let Some(delim) = chars.next() else {
+        return Err(ExError::InvalidArgument(
+            "missing substitution delimiter".to_string(),
+        ));
+    };
+
+    if delim.is_alphanumeric() || delim.is_whitespace() || delim == '\\' {
+        return Err(ExError::InvalidArgument(format!(
+            "invalid substitution delimiter '{delim}'"
+        )));
+    }
+
+    let (pattern, found_pat_delim) = parse_delimited_segment(&mut chars, delim);
+    if !found_pat_delim {
+        return Err(ExError::InvalidArgument(
+            "missing substitution delimiter".to_string(),
+        ));
+    }
+    if pattern.is_empty() {
+        return Err(ExError::InvalidArgument(
+            "empty substitution pattern".to_string(),
+        ));
+    }
+
+    let (replacement, found_rep_delim) = parse_delimited_segment(&mut chars, delim);
+    let mut flags = SubstituteFlags::default();
+    if found_rep_delim {
+        for flag in chars {
+            match flag {
+                'g' => flags.global = true,
+                'i' => flags.case_insensitive = true,
+                'I' => flags.case_insensitive = false,
+                other => {
+                    return Err(ExError::InvalidArgument(format!(
+                        "unknown substitute flag '{other}'"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(ExCommand::Substitute {
+        range,
+        pattern,
+        replacement,
+        flags,
+    })
+}
+
+fn parse_delimited_segment(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    delim: char,
+) -> (String, bool) {
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek().copied() {
+                Some(next) if next == delim => {
+                    chars.next();
+                    out.push(delim);
+                }
+                Some(next) => {
+                    chars.next();
+                    out.push('\\');
+                    out.push(next);
+                }
+                None => out.push('\\'),
+            }
+        } else if ch == delim {
+            return (out, true);
+        } else {
+            out.push(ch);
+        }
+    }
+    (out, false)
+}
+
+fn parse_regular_command(rest: &str) -> Result<ExCommand, ExError> {
+    let verb_end = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+    if verb_end == 0 {
+        return Err(ExError::UnknownCommand(rest.to_string()));
+    }
+
+    let verb = &rest[..verb_end];
+    let tail = &rest[verb_end..];
+    let (force, after_bang) = match tail.strip_prefix('!') {
+        Some(after) => (true, after),
+        None => (false, tail),
+    };
+
+    if !force && !after_bang.is_empty() && !after_bang.starts_with(char::is_whitespace) {
+        return Err(ExError::UnknownCommand(rest.to_string()));
+    }
+
+    let args = after_bang.trim();
+
+    match verb {
+        "w" | "write" => Ok(ExCommand::Write {
+            path: non_empty_path(args),
+            force,
+        }),
+        "q" | "quit" => {
+            reject_args(verb, args)?;
+            Ok(ExCommand::Quit { force })
+        }
+        "wq" => Ok(ExCommand::WriteQuit {
+            path: non_empty_path(args),
+            force,
+        }),
+        "x" | "xit" => {
+            reject_args(verb, args)?;
+            Ok(ExCommand::Exit { force })
+        }
+        "e" | "edit" => {
+            let Some(path) = non_empty_path(args) else {
+                return Err(ExError::InvalidArgument(format!(
+                    "missing file path for :{verb}"
+                )));
+            };
+            Ok(ExCommand::Edit { path, force })
+        }
+        "set" | "se" => {
+            reject_force(verb, force)?;
+            parse_set_options(args)
+        }
+        "sp" | "split" => {
+            reject_force(verb, force)?;
+            Ok(ExCommand::Split {
+                vertical: false,
+                path: non_empty_path(args),
+            })
+        }
+        "vsp" | "vsplit" => {
+            reject_force(verb, force)?;
+            Ok(ExCommand::Split {
+                vertical: true,
+                path: non_empty_path(args),
+            })
+        }
+        "bn" | "bnext" => {
+            reject_force(verb, force)?;
+            reject_args(verb, args)?;
+            Ok(ExCommand::BufferNext)
+        }
+        "bp" | "bprev" | "bprevious" => {
+            reject_force(verb, force)?;
+            reject_args(verb, args)?;
+            Ok(ExCommand::BufferPrev)
+        }
+        "ls" | "buffers" => {
+            reject_force(verb, force)?;
+            reject_args(verb, args)?;
+            Ok(ExCommand::BufferList)
+        }
+        "noh" | "nohlsearch" => {
+            reject_force(verb, force)?;
+            reject_args(verb, args)?;
+            Ok(ExCommand::NoHighlight)
+        }
+        _ => Err(ExError::UnknownCommand(rest.to_string())),
+    }
+}
+
+fn non_empty_path(args: &str) -> Option<PathBuf> {
+    if args.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(args))
+    }
+}
+
+fn reject_args(verb: &str, args: &str) -> Result<(), ExError> {
+    if args.is_empty() {
+        Ok(())
+    } else {
+        Err(ExError::InvalidArgument(format!(
+            ":{verb} does not accept arguments: {args}"
+        )))
+    }
+}
+
+fn reject_force(verb: &str, force: bool) -> Result<(), ExError> {
+    if force {
+        Err(ExError::InvalidArgument(format!(
+            ":{verb} does not support !"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn parse_set_options(args: &str) -> Result<ExCommand, ExError> {
+    if args.is_empty() {
+        return Err(ExError::InvalidArgument(
+            "missing option for :set".to_string(),
+        ));
+    }
+
+    let mut options = Vec::new();
+    for token in args.split_whitespace() {
+        let opt = match token {
+            "number" | "nu" => SetOption::Number(OptionToggle::Enable),
+            "nonumber" | "nonu" => SetOption::Number(OptionToggle::Disable),
+            "number!" | "nu!" | "invnumber" | "invnu" => SetOption::Number(OptionToggle::Toggle),
+            "relativenumber" | "rnu" => SetOption::RelativeNumber(OptionToggle::Enable),
+            "norelativenumber" | "nornu" => SetOption::RelativeNumber(OptionToggle::Disable),
+            "relativenumber!" | "rnu!" | "invrelativenumber" | "invrnu" => {
+                SetOption::RelativeNumber(OptionToggle::Toggle)
+            }
+            "wrap" => SetOption::Wrap(OptionToggle::Enable),
+            "nowrap" => SetOption::Wrap(OptionToggle::Disable),
+            "wrap!" | "invwrap" => SetOption::Wrap(OptionToggle::Toggle),
+            other => {
+                return Err(ExError::InvalidArgument(format!("unknown option: {other}")));
+            }
+        };
+        options.push(opt);
+    }
+
+    Ok(ExCommand::Set(options))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_write_variants() {
+        assert_eq!(
+            parse(":w").unwrap(),
+            ExCommand::Write {
+                path: None,
+                force: false
+            }
+        );
+        assert_eq!(
+            parse("w!").unwrap(),
+            ExCommand::Write {
+                path: None,
+                force: true
+            }
+        );
+        assert_eq!(
+            parse("  :write  foo/bar.rs  ").unwrap(),
+            ExCommand::Write {
+                path: Some(PathBuf::from("foo/bar.rs")),
+                force: false
+            }
+        );
+        assert_eq!(
+            parse(":w! out.txt").unwrap(),
+            ExCommand::Write {
+                path: Some(PathBuf::from("out.txt")),
+                force: true
+            }
+        );
+    }
+
+    #[test]
+    fn parses_quit_wq_exit_edit() {
+        assert_eq!(parse(":q").unwrap(), ExCommand::Quit { force: false });
+        assert_eq!(parse("q!").unwrap(), ExCommand::Quit { force: true });
+        assert_eq!(parse(":quit!").unwrap(), ExCommand::Quit { force: true });
+        assert!(matches!(
+            parse(":q extra"),
+            Err(ExError::InvalidArgument(_))
+        ));
+
+        assert_eq!(
+            parse(":wq").unwrap(),
+            ExCommand::WriteQuit {
+                path: None,
+                force: false
+            }
+        );
+        assert_eq!(
+            parse(":wq!").unwrap(),
+            ExCommand::WriteQuit {
+                path: None,
+                force: true
+            }
+        );
+        assert_eq!(
+            parse(":wq saved.txt").unwrap(),
+            ExCommand::WriteQuit {
+                path: Some(PathBuf::from("saved.txt")),
+                force: false
+            }
+        );
+
+        assert_eq!(parse(":x").unwrap(), ExCommand::Exit { force: false });
+        assert_eq!(parse(":xit!").unwrap(), ExCommand::Exit { force: true });
+        assert!(matches!(
+            parse(":x extra"),
+            Err(ExError::InvalidArgument(_))
+        ));
+
+        assert_eq!(
+            parse(":e src/main.rs").unwrap(),
+            ExCommand::Edit {
+                path: PathBuf::from("src/main.rs"),
+                force: false
+            }
+        );
+        assert_eq!(
+            parse(":edit! my file.txt").unwrap(),
+            ExCommand::Edit {
+                path: PathBuf::from("my file.txt"),
+                force: true
+            }
+        );
+        assert!(matches!(parse(":e"), Err(ExError::InvalidArgument(_))));
+        assert!(matches!(parse(":e!"), Err(ExError::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn parses_goto_line_and_rejects_zero() {
+        assert_eq!(parse(":1").unwrap(), ExCommand::GotoLine(1));
+        assert_eq!(parse("42").unwrap(), ExCommand::GotoLine(42));
+        assert_eq!(parse(" : 100 ").unwrap(), ExCommand::GotoLine(100));
+        assert!(matches!(parse(":0"), Err(ExError::InvalidRange(_))));
+        assert!(matches!(parse("0"), Err(ExError::InvalidRange(_))));
+    }
+
+    #[test]
+    fn parses_substitute_ranges_delimiters_escapes_and_flags() {
+        assert_eq!(
+            parse(":s/foo/bar/").unwrap(),
+            ExCommand::Substitute {
+                range: LineRange::Current,
+                pattern: "foo".to_string(),
+                replacement: "bar".to_string(),
+                flags: SubstituteFlags::default(),
+            }
+        );
+        assert_eq!(
+            parse(":%s/a/b/gi").unwrap(),
+            ExCommand::Substitute {
+                range: LineRange::All,
+                pattern: "a".to_string(),
+                replacement: "b".to_string(),
+                flags: SubstituteFlags {
+                    global: true,
+                    case_insensitive: true,
+                },
+            }
+        );
+        assert_eq!(
+            parse(":2,10s/foo/bar/g").unwrap(),
+            ExCommand::Substitute {
+                range: LineRange::Lines { start: 2, end: 10 },
+                pattern: "foo".to_string(),
+                replacement: "bar".to_string(),
+                flags: SubstituteFlags {
+                    global: true,
+                    case_insensitive: false,
+                },
+            }
+        );
+        assert_eq!(
+            parse(":3,$s/x/y/i").unwrap(),
+            ExCommand::Substitute {
+                range: LineRange::Lines {
+                    start: 3,
+                    end: usize::MAX,
+                },
+                pattern: "x".to_string(),
+                replacement: "y".to_string(),
+                flags: SubstituteFlags {
+                    global: false,
+                    case_insensitive: true,
+                },
+            }
+        );
+        assert_eq!(
+            parse(":5s/hello/world").unwrap(),
+            ExCommand::Substitute {
+                range: LineRange::Single(5),
+                pattern: "hello".to_string(),
+                replacement: "world".to_string(),
+                flags: SubstituteFlags::default(),
+            }
+        );
+        assert_eq!(
+            parse(":s#a#b#g").unwrap(),
+            ExCommand::Substitute {
+                range: LineRange::Current,
+                pattern: "a".to_string(),
+                replacement: "b".to_string(),
+                flags: SubstituteFlags {
+                    global: true,
+                    case_insensitive: false,
+                },
+            }
+        );
+        assert_eq!(
+            parse(r":s/a\/b/c\/d/g").unwrap(),
+            ExCommand::Substitute {
+                range: LineRange::Current,
+                pattern: "a/b".to_string(),
+                replacement: "c/d".to_string(),
+                flags: SubstituteFlags {
+                    global: true,
+                    case_insensitive: false,
+                },
+            }
+        );
+        assert_eq!(
+            parse(r":s/a\\/b/g").unwrap(),
+            ExCommand::Substitute {
+                range: LineRange::Current,
+                pattern: r"a\\".to_string(),
+                replacement: "b".to_string(),
+                flags: SubstituteFlags {
+                    global: true,
+                    case_insensitive: false,
+                },
+            }
+        );
+        assert_eq!(
+            parse(":s/foo//g").unwrap(),
+            ExCommand::Substitute {
+                range: LineRange::Current,
+                pattern: "foo".to_string(),
+                replacement: String::new(),
+                flags: SubstituteFlags {
+                    global: true,
+                    case_insensitive: false,
+                },
+            }
+        );
+        assert_eq!(
+            parse(":substitute/\\d+/NUM/g").unwrap(),
+            ExCommand::Substitute {
+                range: LineRange::Current,
+                pattern: r"\d+".to_string(),
+                replacement: "NUM".to_string(),
+                flags: SubstituteFlags {
+                    global: true,
+                    case_insensitive: false,
+                },
+            }
+        );
+
+        assert_eq!(
+            parse(":.s/a/b/g").unwrap(),
+            ExCommand::Substitute {
+                range: LineRange::Current,
+                pattern: "a".to_string(),
+                replacement: "b".to_string(),
+                flags: SubstituteFlags {
+                    global: true,
+                    case_insensitive: false,
+                },
+            }
+        );
+
+        assert!(matches!(
+            parse(":s/onlypat"),
+            Err(ExError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            parse(":s//rep/"),
+            Err(ExError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            parse(":s/a/b/z"),
+            Err(ExError::InvalidArgument(_))
+        ));
+        assert!(matches!(parse(":0,2s/a/b/"), Err(ExError::InvalidRange(_))));
+        assert!(matches!(parse(":5,2s/a/b/"), Err(ExError::InvalidRange(_))));
+    }
+
+    #[test]
+    fn parses_set_options() {
+        assert_eq!(
+            parse(":set number relativenumber nowrap").unwrap(),
+            ExCommand::Set(vec![
+                SetOption::Number(OptionToggle::Enable),
+                SetOption::RelativeNumber(OptionToggle::Enable),
+                SetOption::Wrap(OptionToggle::Disable),
+            ])
+        );
+        assert_eq!(
+            parse(":set nu nonu nu! rnu nornu rnu! wrap nowrap wrap!").unwrap(),
+            ExCommand::Set(vec![
+                SetOption::Number(OptionToggle::Enable),
+                SetOption::Number(OptionToggle::Disable),
+                SetOption::Number(OptionToggle::Toggle),
+                SetOption::RelativeNumber(OptionToggle::Enable),
+                SetOption::RelativeNumber(OptionToggle::Disable),
+                SetOption::RelativeNumber(OptionToggle::Toggle),
+                SetOption::Wrap(OptionToggle::Enable),
+                SetOption::Wrap(OptionToggle::Disable),
+                SetOption::Wrap(OptionToggle::Toggle),
+            ])
+        );
+        assert_eq!(
+            parse(":set nonumber number! norelativenumber relativenumber!").unwrap(),
+            ExCommand::Set(vec![
+                SetOption::Number(OptionToggle::Disable),
+                SetOption::Number(OptionToggle::Toggle),
+                SetOption::RelativeNumber(OptionToggle::Disable),
+                SetOption::RelativeNumber(OptionToggle::Toggle),
+            ])
+        );
+        assert!(matches!(parse(":set"), Err(ExError::InvalidArgument(_))));
+        assert!(matches!(
+            parse(":set bogus"),
+            Err(ExError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn parses_splits_buffers_and_noh() {
+        assert_eq!(
+            parse(":sp").unwrap(),
+            ExCommand::Split {
+                vertical: false,
+                path: None
+            }
+        );
+        assert_eq!(
+            parse(":split a.rs").unwrap(),
+            ExCommand::Split {
+                vertical: false,
+                path: Some(PathBuf::from("a.rs"))
+            }
+        );
+        assert_eq!(
+            parse(":vsp").unwrap(),
+            ExCommand::Split {
+                vertical: true,
+                path: None
+            }
+        );
+        assert_eq!(
+            parse(":vsplit b.rs").unwrap(),
+            ExCommand::Split {
+                vertical: true,
+                path: Some(PathBuf::from("b.rs"))
+            }
+        );
+        assert_eq!(parse(":bn").unwrap(), ExCommand::BufferNext);
+        assert_eq!(parse(":bnext").unwrap(), ExCommand::BufferNext);
+        assert_eq!(parse(":bp").unwrap(), ExCommand::BufferPrev);
+        assert_eq!(parse(":bprev").unwrap(), ExCommand::BufferPrev);
+        assert_eq!(parse(":ls").unwrap(), ExCommand::BufferList);
+        assert_eq!(parse(":buffers").unwrap(), ExCommand::BufferList);
+        assert_eq!(parse(":noh").unwrap(), ExCommand::NoHighlight);
+        assert_eq!(parse(":nohlsearch").unwrap(), ExCommand::NoHighlight);
+    }
+
+    #[test]
+    fn rejects_empty_and_unknown_commands() {
+        assert!(matches!(parse(""), Err(ExError::EmptyCommand)));
+        assert!(matches!(parse("   "), Err(ExError::EmptyCommand)));
+        assert!(matches!(parse(":"), Err(ExError::EmptyCommand)));
+        assert!(matches!(parse(" :  "), Err(ExError::EmptyCommand)));
+        assert!(matches!(parse(":foobar"), Err(ExError::UnknownCommand(_))));
+        assert!(matches!(
+            parse(":writefoo"),
+            Err(ExError::UnknownCommand(_))
+        ));
+        assert!(matches!(parse(":%q"), Err(ExError::InvalidRange(_))));
+    }
 }
