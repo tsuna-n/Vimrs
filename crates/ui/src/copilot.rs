@@ -531,19 +531,42 @@ pub fn find_copilot_server_binary() -> Option<PathBuf> {
     versions.reverse();
 
     for ver_dir in versions {
-        if let Ok(arch_dirs) = std::fs::read_dir(&ver_dir) {
-            for arch in arch_dirs.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
-                if let Ok(files) = std::fs::read_dir(&arch) {
-                    for f in files.flatten().map(|e| e.path()) {
-                        if f.is_file() {
-                            return Some(f);
-                        }
-                    }
-                }
-            }
+        if let Some(found) = find_copilot_binary_in(&ver_dir) {
+            return Some(found);
         }
     }
     None
+}
+
+/// Recursively locates the `copilot-language-server` executable beneath `root`.
+///
+/// `copilot.lua` stores the native binary at a versioned, hash-nested path such as
+/// `<root>/1.550.0/linux-x64/<sha>/copilot-language-server`, so a single-level scan is not
+/// enough. Only the exact executable filename is accepted, preventing `package.json` or other
+/// unrelated files from being mistaken for the server binary.
+fn find_copilot_binary_in(root: &Path) -> Option<PathBuf> {
+    const BINARY_NAME: &str = "copilot-language-server";
+    let mut stack = vec![root.to_path_buf()];
+    let mut matches = Vec::new();
+
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file()
+                && path.file_name().and_then(|name| name.to_str()) == Some(BINARY_NAME)
+            {
+                matches.push(path);
+            }
+        }
+    }
+
+    matches.sort();
+    matches.pop()
 }
 
 const fn lsp_language_id(lang: LanguageId) -> &'static str {
@@ -901,6 +924,26 @@ mod tests {
         let mut cursor = BufReader::new(wire.as_slice());
         let decoded = read_lsp_message(&mut cursor).unwrap();
         assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn discovery_finds_hash_nested_copilot_server_binary() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!("vimrs-copilot-{}-{ts}", std::process::id()));
+        let nested = root
+            .join("1.550.0")
+            .join("linux-x64")
+            .join("74b7f0ddde639027")
+            .join("copilot-language-server");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&nested, b"stub").unwrap();
+        std::fs::write(nested.parent().unwrap().join("package.json"), b"{}").unwrap();
+
+        assert_eq!(find_copilot_binary_in(&root), Some(nested));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
