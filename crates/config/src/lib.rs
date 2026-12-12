@@ -72,6 +72,8 @@ pub struct EditorConfig {
     pub auto_tag: bool,
     /// Enable GitHub Copilot inline AI suggestions via local `copilot-language-server`.
     pub copilot_enabled: bool,
+    /// Show the symbol/keyword/snippet completion popup while typing (`:set autocomplete`).
+    pub autocomplete: bool,
     /// Map Thai (Kedmanee) physical keys to US Vim commands in Normal/Visual/Operator-pending modes.
     pub thai_langmap: bool,
     /// Enable custom `h/u/j/k` movement (`l` = Undo), `<Space>` leader keymaps, `<C-h/u/j/k>`
@@ -113,6 +115,7 @@ impl Default for EditorConfig {
             auto_pairs: false,
             auto_tag: false,
             copilot_enabled: false,
+            autocomplete: true,
             thai_langmap: false,
             hujk_navigation: false,
             font_family: String::from("Monospace"),

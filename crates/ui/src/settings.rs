@@ -105,6 +105,8 @@ pub enum SettingsAction {
     ToggleAutoTag,
     /// Toggle `:set copilot` (GitHub Copilot inline AI suggestions).
     ToggleCopilot,
+    /// Toggle `:set autocomplete` (symbol/keyword/snippet completion popup).
+    ToggleAutocomplete,
     /// Toggle `:set number`.
     ToggleNumber,
     /// Toggle `:set relativenumber`.
@@ -640,6 +642,12 @@ fn paint_editor_tab_body(
             ":set autotag",
             editor_cfg.auto_tag,
             SettingsAction::ToggleAutoTag,
+        ),
+        (
+            "Symbol & Snippet Autocomplete",
+            ":set autocomplete",
+            editor_cfg.autocomplete,
+            SettingsAction::ToggleAutocomplete,
         ),
         (
             "GitHub Copilot AI Assistant",

@@ -22,6 +22,16 @@ pub enum CompletionKind {
     Tailwind,
     /// Multi-line snippet or Emmet template.
     Snippet,
+    /// Reserved language keyword (`fn`, `def`, `const`).
+    Keyword,
+    /// Variable or constant binding found in the buffer.
+    Variable,
+    /// Function, method, or macro found in the buffer.
+    Function,
+    /// Type, struct, enum, class, or trait found in the buffer.
+    Type,
+    /// Module, namespace, or package found in the buffer.
+    Module,
 }
 
 impl CompletionKind {
@@ -35,6 +45,11 @@ impl CompletionKind {
             Self::CssValue => "V",
             Self::Tailwind => "W",
             Self::Snippet => "S",
+            Self::Keyword => "K",
+            Self::Variable => "V",
+            Self::Function => "F",
+            Self::Type => "C",
+            Self::Module => "M",
         }
     }
 }

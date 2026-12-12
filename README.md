@@ -83,6 +83,8 @@ scrolloff = 3
 font_family = "JetBrains Mono"
 font_size = 14.0
 theme = "classic-dark"
+# Symbol/keyword/snippet completion popup while typing (`:set autocomplete`).
+autocomplete = true
 
 [theme.ui]
 background = "#1E1E2E"
@@ -159,6 +161,20 @@ number = "#FAB387"
 | `"+` | OS system clipboard (`"+y`, `"+p`) |
 | `m{a-z}`, `` `{a-z} ``, `'{a-z}` | Set local mark, jump exact position, jump linewise (marks track edits) |
 
+### Completion (IntelliSense-style)
+
+| Action | Keys |
+| --- | --- |
+| Show symbol/keyword/snippet popup while typing | Automatic in Insert mode (`:set autocomplete` / `:set noac`) |
+| Move selection | `<Up>` / `<Down>` |
+| Accept completion | `<Tab>` / `<Enter>` (functions insert `name()` with the cursor inside the parens) |
+| Dismiss popup | `<Esc>` |
+
+Suggestions are computed locally from the active buffer — variables, functions/methods, types,
+modules, language keywords, and snippets — so they appear instantly without an LSP server.
+After `.` or `::` all known members are listed. HTML/CSS/Tailwind contexts reuse the Web engine
+when `:set autotag` is enabled.
+
 ### Search, Scrolling & Window Splits
 
 | Keys | Action |
@@ -180,7 +196,7 @@ number = "#FAB387"
 | `:e <file>`, `:e! <file>` | Open/switch to file (with dirty guard unless `!`) |
 | `:{n}` | Jump to 1-based line number `n` |
 | `:[range]s/pat/rep/[g][i]` | Atomic regex substitution (`:s`, `:a,bs`, `:%s`; single `u` undoes all changes) |
-| `:set [no]number\|relativenumber\|wrap[!]` | Enable, disable, or toggle gutter line numbers and soft wrap |
+| `:set [no]number\|relativenumber\|wrap\|autocomplete[!]` | Enable, disable, or toggle gutter line numbers, soft wrap, and the completion popup |
 | `:sp [file]`, `:vsp [file]` | Open horizontal or vertical split (optionally opening `file`) |
 | `:bn`, `:bp`, `:ls` | Cycle next/previous open buffer, list open buffers |
 | `:noh` / `:nohlsearch` | Clear search highlight while preserving pattern for `n`/`N` |

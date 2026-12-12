@@ -13,6 +13,7 @@ pub mod coding;
 pub mod editor;
 pub mod hooks;
 pub mod keymap;
+pub mod symbol_assist;
 pub mod web_assist;
 pub mod window;
 

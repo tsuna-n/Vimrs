@@ -74,6 +74,8 @@ pub enum SetOptionQuery {
     AutoTag,
     /// Query `copilot` (`:set copilot?`).
     Copilot,
+    /// Query `autocomplete` (`:set ac?`).
+    Autocomplete,
     /// Query `tabstop` (`:set ts?`).
     TabStop,
     /// Query `scrolloff` (`:set so?`).
@@ -113,6 +115,8 @@ pub enum SetOption {
     AutoTag(OptionToggle),
     /// Toggle GitHub Copilot AI inline suggestions (`copilot`).
     Copilot(OptionToggle),
+    /// Toggle the symbol/keyword/snippet completion popup (`autocomplete` / `ac`).
+    Autocomplete(OptionToggle),
     /// Tab display width in cells (`tabstop=N` / `ts=N`).
     TabStop(usize),
     /// Minimum scroll context lines (`scrolloff=N` / `so=N`).
@@ -624,6 +628,7 @@ fn parse_single_set_token(token: &str) -> Result<SetOption, ExError> {
             "autopairs" | "pairs" => SetOptionQuery::AutoPairs,
             "autotag" | "tags" => SetOptionQuery::AutoTag,
             "copilot" | "ai" => SetOptionQuery::Copilot,
+            "autocomplete" | "ac" | "complete" => SetOptionQuery::Autocomplete,
             "tabstop" | "ts" => SetOptionQuery::TabStop,
             "scrolloff" | "so" => SetOptionQuery::ScrollOff,
             "fontsize" | "fs" => SetOptionQuery::FontSize,
@@ -684,6 +689,11 @@ fn parse_single_set_token(token: &str) -> Result<SetOption, ExError> {
         "copilot" | "ai" => Ok(SetOption::Copilot(OptionToggle::Enable)),
         "nocopilot" | "noai" => Ok(SetOption::Copilot(OptionToggle::Disable)),
         "copilot!" | "ai!" => Ok(SetOption::Copilot(OptionToggle::Toggle)),
+        "autocomplete" | "ac" | "complete" => Ok(SetOption::Autocomplete(OptionToggle::Enable)),
+        "noautocomplete" | "noac" | "nocomplete" => {
+            Ok(SetOption::Autocomplete(OptionToggle::Disable))
+        }
+        "autocomplete!" | "ac!" | "complete!" => Ok(SetOption::Autocomplete(OptionToggle::Toggle)),
         other => Err(ExError::InvalidArgument(format!("unknown option: {other}"))),
     }
 }
@@ -1021,6 +1031,26 @@ mod tests {
         assert_eq!(parse(":source").unwrap(), ExCommand::ReloadConfig);
         assert_eq!(parse(":ext").unwrap(), ExCommand::OpenExtensions);
         assert_eq!(parse(":settings").unwrap(), ExCommand::OpenSettings);
+    }
+
+    #[test]
+    fn parses_autocomplete_set_option() {
+        assert_eq!(
+            parse(":set ac").unwrap(),
+            ExCommand::Set(vec![SetOption::Autocomplete(OptionToggle::Enable)])
+        );
+        assert_eq!(
+            parse(":set noautocomplete").unwrap(),
+            ExCommand::Set(vec![SetOption::Autocomplete(OptionToggle::Disable)])
+        );
+        assert_eq!(
+            parse(":set complete!").unwrap(),
+            ExCommand::Set(vec![SetOption::Autocomplete(OptionToggle::Toggle)])
+        );
+        assert_eq!(
+            parse(":set ac?").unwrap(),
+            ExCommand::Set(vec![SetOption::Query(SetOptionQuery::Autocomplete)])
+        );
     }
 
     #[test]

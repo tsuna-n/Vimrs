@@ -1031,6 +1031,8 @@ pub struct VimrsApp {
     completions: Vec<CompletionItem>,
     completion_idx: usize,
     completion_dismissed: Option<(BufferId, u64, Position)>,
+    /// Cache key `(buffer, version, cursor, mode)` of the last computed completion list.
+    completions_key: Option<(BufferId, u64, Position, Mode)>,
     is_maximized: bool,
     dragging_scrollbar: Option<WindowId>,
     dragging_selection: Option<(WindowId, Position)>,
@@ -1097,6 +1099,7 @@ impl VimrsApp {
             completions: Vec::new(),
             completion_idx: 0,
             completion_dismissed: None,
+            completions_key: None,
             is_maximized: false,
             dragging_scrollbar: None,
             dragging_selection: None,
@@ -1321,6 +1324,7 @@ impl VimrsApp {
             SettingsAction::ToggleVimMode => self.editor.toggle_vim_mode(),
             SettingsAction::ToggleAutoPairs => self.editor.toggle_auto_pairs(),
             SettingsAction::ToggleAutoTag => self.editor.toggle_auto_tag(),
+            SettingsAction::ToggleAutocomplete => self.editor.toggle_autocomplete(),
             SettingsAction::ToggleCopilot => {
                 self.editor.toggle_copilot();
                 self.ai_settings.copilot_lsp = self.editor.config().editor.copilot_enabled;
@@ -2699,24 +2703,34 @@ impl VimrsApp {
                                 }
                             }
 
-                            // Refresh HTML/CSS/Tailwind autocomplete & schedule inline AI suggestions.
+                            // Refresh symbol/Web autocomplete & schedule inline AI suggestions.
                             let buf = self.editor.active_buffer();
                             let cur_state =
                                 (buf.id(), buf.version(), self.editor.active_window().cursor.pos);
                             let buffer_edited =
                                 cur_state.0 == prev_buf_id && cur_state.1 != prev_buf_version;
+                            let completion_key = (
+                                cur_state.0,
+                                cur_state.1,
+                                cur_state.2,
+                                self.editor.mode(),
+                            );
                             if self.completion_dismissed == Some(cur_state) {
                                 self.completions.clear();
+                                self.completions_key = Some(completion_key);
                             } else {
                                 self.completion_dismissed = None;
-                                let next_items = self.editor.web_completions();
-                                if next_items.len() != self.completions.len()
-                                    || next_items.first().map(|i| &i.label)
-                                        != self.completions.first().map(|i| &i.label)
-                                {
-                                    self.completion_idx = 0;
+                                if self.completions_key != Some(completion_key) {
+                                    let next_items = self.editor.code_completions();
+                                    if next_items.len() != self.completions.len()
+                                        || next_items.first().map(|i| &i.label)
+                                            != self.completions.first().map(|i| &i.label)
+                                    {
+                                        self.completion_idx = 0;
+                                    }
+                                    self.completions = next_items;
+                                    self.completions_key = Some(completion_key);
                                 }
-                                self.completions = next_items;
                             }
 
                             let can_suggest_ai = self.ai_settings.inline_ghost_text

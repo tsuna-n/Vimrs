@@ -32,6 +32,7 @@ use crate::hooks::{EditorEvent, EditorHook};
 use crate::keymap::{
     apply_hujk_remap, apply_thai_langmap, match_leader_sequence, LeaderCommand, LeaderStep,
 };
+use crate::symbol_assist::compute_symbol_completions;
 use crate::web_assist::{
     compute_web_completions, detect_auto_close_tag, extract_opening_tag_at_cursor,
     find_matching_closing_tag, find_unclosed_outer_tag, smart_html_tag_enter, supports_html_tags,
@@ -1019,6 +1020,11 @@ impl Editor {
         self.config.editor.copilot_enabled = !self.config.editor.copilot_enabled;
     }
 
+    /// Toggles the symbol/keyword/snippet completion popup (`:set autocomplete!`).
+    pub fn toggle_autocomplete(&mut self) {
+        self.config.editor.autocomplete = !self.config.editor.autocomplete;
+    }
+
     /// Returns the detected [`LanguageId`] of the active buffer.
     #[must_use]
     pub fn active_language(&self) -> LanguageId {
@@ -1043,6 +1049,31 @@ impl Editor {
         }
         let lang = self.active_language();
         compute_web_completions(self.active_buffer(), self.active_window().cursor.pos, lang)
+    }
+
+    /// Returns all completion candidates for the active cursor: Web (HTML/CSS/Tailwind) items
+    /// when a Web context applies, otherwise local symbol, keyword, and snippet suggestions.
+    ///
+    /// This is the popup source used by the GUI and is independent of the HTML `autotag`
+    /// setting, so plain Rust/Python/Go/etc. editing gets IntelliSense-style suggestions.
+    #[must_use]
+    pub fn code_completions(&self) -> Vec<CompletionItem> {
+        if !self.config.editor.autocomplete || self.cmdline.active {
+            return Vec::new();
+        }
+        if self.config.editor.vim_mode && !matches!(self.modal.mode(), Mode::Insert) {
+            return Vec::new();
+        }
+        let lang = self.active_language();
+        let buffer = self.active_buffer();
+        let cursor = self.active_window().cursor.pos;
+        if self.config.editor.auto_tag {
+            let web = compute_web_completions(buffer, cursor, lang);
+            if !web.is_empty() {
+                return web;
+            }
+        }
+        compute_symbol_completions(buffer, cursor, lang)
     }
 
     /// Applies an accepted [`CompletionItem`] atomically at the active cursor.
@@ -2393,6 +2424,9 @@ impl Editor {
                         SetOption::Copilot(toggle) => {
                             apply_option_toggle(&mut self.config.editor.copilot_enabled, toggle);
                         }
+                        SetOption::Autocomplete(toggle) => {
+                            apply_option_toggle(&mut self.config.editor.autocomplete, toggle);
+                        }
                         SetOption::TabStop(ts) => {
                             self.set_tabstop(ts);
                         }
@@ -2521,7 +2555,7 @@ impl Editor {
         };
         match query {
             SetOptionQuery::All => format!(
-                "{} {} {} {} {} {} {} {} {} ts={} so={} fs={} theme={}",
+                "{} {} {} {} {} {} {} {} {} {} ts={} so={} fs={} theme={}",
                 fmt_bool(e.number, "nu"),
                 fmt_bool(e.relativenumber, "rnu"),
                 fmt_bool(e.wrap, "wrap"),
@@ -2531,6 +2565,7 @@ impl Editor {
                 fmt_bool(e.smartcase, "scs"),
                 fmt_bool(e.thai_langmap, "thai"),
                 fmt_bool(e.hujk_navigation, "hujk"),
+                fmt_bool(e.autocomplete, "ac"),
                 e.tabstop,
                 e.scrolloff,
                 e.font_size.round(),
@@ -2549,6 +2584,7 @@ impl Editor {
             SetOptionQuery::AutoPairs => fmt_bool(e.auto_pairs, "autopairs"),
             SetOptionQuery::AutoTag => fmt_bool(e.auto_tag, "autotag"),
             SetOptionQuery::Copilot => fmt_bool(e.copilot_enabled, "copilot"),
+            SetOptionQuery::Autocomplete => fmt_bool(e.autocomplete, "autocomplete"),
             SetOptionQuery::TabStop => format!("tabstop={}", e.tabstop),
             SetOptionQuery::ScrollOff => format!("scrolloff={}", e.scrolloff),
             SetOptionQuery::FontSize => format!("fontsize={}", e.font_size.round()),
@@ -3575,6 +3611,38 @@ mod tests {
         ed.handle_keys(":Skills<CR>").expect("run :Skills");
         assert_eq!(ed.take_ui_request(), UiPanelRequest::OpenSkills);
         assert_eq!(ed.take_ui_request(), UiPanelRequest::None);
+    }
+
+    #[test]
+    fn code_completions_offer_symbols_in_insert_mode_and_apply_cleanly() {
+        let mut ed = Editor::with_text("fn alphabet() {}\nfn beta() {}\n");
+        ed.handle_keys("Goalp")
+            .expect("enter insert and type prefix");
+        assert!(matches!(ed.mode(), Mode::Insert));
+        let items = ed.code_completions();
+        let alphabet = items
+            .iter()
+            .find(|i| i.label == "alphabet")
+            .expect("alphabet function suggestion");
+        assert_eq!(alphabet.insert_text, "alphabet()");
+        ed.apply_completion(alphabet);
+        assert!(ed.active_buffer().text().ends_with("alphabet()"));
+    }
+
+    #[test]
+    fn code_completions_respect_autocomplete_and_mode_toggles() {
+        let mut ed = Editor::with_text("fn alphabet() {}\n");
+        let normal = ed.code_completions();
+        assert!(normal.is_empty(), "no popup outside insert mode");
+
+        ed.handle_keys("Goalp").expect("type prefix");
+        assert!(!ed.code_completions().is_empty());
+
+        ed.handle_keys("<Esc>:set noac<CR>")
+            .expect("disable autocomplete");
+        ed.handle_keys("iop").expect("re-enter insert");
+        assert!(ed.code_completions().is_empty());
+        assert!(ed.handle_keys(":set ac?<CR>").is_ok());
     }
 
     #[test]

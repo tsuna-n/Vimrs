@@ -150,6 +150,11 @@ pub fn paint_autocomplete_popup(
                 CompletionKind::CssProp => Color32::from_rgb(0x66, 0xD4, 0xCF),
                 CompletionKind::CssValue => Color32::from_rgb(0x98, 0xC3, 0x79),
                 CompletionKind::Snippet => accent,
+                CompletionKind::Keyword => Color32::from_rgb(0xC7, 0x92, 0xEA),
+                CompletionKind::Variable => Color32::from_rgb(0x9C, 0xDC, 0xFE),
+                CompletionKind::Function => Color32::from_rgb(0xF4, 0xB1, 0x6A),
+                CompletionKind::Type => Color32::from_rgb(0x7E, 0xE7, 0x87),
+                CompletionKind::Module => Color32::from_rgb(0xE8, 0xA4, 0xC8),
             };
             clip.rect_filled(
                 badge_rect,
