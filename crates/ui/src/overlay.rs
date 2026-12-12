@@ -5,8 +5,9 @@
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use vimrs::config::Theme;
 
-use crate::grid::{snap_rect_to_pixels, to_color32};
+use crate::grid::snap_rect_to_pixels;
 use crate::icons::paint_close_icon;
+use crate::ui_theme::{with_alpha, AiPalette};
 
 /// Core editing and navigation shortcuts shown in the left column (or top section when narrow).
 const EDITING_SHORTCUT_ITEMS: &[(&str, &str)] = &[
@@ -23,8 +24,14 @@ const EDITING_SHORTCUT_ITEMS: &[(&str, &str)] = &[
 
 /// AI Assist, AI Team, and workspace tool shortcuts shown in the right column.
 const AI_AND_TOOLS_SHORTCUT_ITEMS: &[(&str, &str)] = &[
-    ("Ctrl+K / :Assist", "AI Code Assist (Explain / Fix / Refactor)"),
-    ("Ctrl+Shift+A / :Agents", "Toggle AI Team & Local Skills Panel"),
+    (
+        "Ctrl+K / :Assist",
+        "AI Code Assist (Explain / Fix / Refactor)",
+    ),
+    (
+        "Ctrl+Shift+A / :Agents",
+        "Toggle AI Team & Local Skills Panel",
+    ),
     ("Ctrl+Shift+L", "Send Selection / File to AI Team"),
     ("Alt+\\", "Trigger Inline AI Suggestion"),
     ("Tab / Alt+→", "Accept AI Suggestion / Next Word"),
@@ -48,15 +55,10 @@ pub fn paint_help_overlay(
     primary_click: Option<Pos2>,
 ) -> bool {
     let ppp = painter.pixels_per_point().max(1.0);
-    let is_light = theme.is_light();
+    let palette = AiPalette::from_theme(theme);
 
     // Subtle macOS sheet backdrop dim.
-    let backdrop = if is_light {
-        Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x26)
-    } else {
-        Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x66)
-    };
-    painter.rect_filled(viewport_rect, CornerRadius::ZERO, backdrop);
+    painter.rect_filled(viewport_rect, CornerRadius::ZERO, palette.shadow_color);
 
     let two_col = viewport_rect.width() >= 780.0;
     let max_rows = EDITING_SHORTCUT_ITEMS
@@ -65,12 +67,14 @@ pub fn paint_help_overlay(
 
     let (card_w, card_h) = if two_col {
         let w = 800.0_f32.min((viewport_rect.width() - 32.0).max(680.0));
-        let h = (84.0 + max_rows as f32 * 28.0 + 16.0).min((viewport_rect.height() - 28.0).max(220.0));
+        let h =
+            (84.0 + max_rows as f32 * 28.0 + 16.0).min((viewport_rect.height() - 28.0).max(220.0));
         (w, h)
     } else {
         let total_rows = EDITING_SHORTCUT_ITEMS.len() + AI_AND_TOOLS_SHORTCUT_ITEMS.len();
         let w = 480.0_f32.min((viewport_rect.width() - 24.0).max(260.0));
-        let h = (104.0 + total_rows as f32 * 23.0 + 16.0).min((viewport_rect.height() - 24.0).max(220.0));
+        let h = (104.0 + total_rows as f32 * 23.0 + 16.0)
+            .min((viewport_rect.height() - 24.0).max(220.0));
         (w, h)
     };
 
@@ -86,25 +90,15 @@ pub fn paint_help_overlay(
                 .expand(expand)
                 .translate(Vec2::new(0.0, expand * 0.45)),
             CornerRadius::same(14),
-            Color32::from_rgba_unmultiplied(0, 0, 0, alpha),
+            with_alpha(palette.shadow_color, alpha),
         );
     }
 
-    let card_bg = if is_light {
-        Color32::from_rgb(0xFC, 0xFC, 0xFE)
-    } else {
-        Color32::from_rgb(0x28, 0x29, 0x30)
-    };
-    let border = to_color32(theme.ui.split_border);
-    let fg = to_color32(theme.ui.foreground);
-    let muted = to_color32(theme.ui.gutter_fg);
-    let accent = to_color32(theme.ui.split_border_active);
-    let desc_fg = to_color32(theme.ui.statusline_fg);
-    let keycap_bg = if is_light {
-        Color32::from_rgb(0xEC, 0xED, 0xF2)
-    } else {
-        Color32::from_rgb(0x36, 0x38, 0x42)
-    };
+    let card_bg = palette.elevated_bg;
+    let border = palette.border_strong;
+    let fg = palette.text_primary;
+    let muted = palette.text_muted;
+    let keycap_bg = palette.pill_bg;
 
     painter.rect_filled(card_rect, CornerRadius::same(12), card_bg);
     painter.rect_stroke(
@@ -170,26 +164,26 @@ pub fn paint_help_overlay(
         paint_shortcut_column(
             painter,
             left_rect,
-            "EDITING & NAVIGATION",
-            EDITING_SHORTCUT_ITEMS,
-            27.5,
-            162.0,
-            muted,
-            fg,
-            desc_fg,
-            keycap_bg,
+            &ShortcutColumnSpec {
+                heading: "EDITING & NAVIGATION",
+                items: EDITING_SHORTCUT_ITEMS,
+                row_step: 27.5,
+                desc_offset_x: 162.0,
+                heading_color: palette.text_muted,
+            },
+            &palette,
         );
         paint_shortcut_column(
             painter,
             right_rect,
-            "AI ASSIST, TEAM & WORKSPACE",
-            AI_AND_TOOLS_SHORTCUT_ITEMS,
-            27.5,
-            154.0,
-            accent,
-            fg,
-            desc_fg,
-            keycap_bg,
+            &ShortcutColumnSpec {
+                heading: "AI ASSIST, TEAM & WORKSPACE",
+                items: AI_AND_TOOLS_SHORTCUT_ITEMS,
+                row_step: 27.5,
+                desc_offset_x: 154.0,
+                heading_color: palette.accent_fg,
+            },
+            &palette,
         );
     } else {
         let content_rect = Rect::from_min_max(
@@ -208,31 +202,29 @@ pub fn paint_help_overlay(
         paint_shortcut_column(
             painter,
             top_rect,
-            "AI ASSIST & TEAM",
-            AI_AND_TOOLS_SHORTCUT_ITEMS,
-            row_step,
-            152.0,
-            accent,
-            fg,
-            desc_fg,
-            keycap_bg,
+            &ShortcutColumnSpec {
+                heading: "AI ASSIST & TEAM",
+                items: AI_AND_TOOLS_SHORTCUT_ITEMS,
+                row_step,
+                desc_offset_x: 152.0,
+                heading_color: palette.accent_fg,
+            },
+            &palette,
         );
         if split_y + 24.0 < body_bottom {
-            let bot_rect = Rect::from_min_max(
-                Pos2::new(content_rect.min.x, split_y),
-                content_rect.max,
-            );
+            let bot_rect =
+                Rect::from_min_max(Pos2::new(content_rect.min.x, split_y), content_rect.max);
             paint_shortcut_column(
                 painter,
                 bot_rect,
-                "EDITING & NAVIGATION",
-                EDITING_SHORTCUT_ITEMS,
-                row_step,
-                162.0,
-                muted,
-                fg,
-                desc_fg,
-                keycap_bg,
+                &ShortcutColumnSpec {
+                    heading: "EDITING & NAVIGATION",
+                    items: EDITING_SHORTCUT_ITEMS,
+                    row_step,
+                    desc_offset_x: 162.0,
+                    heading_color: palette.text_muted,
+                },
+                &palette,
             );
         }
     }
@@ -240,50 +232,56 @@ pub fn paint_help_overlay(
     primary_click.is_some_and(|p| close_rect.contains(p) || !card_rect.contains(p))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_shortcut_column(
-    painter: &egui::Painter,
-    col_rect: Rect,
-    heading: &str,
-    items: &[(&str, &str)],
+struct ShortcutColumnSpec<'a> {
+    heading: &'a str,
+    items: &'a [(&'a str, &'a str)],
     row_step: f32,
     desc_offset_x: f32,
     heading_color: Color32,
-    fg: Color32,
-    desc_fg: Color32,
-    keycap_bg: Color32,
+}
+
+fn paint_shortcut_column(
+    painter: &egui::Painter,
+    col_rect: Rect,
+    spec: &ShortcutColumnSpec<'_>,
+    palette: &AiPalette,
 ) {
     let clip = painter.with_clip_rect(col_rect);
     clip.text(
         Pos2::new(col_rect.min.x, col_rect.min.y + 6.0),
         egui::Align2::LEFT_CENTER,
-        heading,
+        spec.heading,
         FontId::proportional(10.5),
-        heading_color,
+        spec.heading_color,
     );
 
     let key_font = FontId::monospace(10.8);
     let desc_font = FontId::proportional(11.8);
     let mut y = col_rect.min.y + 27.0;
 
-    for &(keys, desc) in items {
+    for &(keys, desc) in spec.items {
         if y + 9.0 > col_rect.max.y {
             break;
         }
-        let key_galley = clip.layout_no_wrap(keys.to_owned(), key_font.clone(), fg);
+        let key_galley =
+            clip.layout_no_wrap(keys.to_owned(), key_font.clone(), palette.text_primary);
         let pill_w = key_galley.size().x + 10.0;
-        let pill_rect = Rect::from_min_size(
-            Pos2::new(col_rect.min.x, y - 9.0),
-            Vec2::new(pill_w, 18.0),
+        let pill_rect =
+            Rect::from_min_size(Pos2::new(col_rect.min.x, y - 9.0), Vec2::new(pill_w, 18.0));
+        clip.rect_filled(pill_rect, CornerRadius::same(5), palette.pill_bg);
+        clip.rect_stroke(
+            pill_rect,
+            CornerRadius::same(5),
+            Stroke::new(1.0_f32, palette.border),
+            StrokeKind::Inside,
         );
-        clip.rect_filled(pill_rect, CornerRadius::same(5), keycap_bg);
         clip.galley(
             Pos2::new(pill_rect.min.x + 5.0, y - key_galley.size().y * 0.5),
             key_galley,
-            fg,
+            palette.text_primary,
         );
 
-        let desc_x = (col_rect.min.x + desc_offset_x).max(pill_rect.max.x + 8.0);
+        let desc_x = (col_rect.min.x + spec.desc_offset_x).max(pill_rect.max.x + 8.0);
         if desc_x < col_rect.max.x - 16.0 {
             let desc_clip = clip.with_clip_rect(Rect::from_min_max(
                 Pos2::new(desc_x, y - 10.0),
@@ -294,11 +292,11 @@ fn paint_shortcut_column(
                 egui::Align2::LEFT_CENTER,
                 desc,
                 desc_font.clone(),
-                desc_fg,
+                palette.text_secondary,
             );
         }
 
-        y += row_step;
+        y += spec.row_step;
     }
 }
 
@@ -321,15 +319,21 @@ mod tests {
 
     #[test]
     fn help_overlay_includes_ai_shortcuts_and_renders_narrow_and_light_viewports() {
-        assert!(AI_AND_TOOLS_SHORTCUT_ITEMS.iter().any(|(k, _)| k.contains("Ctrl+K")));
+        assert!(AI_AND_TOOLS_SHORTCUT_ITEMS
+            .iter()
+            .any(|(k, _)| k.contains("Ctrl+K")));
         assert!(AI_AND_TOOLS_SHORTCUT_ITEMS
             .iter()
             .any(|(k, _)| k.contains("Ctrl+Shift+A")));
         assert!(AI_AND_TOOLS_SHORTCUT_ITEMS
             .iter()
             .any(|(k, _)| k.contains("Ctrl+Shift+L")));
-        assert!(AI_AND_TOOLS_SHORTCUT_ITEMS.iter().any(|(k, _)| k.contains("Alt+\\")));
-        assert!(AI_AND_TOOLS_SHORTCUT_ITEMS.iter().any(|(k, _)| k.contains("Alt+→")));
+        assert!(AI_AND_TOOLS_SHORTCUT_ITEMS
+            .iter()
+            .any(|(k, _)| k.contains("Alt+\\")));
+        assert!(AI_AND_TOOLS_SHORTCUT_ITEMS
+            .iter()
+            .any(|(k, _)| k.contains("Alt+→")));
 
         let ctx = egui::Context::default();
         for (vp_size, theme) in [

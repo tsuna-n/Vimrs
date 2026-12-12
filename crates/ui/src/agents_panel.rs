@@ -13,12 +13,16 @@
 //!   an `AgentEvent`, `RoomEvent`, or `PermissionRequestEvent` arrives (0% idle CPU when idle).
 //! - Per-channel timeline history is capped strictly at `MAX_MESSAGES_IN_RAM` (500 messages).
 
+/// Chat timeline, collapsible tool cards, permission banners, and autocomplete composer.
 #[path = "ai_team_chat.rs"]
 pub mod ai_team_chat;
+/// Topbar/overflow dropdown menu and modal sheets (Wizard, Open Team, Add Teammate, Safe Mode).
 #[path = "ai_team_modals.rs"]
 pub mod ai_team_modals;
+/// Docked right drawer, expanded 3-column shell, Quick-Start onboarding, Team and Tasks tabs.
 #[path = "ai_team_view.rs"]
 pub mod ai_team_view;
+/// Local `SKILL.md` browser tab, source filtering, pinning, target-agent run, and Markdown preview.
 #[path = "skills_ui.rs"]
 pub mod skills_ui;
 
@@ -34,15 +38,14 @@ use egui::{Color32, Rect};
 use tokio::sync::mpsc;
 use vimrs::config::Theme;
 use vimrs_agents::{
-    build_preset_team, parse_slash_command, probe_installed_providers_fast,
-    render_skill_injection, AgentEvent, AgentManager, AgentWorktree, AuthMode, ChannelConfig,
-    ChannelContext, CodeContext, ComplianceGuard, DetectedProvider, EmbeddedMcpHost, LoginCommand,
-    ManagedAgent, ManagedAgentPool, MessageAuthor, OfficialProvider, PermissionDecision,
-    PermissionRequestEvent, PersistedAuthorKind, PolicyDecision, PolicyTable, PromptExtras,
-    RoomEvent, RoomMcpHub, RunOutcome, SafetyLevel, SessionStore, SkillRegistry, SlashCommand,
-    StopController, TeamConfig, TeamMember, TeamMode, TeamPresetId, TeamRoom, TeamSessionManifest,
-    WorktreeManager, DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_PERMISSION_CHANNEL_CAPACITY,
-    MAX_MESSAGES_IN_RAM,
+    build_preset_team, parse_slash_command, probe_installed_providers_fast, render_skill_injection,
+    AgentEvent, AgentManager, AgentWorktree, AuthMode, ChannelConfig, ChannelContext, CodeContext,
+    ComplianceGuard, DetectedProvider, EmbeddedMcpHost, LoginCommand, ManagedAgent,
+    ManagedAgentPool, MessageAuthor, OfficialProvider, PermissionDecision, PermissionRequestEvent,
+    PersistedAuthorKind, PolicyDecision, PolicyTable, PromptExtras, RoomEvent, RoomMcpHub,
+    RunOutcome, SafetyLevel, SessionStore, SkillRegistry, SlashCommand, StopController, TeamConfig,
+    TeamMember, TeamMode, TeamPresetId, TeamRoom, TeamSessionManifest, WorktreeManager,
+    DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_PERMISSION_CHANNEL_CAPACITY, MAX_MESSAGES_IN_RAM,
 };
 
 use crate::agents_panel::ai_team_chat::ComposerAutocompleteState;
@@ -50,9 +53,11 @@ use crate::agents_panel::ai_team_modals::{
     show_accounts_safety_modal, show_add_teammate_modal, show_new_team_wizard,
     show_open_team_modal, show_top_dropdown_menu,
 };
-use crate::agents_panel::ai_team_view::{show_panel_shell, DEFAULT_DRAWER_WIDTH};
+use crate::agents_panel::ai_team_view::{
+    show_panel_shell, DEFAULT_DRAWER_WIDTH, MAX_DRAWER_WIDTH, MIN_DRAWER_WIDTH,
+};
 use crate::agents_panel::skills_ui::{show_skill_preview_modal, SkillsUiState};
-use crate::ui_theme::{apply_egui_theme_visuals, AiPalette};
+use crate::ui_theme::{apply_egui_theme_visuals, member_text_color, AiPalette};
 
 /// Action emitted by [`AiTeamController::show`] for the host editor (`app.rs`) to execute.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +66,51 @@ pub enum AiTeamAction {
     InsertCode(String),
     /// Open a local file (from a tool diff card or `SKILL.md` preview) in the editor.
     OpenFile(PathBuf),
+    /// Open the inline AI Code Assist Spotlight palette (`Ctrl+K`).
+    OpenCodeAssist,
+    /// Open the Vimrs Settings modal on the AI & Assist tab (`Ctrl+,`).
+    OpenSettings,
+    /// Send the active editor selection or cursor context to the AI Team (`Ctrl+Shift+L`).
+    SendSelectionToTeam,
+}
+
+/// Semantic accent color resolved against the active [`AiPalette`] at paint time so light
+/// and dark themes maintain WCAG AA readability without hardcoded raw RGB tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SemanticColor {
+    /// Theme primary interactive accent foreground (`palette.accent_fg`).
+    Accent,
+    /// Theme semantic success green (`palette.success`).
+    Success,
+    /// Theme semantic warning amber (`palette.warning`).
+    Warning,
+    /// Member-specific hex color automatically contrast-adjusted for light/dark cards.
+    Member(Color32),
+}
+
+impl SemanticColor {
+    /// Resolves this semantic color into a contrast-safe foreground color for `palette`.
+    #[must_use]
+    pub fn resolve(self, palette: &AiPalette) -> Color32 {
+        match self {
+            Self::Accent => palette.accent_fg,
+            Self::Success => palette.success,
+            Self::Warning => palette.warning,
+            Self::Member(raw) => member_text_color(raw, palette.is_light),
+        }
+    }
+}
+
+/// Quick target-agent routing selection displayed as a pill in the chat composer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ComposerTarget {
+    /// Use the active channel/team collaboration mode routing (or typed `@mentions`).
+    #[default]
+    Auto,
+    /// Broadcast to every teammate in the active channel (`@all`).
+    All,
+    /// Address a specific teammate by handle (`@<name>`).
+    Agent(String),
 }
 
 /// Active sub-navigation tab inside the docked AI Team drawer (or expanded inspector).
@@ -89,23 +139,23 @@ pub enum SafetyBadge {
 }
 
 impl SafetyBadge {
-    /// Legacy short glyph preserved for API compatibility (UI renders vector dots instead).
+    /// Short human-readable compliance label (zero emojis; UI pairs this with vector status dots).
     #[must_use]
-    pub const fn icon(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
-            Self::Green => "🟢",
-            Self::Yellow => "🟡",
-            Self::Red => "🔴",
+            Self::Green => "Allowed",
+            Self::Yellow => "Rate-limited",
+            Self::Red => "Blocked",
         }
     }
 
-    /// Accent color matching the badge severity.
+    /// Theme-aware semantic color matching the badge severity.
     #[must_use]
-    pub const fn color(self) -> Color32 {
+    pub const fn color(self, palette: &AiPalette) -> Color32 {
         match self {
-            Self::Green => Color32::from_rgb(0x22, 0xC5, 0x5E),
-            Self::Yellow => Color32::from_rgb(0xF5, 0x9E, 0x0B),
-            Self::Red => Color32::from_rgb(0xEF, 0x44, 0x44),
+            Self::Green => palette.success,
+            Self::Yellow => palette.warning,
+            Self::Red => palette.danger,
         }
     }
 }
@@ -598,6 +648,8 @@ pub struct ToolDiffCard {
     pub status: String,
     /// Diff or output lines rendered inside the collapsible body (`+`/`-` colored).
     pub lines: Vec<String>,
+    /// Cached resolved local file path (computed on arrival/update; avoids per-frame syscalls).
+    pub resolved_path: Option<PathBuf>,
     /// Whether the card is currently expanded by the user.
     pub expanded: bool,
 }
@@ -627,10 +679,22 @@ pub struct TimelineEntry {
     pub author_label: String,
     /// Role subtitle (empty for system pills).
     pub author_role: String,
-    /// Author badge color.
-    pub author_color: Color32,
+    /// Author semantic badge color (resolved against active [`AiPalette`]).
+    pub author_color: SemanticColor,
     /// Message or collapsible tool/diff card payload.
     pub kind: TimelineKind,
+}
+
+/// Lifecycle state of an ACP plan task item (rendered with vector icons, zero emojis).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlanItemStatus {
+    /// Task has not started yet.
+    #[default]
+    Pending,
+    /// Task is actively in progress.
+    InProgress,
+    /// Task has completed.
+    Completed,
 }
 
 /// Item shown in the Plan / Tasks tab.
@@ -638,8 +702,8 @@ pub struct TimelineEntry {
 pub struct PlanTaskItem {
     /// Task description.
     pub content: String,
-    /// Status marker (`"⏳"`, `"🔄"`, `"✅"`).
-    pub status_icon: &'static str,
+    /// Structured task lifecycle status.
+    pub status: PlanItemStatus,
     /// Agent that reported this plan entry.
     pub agent: String,
 }
@@ -682,8 +746,8 @@ pub struct MentionCandidate {
     pub insert_token: String,
     /// Secondary bilingual label displayed beside the token.
     pub description: String,
-    /// Accent dot color.
-    pub color: Color32,
+    /// Accent dot semantic color.
+    pub color: SemanticColor,
 }
 
 /// Computes `@` mention autocomplete candidates when the composer text ends with `@<prefix>`.
@@ -709,25 +773,25 @@ pub fn compute_mention_candidates(
     let prefix_lower = prefix.to_lowercase();
 
     let mut out = Vec::new();
-    let accent = Color32::from_rgb(0x38, 0xBD, 0xF8);
 
     if "all".starts_with(&prefix_lower) {
         out.push(MentionCandidate {
             insert_token: "all".to_string(),
             description: "Mention everyone in this channel".to_string(),
-            color: accent,
+            color: SemanticColor::Accent,
         });
     }
     if "ทุกคน".starts_with(prefix) || prefix.is_empty() {
         out.push(MentionCandidate {
             insert_token: "ทุกคน".to_string(),
             description: "Mention everyone (@all)".to_string(),
-            color: accent,
+            color: SemanticColor::Accent,
         });
     }
 
     for member in members {
-        let color = parse_hex_color32(&member.color);
+        let color =
+            parse_hex_color32(&member.color).map_or(SemanticColor::Success, SemanticColor::Member);
         if member.name.to_lowercase().starts_with(&prefix_lower) {
             out.push(MentionCandidate {
                 insert_token: member.name.clone(),
@@ -766,19 +830,42 @@ pub fn compute_mention_candidates(
     }
 }
 
-/// Parses `#RRGGBB` into `egui::Color32` (falls back to sky blue on invalid hex).
+/// Parses `#RRGGBB` into `egui::Color32`, returning `None` on malformed hex strings.
 #[must_use]
-pub fn parse_hex_color32(hex: &str) -> Color32 {
-    let Some(raw) = hex.strip_prefix('#') else {
-        return Color32::from_rgb(0x38, 0xBD, 0xF8);
-    };
-    if raw.len() != 6 {
-        return Color32::from_rgb(0x38, 0xBD, 0xF8);
+pub fn parse_hex_color32(hex: &str) -> Option<Color32> {
+    let raw = hex.strip_prefix('#')?;
+    if raw.len() != 6 || !raw.is_ascii() {
+        return None;
     }
-    let r = u8::from_str_radix(&raw[0..2], 16).unwrap_or(0x38);
-    let g = u8::from_str_radix(&raw[2..4], 16).unwrap_or(0xBD);
-    let b = u8::from_str_radix(&raw[4..6], 16).unwrap_or(0xF8);
-    Color32::from_rgb(r, g, b)
+    let r = u8::from_str_radix(&raw[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&raw[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&raw[4..6], 16).ok()?;
+    Some(Color32::from_rgb(r, g, b))
+}
+
+/// Splits leading `@mention` tokens from `input`, returning `(leading_mentions_with_space, remainder)`.
+#[must_use]
+pub(crate) fn split_leading_mentions(input: &str) -> (&str, &str) {
+    let mut idx = 0;
+    let len = input.len();
+    while idx < len {
+        let ws_len = input[idx..].len() - input[idx..].trim_start().len();
+        let tok_start = idx + ws_len;
+        if tok_start >= len || !input[tok_start..].starts_with('@') {
+            break;
+        }
+        let rest = &input[tok_start..];
+        let tok_end = rest
+            .find(char::is_whitespace)
+            .map_or(len, |rel| tok_start + rel);
+        if tok_end <= tok_start + 1 {
+            break;
+        }
+        idx = tok_end;
+        let after_ws = input[idx..].len() - input[idx..].trim_start().len();
+        idx += after_ws;
+    }
+    (&input[..idx], &input[idx..])
 }
 
 /// Launches an official CLI's interactive login command in a detached terminal pane.
@@ -880,14 +967,22 @@ pub struct AiTeamController {
     docked: bool,
     /// Preferred docked drawer width in logical points (default `440.0`).
     pub(crate) drawer_width_px: f32,
+    /// Actual clamped docked width rendered on the most recent frame.
+    pub(crate) rendered_drawer_width_px: Option<f32>,
     /// Whether keyboard focus is currently inside the docked drawer.
     pub(crate) drawer_focused: bool,
     /// Last rendered outer rect of the panel shell.
     pub(crate) last_panel_rect: Option<Rect>,
+    /// Optional anchor rect when the overflow menu was opened from the panel header gear button.
+    pub(crate) header_menu_anchor: Option<Rect>,
     /// Active sub-navigation tab (`Chat`, `Team`, `Skills`, `Tasks`).
     pub(crate) active_tab: AiTeamTab,
     /// Whether the header team-switcher popover is open.
     pub(crate) team_switcher_open: bool,
+    /// Anchor rect of the header team-switcher button for outside-click dismissal.
+    pub(crate) team_switcher_anchor: Option<Rect>,
+    /// Whether disconnected ready agents should auto-connect on send.
+    auto_connect: bool,
     /// Last theme name applied to `egui::Context` visuals (prevents redundant work).
     last_applied_theme: Option<String>,
 
@@ -918,6 +1013,10 @@ pub struct AiTeamController {
 
     /// Multiline composer text input buffer.
     pub(crate) composer_text: String,
+    /// Quick target-agent pill selection in the composer (`Auto`, `All`, or `@agent`).
+    pub(crate) composer_target: ComposerTarget,
+    /// Whether the quick target-agent picker popover is open.
+    pub(crate) target_menu_open: bool,
     /// Keyboard-navigable `@` / `/` autocomplete state.
     pub(crate) composer_autocomplete: ComposerAutocompleteState,
     /// Requests keyboard focus on the composer on the next frame.
@@ -982,8 +1081,11 @@ impl AiTeamController {
             });
         let compliance = Arc::new(ComplianceGuard::new(policies));
         let detected_providers = probe_installed_providers_fast(&compliance);
-        let default_team =
-            build_preset_team(TeamPresetId::SmartAuto, &detected_providers, SafetyLevel::Standard);
+        let default_team = build_preset_team(
+            TeamPresetId::SmartAuto,
+            &detected_providers,
+            SafetyLevel::Standard,
+        );
         let active_channel = default_team
             .channels
             .first()
@@ -1011,10 +1113,14 @@ impl AiTeamController {
             wizard: NewTeamWizard::default(),
             docked: true,
             drawer_width_px: DEFAULT_DRAWER_WIDTH,
+            rendered_drawer_width_px: None,
             drawer_focused: false,
             last_panel_rect: None,
+            header_menu_anchor: None,
             active_tab: AiTeamTab::Chat,
             team_switcher_open: false,
+            team_switcher_anchor: None,
+            auto_connect: true,
             last_applied_theme: None,
             compliance,
             detected_providers,
@@ -1029,6 +1135,8 @@ impl AiTeamController {
             plan_items: Vec::new(),
             member_status: HashMap::new(),
             composer_text: String::new(),
+            composer_target: ComposerTarget::Auto,
+            target_menu_open: false,
             composer_autocomplete: ComposerAutocompleteState::default(),
             focus_composer_next_frame: false,
             attached_context: None,
@@ -1107,6 +1215,7 @@ impl AiTeamController {
         self.docked = docked;
         if !docked {
             self.drawer_focused = true;
+            self.rendered_drawer_width_px = None;
         }
     }
 
@@ -1115,21 +1224,59 @@ impl AiTeamController {
     #[must_use]
     pub fn drawer_width(&self) -> f32 {
         if self.workspace_open && self.docked {
-            self.drawer_width_px
+            self.rendered_drawer_width_px
+                .unwrap_or(self.drawer_width_px)
         } else {
             0.0
         }
     }
 
+    /// Returns the user's preferred docked drawer width in logical points (even when closed)
+    /// so the host can persist it to `config.toml`.
+    #[must_use]
+    pub const fn preferred_drawer_width(&self) -> f32 {
+        self.drawer_width_px
+    }
+
+    /// Sets the preferred docked drawer width (clamped to `MIN_DRAWER_WIDTH..=MAX_DRAWER_WIDTH`).
+    pub fn set_drawer_width(&mut self, width: f32) {
+        if width.is_finite() {
+            self.drawer_width_px = width.clamp(MIN_DRAWER_WIDTH, MAX_DRAWER_WIDTH);
+        }
+    }
+
+    /// Enables or disables automatic ACP connection of disconnected ready agents on prompt send.
+    pub fn set_auto_connect(&mut self, enabled: bool) {
+        self.auto_connect = enabled;
+    }
+
+    /// Returns whether automatic ACP connection on send is enabled.
+    #[must_use]
+    pub const fn auto_connect(&self) -> bool {
+        self.auto_connect
+    }
+
+    /// Returns a shared handle to the mandatory [`ComplianceGuard`] so other AI surfaces
+    /// (such as `CodeAssistController`) share global Safe Mode [`vimrs_agents::RateGuard`] budgets.
+    #[must_use]
+    pub fn compliance_guard(&self) -> Arc<ComplianceGuard> {
+        Arc::clone(&self.compliance)
+    }
+
     /// Returns `true` if the AI Team UI should capture keyboard input instead of forwarding
     /// keystrokes to the underlying code editor.
     ///
-    /// - Always `true` when a modal overlay or expanded full workspace is open.
+    /// - Always `true` when the topbar dropdown menu, team switcher, a modal overlay, or the
+    ///   expanded full workspace is open (so `Esc` cleanly dismisses menus and modals).
     /// - In docked right-drawer mode, `true` only while the drawer has keyboard focus (allowing
     ///   seamless side-by-side code editing when the user clicks back on the editor splits).
     #[must_use]
     pub const fn captures_keyboard(&self) -> bool {
-        if !matches!(self.overlay, AiTeamOverlay::None) || self.team_switcher_open {
+        if self.menu_open
+            || !matches!(self.overlay, AiTeamOverlay::None)
+            || self.team_switcher_open
+            || self.target_menu_open
+        {
             return true;
         }
         if !self.workspace_open {
@@ -1142,7 +1289,9 @@ impl AiTeamController {
     pub fn toggle(&mut self) {
         self.workspace_open = !self.workspace_open;
         self.menu_open = false;
+        self.header_menu_anchor = None;
         self.team_switcher_open = false;
+        self.target_menu_open = false;
         if self.workspace_open {
             self.drawer_focused = true;
             self.focus_composer_next_frame = true;
@@ -1151,6 +1300,7 @@ impl AiTeamController {
             self.refresh_detected_providers();
         } else {
             self.drawer_focused = false;
+            self.rendered_drawer_width_px = None;
         }
     }
 
@@ -1194,8 +1344,13 @@ impl AiTeamController {
             self.team_switcher_open = false;
             return true;
         }
+        if self.target_menu_open {
+            self.target_menu_open = false;
+            return true;
+        }
         if self.menu_open {
             self.menu_open = false;
+            self.header_menu_anchor = None;
             return true;
         }
         if self.workspace_open && !self.docked {
@@ -1235,11 +1390,7 @@ impl AiTeamController {
 
     /// Applies a Quick-Start [`TeamPresetId`] built strictly from installed, policy-allowed CLIs,
     /// optionally starting ACP connection immediately when `ctx` is provided.
-    pub fn apply_quick_start_preset(
-        &mut self,
-        preset: TeamPresetId,
-        ctx: Option<&egui::Context>,
-    ) {
+    pub fn apply_quick_start_preset(&mut self, preset: TeamPresetId, ctx: Option<&egui::Context>) {
         self.refresh_detected_providers();
         let team = build_preset_team(preset, &self.detected_providers, self.team.safety);
         let title = preset.title();
@@ -1372,9 +1523,165 @@ impl AiTeamController {
     }
 
     pub(crate) fn insert_skill_into_composer(&mut self, skill_name: &str) {
-        self.composer_text = format!("/{skill_name} ");
+        let (mentions_prefix, _) = split_leading_mentions(&self.composer_text);
+        let preserved = mentions_prefix.trim_end();
+        if preserved.is_empty() {
+            self.composer_text = format!("/{skill_name} ");
+        } else {
+            self.composer_text = format!("{preserved} /{skill_name} ");
+        }
         self.composer_autocomplete.dismissed_text = None;
         self.focus_composer_next_frame = true;
+    }
+
+    /// Inserts `@<member_name> ` into the chat composer, switches to the Chat tab, and focuses it.
+    pub fn insert_mention_into_composer(&mut self, member_name: &str) {
+        let trimmed = member_name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self.composer_text.is_empty() && !self.composer_text.ends_with(' ') {
+            self.composer_text.push(' ');
+        }
+        self.composer_text.push('@');
+        self.composer_text.push_str(trimmed);
+        self.composer_text.push(' ');
+        self.active_tab = AiTeamTab::Chat;
+        self.composer_autocomplete.dismissed_text = None;
+        self.focus_composer_next_frame = true;
+    }
+
+    /// Invokes a local skill immediately on an optional target agent (or Auto when `None`).
+    pub fn invoke_skill_on_agent(
+        &mut self,
+        skill_name: &str,
+        target_agent: Option<&str>,
+        args: &str,
+        egui_ctx: &egui::Context,
+    ) {
+        let trimmed_args = args.trim();
+        let command = match (
+            target_agent.map(str::trim).filter(|s| !s.is_empty()),
+            trimmed_args.is_empty(),
+        ) {
+            (Some(target), true) => format!("@{target} /{skill_name}"),
+            (Some(target), false) => format!("@{target} /{skill_name} {trimmed_args}"),
+            (None, true) => format!("/{skill_name}"),
+            (None, false) => format!("/{skill_name} {trimmed_args}"),
+        };
+        self.workspace_open = true;
+        self.active_tab = AiTeamTab::Chat;
+        self.overlay = AiTeamOverlay::None;
+        self.skills_ui.preview_skill_name = None;
+        self.drawer_focused = true;
+        self.composer_text = command;
+        self.submit_composer(egui_ctx);
+    }
+
+    /// Disconnects a single connected team member, terminating its ACP child process cleanly.
+    pub fn disconnect_member(&mut self, member_name: &str) {
+        let key = member_name.to_lowercase();
+        let removed = {
+            let mut pool = self
+                .agent_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pool.remove(&key)
+        };
+        if let Some(agent) = removed {
+            self.shutdown_agent_arc(agent);
+        }
+        self.streaming_buffers.retain(|(_, a), _| a != &key);
+        if !matches!(
+            self.member_status.get(&key),
+            Some(MemberRuntimeStatus::BlockedByPolicy)
+        ) {
+            self.member_status
+                .insert(key, MemberRuntimeStatus::Disconnected);
+        }
+        self.set_status_notice(format!("Disconnected '@{member_name}'"));
+    }
+
+    /// Removes a teammate from the active team (keeping at least one member).
+    ///
+    /// Returns `true` if the member was removed.
+    pub fn remove_member(&mut self, member_name: &str) -> bool {
+        if self.team.members.len() <= 1 {
+            self.set_status_notice("Cannot remove the last teammate from a team.".to_string());
+            return false;
+        }
+        let Some(pos) = self
+            .team
+            .members
+            .iter()
+            .position(|m| m.name.eq_ignore_ascii_case(member_name))
+        else {
+            return false;
+        };
+        let canonical = self.team.members[pos].name.clone();
+        self.disconnect_member(&canonical);
+        self.team.members.remove(pos);
+        let key = canonical.to_lowercase();
+        self.member_status.remove(&key);
+        self.active_worktrees.remove(&key);
+        if let ComposerTarget::Agent(ref cur) = self.composer_target {
+            if cur.eq_ignore_ascii_case(&canonical) {
+                self.composer_target = ComposerTarget::Auto;
+            }
+        }
+        if let Some(ref target) = self.skills_ui.run_target_agent {
+            if target.eq_ignore_ascii_case(&canonical) {
+                self.skills_ui.run_target_agent = None;
+            }
+        }
+        if let Some(hub) = &self.mcp_hub {
+            hub.set_team(self.team.clone());
+        }
+        self.persistent_room = None;
+        self.set_status_notice(format!("Removed teammate '@{canonical}'"));
+        true
+    }
+
+    /// Saves the active team configuration to `.agents/teams/<name>.toml` in the workspace.
+    pub fn save_current_team(&mut self) {
+        match self.team.save_to_workspace(&self.workspace_root) {
+            Ok(path) => {
+                self.refresh_discovered_teams();
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("team.toml");
+                self.set_status_notice(format!("Saved team to .agents/teams/{name}"));
+            }
+            Err(err) => {
+                self.set_status_notice(format!("Failed to save team: {err}"));
+            }
+        }
+    }
+
+    fn shutdown_agent_arc(&self, agent: Arc<ManagedAgent>) {
+        agent.cancel();
+        if let Ok(owned) = Arc::try_unwrap(agent) {
+            if let Some(rt) = self.runtime.as_ref() {
+                rt.spawn(async move {
+                    owned.shutdown().await;
+                });
+            }
+            // Otherwise dropping `owned` terminates the child via `kill_on_drop(true)`.
+        }
+    }
+
+    fn shutdown_all_agents(&mut self) {
+        let drained: Vec<Arc<ManagedAgent>> = {
+            let mut pool = self
+                .agent_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pool.drain().map(|(_, agent)| agent).collect()
+        };
+        for agent in drained {
+            self.shutdown_agent_arc(agent);
+        }
     }
 
     pub(crate) fn connected_member_count(&self) -> usize {
@@ -1449,9 +1756,9 @@ impl AiTeamController {
             .clamp(1, MAX_MESSAGES_IN_RAM);
         for ch in &self.team.channels {
             let ch_name = ch.normalized_name();
-            if let Ok((ctx, _)) = self
-                .session_store
-                .restore_channel_context(&self.team.name, ch_name, cap)
+            if let Ok((ctx, _)) =
+                self.session_store
+                    .restore_channel_context(&self.team.name, ch_name, cap)
             {
                 room.hydrate_channel(ch_name, ctx);
             }
@@ -1571,50 +1878,92 @@ impl AiTeamController {
                 agent_name, update, ..
             } => match *update {
                 SessionUpdate::ToolCall(tc) => {
+                    let lines = extract_tool_call_lines(&tc.content);
+                    let resolved_path =
+                        resolve_tool_card_path(&tc.title, &lines, &self.workspace_root);
                     let card = ToolDiffCard {
                         id: tc.tool_call_id.to_string(),
                         title: tc.title,
                         status: format!("{:?}", tc.status),
-                        lines: extract_tool_call_lines(&tc.content),
+                        lines,
+                        resolved_path,
                         expanded: false,
                     };
                     self.push_tool_card(&ch, &agent_name, card);
                 }
                 SessionUpdate::ToolCallUpdate(upd) => {
-                    let title = upd
-                        .fields
-                        .title
-                        .unwrap_or_else(|| format!("Tool {}", upd.tool_call_id));
-                    let status = upd
-                        .fields
-                        .status
-                        .map_or_else(|| "Updated".to_string(), |s| format!("{s:?}"));
-                    let lines = upd
-                        .fields
-                        .content
-                        .as_deref()
-                        .map(extract_tool_call_lines)
-                        .unwrap_or_default();
-                    let card = ToolDiffCard {
-                        id: upd.tool_call_id.to_string(),
-                        title,
-                        status,
-                        lines,
-                        expanded: false,
-                    };
-                    self.push_tool_card(&ch, &agent_name, card);
+                    let upd_id = upd.tool_call_id.to_string();
+                    let new_title = upd.fields.title;
+                    let new_status = upd.fields.status.map(|s| format!("{s:?}"));
+                    let new_lines = upd.fields.content.as_deref().map(extract_tool_call_lines);
+
+                    let ch_key = ch.to_lowercase();
+                    let updated_in_place = self
+                        .timelines
+                        .get_mut(&ch_key)
+                        .and_then(|list| {
+                            list.iter_mut().rev().find_map(|entry| {
+                                if let TimelineKind::ToolCard(card) = &mut entry.kind {
+                                    if card.id == upd_id {
+                                        return Some(card);
+                                    }
+                                }
+                                None
+                            })
+                        })
+                        .map(|existing| {
+                            let mut path_dirty = false;
+                            if let Some(ref title) = new_title {
+                                existing.title.clone_from(title);
+                                path_dirty = true;
+                            }
+                            if let Some(ref status) = new_status {
+                                existing.status.clone_from(status);
+                            }
+                            if let Some(ref lines) = new_lines {
+                                if !lines.is_empty() {
+                                    existing.lines.clone_from(lines);
+                                    path_dirty = true;
+                                }
+                            }
+                            if path_dirty || existing.resolved_path.is_none() {
+                                existing.resolved_path = resolve_tool_card_path(
+                                    &existing.title,
+                                    &existing.lines,
+                                    &self.workspace_root,
+                                );
+                            }
+                        })
+                        .is_some();
+
+                    if !updated_in_place {
+                        let title = new_title.unwrap_or_else(|| format!("Tool {upd_id}"));
+                        let status = new_status.unwrap_or_else(|| "Updated".to_string());
+                        let lines = new_lines.unwrap_or_default();
+                        let resolved_path =
+                            resolve_tool_card_path(&title, &lines, &self.workspace_root);
+                        let card = ToolDiffCard {
+                            id: upd_id,
+                            title,
+                            status,
+                            lines,
+                            resolved_path,
+                            expanded: false,
+                        };
+                        self.push_tool_card(&ch, &agent_name, card);
+                    }
                 }
                 SessionUpdate::Plan(plan) => {
                     self.plan_items.retain(|p| p.agent != agent_name);
                     for entry in plan.entries {
-                        let status_icon = match entry.status {
-                            PlanEntryStatus::Completed => "✅",
-                            PlanEntryStatus::InProgress => "🔄",
-                            _ => "⏳",
+                        let status = match entry.status {
+                            PlanEntryStatus::Completed => PlanItemStatus::Completed,
+                            PlanEntryStatus::InProgress => PlanItemStatus::InProgress,
+                            _ => PlanItemStatus::Pending,
                         };
                         self.plan_items.push(PlanTaskItem {
                             content: entry.content,
-                            status_icon,
+                            status,
                             agent: agent_name.clone(),
                         });
                     }
@@ -1634,8 +1983,20 @@ impl AiTeamController {
                 );
             }
             AgentEvent::Exited { agent_name, reason } => {
+                let key = agent_name.to_lowercase();
+                let evicted = {
+                    let mut pool = self
+                        .agent_pool
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    pool.remove(&key)
+                };
+                if let Some(agent) = evicted {
+                    self.shutdown_agent_arc(agent);
+                }
+                self.streaming_buffers.retain(|(_, a), _| a != &key);
                 self.member_status
-                    .insert(agent_name.to_lowercase(), MemberRuntimeStatus::Disconnected);
+                    .insert(key, MemberRuntimeStatus::Disconnected);
                 let note = reason.unwrap_or_else(|| "disconnected".to_string());
                 self.push_system_entry(&ch, &format!("'{agent_name}' exited ({note})"));
             }
@@ -1654,21 +2015,19 @@ impl AiTeamController {
                         .remove(&(channel.to_lowercase(), name.to_lowercase()));
                 }
                 let (label, role, color) = match message.author {
-                    MessageAuthor::User(u) => {
-                        (u, "User".to_string(), Color32::from_rgb(0x38, 0xBD, 0xF8))
-                    }
+                    MessageAuthor::User(u) => (u, "User".to_string(), SemanticColor::Accent),
                     MessageAuthor::Agent { name, role } => {
                         let c = self
                             .team
                             .find_member(&name)
-                            .map(|m| parse_hex_color32(&m.color))
-                            .unwrap_or_else(|| Color32::from_rgb(0x10, 0xB9, 0x81));
+                            .and_then(|m| parse_hex_color32(&m.color))
+                            .map_or(SemanticColor::Success, SemanticColor::Member);
                         (name, role, c)
                     }
                     MessageAuthor::System => (
                         "Safe Mode".to_string(),
                         String::new(),
-                        Color32::from_rgb(0xF5, 0x9E, 0x0B),
+                        SemanticColor::Warning,
                     ),
                 };
                 let entry_id = self.alloc_entry_id();
@@ -1690,8 +2049,10 @@ impl AiTeamController {
             RoomEvent::TurnStarted { channel, agent, .. } => {
                 self.member_status
                     .insert(agent.to_lowercase(), MemberRuntimeStatus::Thinking);
-                self.streaming_buffers
-                    .insert((channel.to_lowercase(), agent.to_lowercase()), String::new());
+                self.streaming_buffers.insert(
+                    (channel.to_lowercase(), agent.to_lowercase()),
+                    String::new(),
+                );
             }
             RoomEvent::TurnChunk {
                 channel,
@@ -1710,7 +2071,10 @@ impl AiTeamController {
                 let key = agent.to_lowercase();
                 self.streaming_buffers
                     .remove(&(channel.to_lowercase(), key.clone()));
-                if matches!(self.member_status.get(&key), Some(MemberRuntimeStatus::Thinking)) {
+                if matches!(
+                    self.member_status.get(&key),
+                    Some(MemberRuntimeStatus::Thinking)
+                ) {
                     self.member_status
                         .insert(key, MemberRuntimeStatus::Connected);
                 }
@@ -1732,7 +2096,7 @@ impl AiTeamController {
                         id,
                         author_label: "Skill".to_string(),
                         author_role: String::new(),
-                        author_color: Color32::from_rgb(0x63, 0x66, 0xF1),
+                        author_color: SemanticColor::Accent,
                         kind: TimelineKind::Message {
                             text: format!("Invoked skill /{skill_name} -> {target_list}"),
                             depth: 0,
@@ -1753,6 +2117,16 @@ impl AiTeamController {
                 agent,
                 timeout,
             } => {
+                let key = agent.to_lowercase();
+                self.streaming_buffers
+                    .remove(&(channel.to_lowercase(), key.clone()));
+                if matches!(
+                    self.member_status.get(&key),
+                    Some(MemberRuntimeStatus::Thinking)
+                ) {
+                    self.member_status
+                        .insert(key, MemberRuntimeStatus::Connected);
+                }
                 self.push_system_entry(
                     &channel,
                     &format!("'{agent}' timed out after {timeout:?} (Loop Guard)"),
@@ -1812,7 +2186,7 @@ impl AiTeamController {
                 id,
                 author_label: "Safe Mode".to_string(),
                 author_role: String::new(),
-                author_color: Color32::from_rgb(0xF5, 0x9E, 0x0B),
+                author_color: SemanticColor::Warning,
                 kind: TimelineKind::Message {
                     text: text.to_string(),
                     depth: 0,
@@ -1826,8 +2200,8 @@ impl AiTeamController {
         let color = self
             .team
             .find_member(agent_name)
-            .map(|m| parse_hex_color32(&m.color))
-            .unwrap_or_else(|| Color32::from_rgb(0x38, 0xBD, 0xF8));
+            .and_then(|m| parse_hex_color32(&m.color))
+            .map_or(SemanticColor::Accent, SemanticColor::Member);
         let id = self.alloc_entry_id();
         self.push_timeline_entry(
             channel,
@@ -1844,7 +2218,11 @@ impl AiTeamController {
     /// Resolves a pending permission card with `Allow` or `Deny`.
     pub fn respond_permission(&mut self, card_id: u64, decision: PermissionDecision) {
         self.compliance.rate_guard().record_user_interaction();
-        if let Some(idx) = self.pending_permissions.iter().position(|c| c.id == card_id) {
+        if let Some(idx) = self
+            .pending_permissions
+            .iter()
+            .position(|c| c.id == card_id)
+        {
             let card = self.pending_permissions.remove(idx);
             let label = match decision {
                 PermissionDecision::Allow | PermissionDecision::AllowAlways => "Allowed",
@@ -1860,9 +2238,23 @@ impl AiTeamController {
         }
     }
 
-    /// Switches active team, restores persisted JSONL tail (<= 500 messages/channel)
-    /// and session resume manifest, resets the persistent [`TeamRoom`], and updates member status.
+    /// Switches active team, shuts down any live agents from the previous team, restores
+    /// persisted JSONL tail (<= 500 messages/channel) and session resume manifest, resets the
+    /// persistent [`TeamRoom`], and updates member status.
     pub fn load_team(&mut self, team: TeamConfig) {
+        if self.is_running {
+            self.stop_controller.stop_all();
+            self.is_running = false;
+        }
+        self.shutdown_all_agents();
+        for card in self.pending_permissions.drain(..) {
+            let _ = card.event.respond(PermissionDecision::Deny);
+        }
+        self.plan_items.clear();
+        self.active_worktrees.clear();
+        self.composer_target = ComposerTarget::Auto;
+        self.skills_ui.run_target_agent = None;
+
         self.active_channel = team
             .channels
             .first()
@@ -1912,9 +2304,7 @@ impl AiTeamController {
             .compliance
             .evaluate_policy(self.add_member_draft.provider, self.add_member_draft.auth);
         if !decision.is_allowed() {
-            self.set_status_notice(
-                "Cannot add teammate: blocked by Safe Mode policy.".to_string(),
-            );
+            self.set_status_notice("Cannot add teammate: blocked by Safe Mode policy.".to_string());
             return;
         }
         let member = self.add_member_draft.to_team_member();
@@ -1956,13 +2346,13 @@ impl AiTeamController {
                 }
                 for msg in loaded.messages {
                     let color = match msg.author_kind {
-                        PersistedAuthorKind::User => Color32::from_rgb(0x38, 0xBD, 0xF8),
-                        PersistedAuthorKind::System => Color32::from_rgb(0xF5, 0x9E, 0x0B),
+                        PersistedAuthorKind::User => SemanticColor::Accent,
+                        PersistedAuthorKind::System => SemanticColor::Warning,
                         PersistedAuthorKind::Agent => self
                             .team
                             .find_member(&msg.author_name)
-                            .map(|m| parse_hex_color32(&m.color))
-                            .unwrap_or_else(|| Color32::from_rgb(0x10, 0xB9, 0x81)),
+                            .and_then(|m| parse_hex_color32(&m.color))
+                            .map_or(SemanticColor::Success, SemanticColor::Member),
                     };
                     let entry_id = self.alloc_entry_id();
                     self.push_timeline_entry(
@@ -2030,10 +2420,8 @@ impl AiTeamController {
             return;
         }
         let mcp_servers = self.build_mcp_servers_arg();
-        self.member_status.insert(
-            member.name.to_lowercase(),
-            MemberRuntimeStatus::Connecting,
-        );
+        self.member_status
+            .insert(member.name.to_lowercase(), MemberRuntimeStatus::Connecting);
 
         let policies = self.compliance.policies().clone();
         let rate_guard = self.compliance.rate_guard();
@@ -2052,21 +2440,21 @@ impl AiTeamController {
             return;
         };
 
+        let req = SpawnMemberRequest {
+            spec,
+            name,
+            cwd,
+            assigned_worktree,
+            mcp_servers,
+            resume_session_id,
+            policies,
+            rate_guard,
+            pool,
+            ui_tx,
+            ctx_wake,
+        };
         rt.spawn(async move {
-            spawn_and_register_member(
-                spec,
-                name,
-                cwd,
-                assigned_worktree,
-                mcp_servers,
-                resume_session_id,
-                policies,
-                rate_guard,
-                pool,
-                ui_tx,
-                ctx_wake,
-            )
-            .await;
+            spawn_and_register_member(req).await;
         });
     }
 
@@ -2074,9 +2462,9 @@ impl AiTeamController {
         self.mcp_host
             .as_ref()
             .and_then(|host| {
-                std::env::current_exe().ok().map(|exe| {
-                    vec![host.acp_stdio_server(exe, vec!["--mcp-bridge".to_string()])]
-                })
+                std::env::current_exe()
+                    .ok()
+                    .map(|exe| vec![host.acp_stdio_server(exe, vec!["--mcp-bridge".to_string()])])
             })
             .unwrap_or_default()
     }
@@ -2102,9 +2490,9 @@ impl AiTeamController {
     }
 
     /// Executes a composer submission: handles built-in slash commands (`/mode`, `/stop`,
-    /// `/clear`, `/connect`, `/skills`, `/help`), local `/skill-name [args]` invocations,
-    /// pinned skill injection, attached `CodeContext`, auto-connect on send, and persistent
-    /// [`TeamRoom`] streaming dispatch.
+    /// `/clear`, `/connect`, `/skills`, `/help`), local `/skill-name [args]` and
+    /// `@agent /skill-name [args]` invocations, pinned skill injection, attached `CodeContext`,
+    /// auto-connect on send, and persistent [`TeamRoom`] streaming dispatch.
     pub(crate) fn submit_composer(&mut self, egui_ctx: &egui::Context) {
         let text = self.composer_text.trim().to_string();
         if text.is_empty() {
@@ -2112,9 +2500,10 @@ impl AiTeamController {
         }
         self.composer_text.clear();
         self.composer_autocomplete.dismissed_text = None;
+        self.target_menu_open = false;
         self.compliance.rate_guard().record_user_interaction();
 
-        // 1. Check slash commands and `/skill-name [args]` via `parse_slash_command`.
+        // 1. Parse leading slash commands, `@agent /skill [args]`, and bare `/skill [args]`.
         let mut invoked_skill_name: Option<String> = None;
         let mut invoked_skill_args = String::new();
         let mut dispatch_text = text.clone();
@@ -2124,7 +2513,10 @@ impl AiTeamController {
                 SlashCommand::Mode(mode) => {
                     self.set_team_mode(mode);
                     let ch = self.active_channel.clone();
-                    self.push_system_entry(&ch, &format!("Team mode switched to `{}`.", mode.as_str()));
+                    self.push_system_entry(
+                        &ch,
+                        &format!("Team mode switched to `{}`.", mode.as_str()),
+                    );
                     return;
                 }
                 SlashCommand::Stop => {
@@ -2155,7 +2547,7 @@ impl AiTeamController {
                         "- `/stop` — immediately stop all active agent turns",
                         "- `/clear` — clear messages in the current channel",
                         "- `/skills` — open and reload local `SKILL.md` skills",
-                        "- `/<skill-name> [args]` — invoke a local skill with optional arguments",
+                        "- `/<skill-name> [args]` or `@agent /<skill-name> [args]` — invoke a local skill",
                         "- `@all` / `@ทุกคน` / `@<name>` / `@<role>` — mention specific teammates",
                     ]
                     .join("\n");
@@ -2166,7 +2558,7 @@ impl AiTeamController {
                             id,
                             author_label: "AI Team Help".to_string(),
                             author_role: "Guide".to_string(),
-                            author_color: Color32::from_rgb(0x38, 0xBD, 0xF8),
+                            author_color: SemanticColor::Accent,
                             kind: TimelineKind::Message {
                                 text: help_md,
                                 depth: 0,
@@ -2185,34 +2577,60 @@ impl AiTeamController {
                 SlashCommand::InvokeSkill { name, args } => {
                     invoked_skill_name = Some(name.clone());
                     invoked_skill_args = args.clone();
-                    dispatch_text = if args.is_empty() {
+                    let body = if args.is_empty() {
                         format!("Apply local skill /{name} to the current request.")
                     } else {
                         args
                     };
+                    let prefix = self.resolve_skill_target_prefix();
+                    dispatch_text = format!("{prefix}{body}");
+                }
+            }
+        } else {
+            let (mentions_prefix, remainder) = split_leading_mentions(&text);
+            if !mentions_prefix.trim().is_empty() && remainder.starts_with('/') {
+                if let Some(cmd) = parse_slash_command(remainder, &self.skills) {
+                    match cmd {
+                        SlashCommand::InvokeSkill { name, args } => {
+                            invoked_skill_name = Some(name.clone());
+                            invoked_skill_args = args.clone();
+                            let body = if args.is_empty() {
+                                format!("Apply local skill /{name} to the current request.")
+                            } else {
+                                args
+                            };
+                            dispatch_text = format!("{} {body}", mentions_prefix.trim_end());
+                        }
+                        SlashCommand::Unknown { name, .. } => {
+                            self.set_status_notice(format!(
+                                "Unknown skill '/{name}'. Type /skills to browse local skills."
+                            ));
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            } else if mentions_prefix.trim().is_empty() {
+                if let Some(prefix) = self.composer_target_prefix() {
+                    dispatch_text = format!("{prefix}{text}");
                 }
             }
         }
 
+        // Guard double-submit while a routed turn is already executing (preserving user text).
+        if self.is_running {
+            self.composer_text = text;
+            self.set_status_notice(
+                "Agents are still running. Click Stop or type /stop first.".to_string(),
+            );
+            return;
+        }
+
         // 2. Build PromptExtras from invoked skill + pinned active skills + attached CodeContext.
+        //    Note: `TeamRoom` (`router.rs`) emits `RoomEvent::SkillInvoked` with exact resolved targets.
         let extras = self.build_prompt_extras(invoked_skill_name.as_deref(), &invoked_skill_args);
         // Clear attached selection context once packaged for dispatch so stale context isn't reused.
         self.attached_context = None;
-
-        if let Some(ref skill_name) = invoked_skill_name {
-            let ch = self.active_channel.clone();
-            let targets: Vec<String> = self
-                .team
-                .members_in_channel(&ch)
-                .into_iter()
-                .map(|m| m.name.clone())
-                .collect();
-            self.handle_room_event(RoomEvent::SkillInvoked {
-                channel: ch,
-                skill_name: skill_name.clone(),
-                targets,
-            });
-        }
 
         // 3. Ensure lazy runtime + persistent TeamRoom.
         if let Err(err) = self.ensure_runtime_and_mcp() {
@@ -2230,6 +2648,8 @@ impl AiTeamController {
         let channel = self.active_channel.clone();
         let agent_pool_arc = Arc::clone(&self.agent_pool);
         let ctx_wake = egui_ctx.clone();
+        // Reset StopController before spawning the bridge so previous Stop All does not cancel new turns.
+        self.stop_controller.reset();
         let stop_shared = self.stop_controller.clone();
         self.is_running = true;
 
@@ -2241,9 +2661,11 @@ impl AiTeamController {
         }
 
         let Some(rt) = self.runtime.as_ref() else {
+            self.is_running = false;
             return;
         };
         let Some(ui_tx) = self.ui_tx.clone() else {
+            self.is_running = false;
             return;
         };
 
@@ -2252,27 +2674,21 @@ impl AiTeamController {
             if !members_to_autoconnect.is_empty() {
                 let mut join_set = tokio::task::JoinSet::new();
                 for item in members_to_autoconnect {
-                    let mcp = mcp_servers.clone();
-                    let pol = policies.clone();
-                    let rg = Arc::clone(&rate_guard);
-                    let pool = Arc::clone(&agent_pool_arc);
-                    let tx = ui_tx.clone();
-                    let wake = ctx_wake.clone();
+                    let req = SpawnMemberRequest {
+                        spec: item.spec,
+                        name: item.name,
+                        cwd: item.cwd,
+                        assigned_worktree: item.worktree,
+                        mcp_servers: mcp_servers.clone(),
+                        resume_session_id: item.resume_id,
+                        policies: policies.clone(),
+                        rate_guard: Arc::clone(&rate_guard),
+                        pool: Arc::clone(&agent_pool_arc),
+                        ui_tx: ui_tx.clone(),
+                        ctx_wake: ctx_wake.clone(),
+                    };
                     join_set.spawn(async move {
-                        spawn_and_register_member(
-                            item.spec,
-                            item.name,
-                            item.cwd,
-                            item.worktree,
-                            mcp,
-                            item.resume_id,
-                            pol,
-                            rg,
-                            pool,
-                            tx,
-                            wake,
-                        )
-                        .await;
+                        spawn_and_register_member(req).await;
                     });
                 }
                 while join_set.join_next().await.is_some() {}
@@ -2428,7 +2844,50 @@ impl AiTeamController {
         }
     }
 
+    fn composer_target_prefix(&self) -> Option<String> {
+        match &self.composer_target {
+            ComposerTarget::Auto => None,
+            ComposerTarget::All => Some("@all ".to_string()),
+            ComposerTarget::Agent(name) => Some(format!("@{name} ")),
+        }
+    }
+
+    fn effective_channel_mode(&self) -> TeamMode {
+        self.team
+            .find_channel(&self.active_channel)
+            .and_then(|c| c.mode)
+            .unwrap_or(self.team.mode)
+    }
+
+    fn resolve_skill_target_prefix(&self) -> String {
+        if let Some(explicit) = self.composer_target_prefix() {
+            return explicit;
+        }
+        if self.effective_channel_mode() != TeamMode::Chat {
+            return String::new();
+        }
+        let channel_members = self.team.members_in_channel(&self.active_channel);
+        if let Some(connected) = channel_members.iter().find(|m| {
+            matches!(
+                self.member_status.get(&m.name.to_lowercase()),
+                Some(MemberRuntimeStatus::Connected | MemberRuntimeStatus::Thinking)
+            )
+        }) {
+            return format!("@{} ", connected.name);
+        }
+        if let Some(lead) = channel_members.iter().find(|m| m.is_lead) {
+            return format!("@{} ", lead.name);
+        }
+        if let Some(first) = channel_members.first() {
+            return format!("@{} ", first.name);
+        }
+        "@all ".to_string()
+    }
+
     fn prepare_autoconnect_members(&mut self) -> Vec<PendingAutoConnect> {
+        if !self.auto_connect {
+            return Vec::new();
+        }
         let connected_keys: Vec<String> = self
             .agent_pool
             .lock()
@@ -2513,7 +2972,13 @@ impl AiTeamController {
             }
         }
         if self.menu_open {
-            show_top_dropdown_menu(self, ctx, ai_menu_anchor, &palette);
+            let anchor = self.header_menu_anchor.unwrap_or(ai_menu_anchor);
+            if let Some(act) = show_top_dropdown_menu(self, ctx, anchor, &palette) {
+                action = Some(act);
+            }
+            if !self.menu_open {
+                self.header_menu_anchor = None;
+            }
         }
         match self.overlay {
             AiTeamOverlay::None => {}
@@ -2532,8 +2997,7 @@ impl AiTeamController {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn spawn_and_register_member(
+struct SpawnMemberRequest {
     spec: vimrs_agents::AgentSpec,
     name: String,
     cwd: PathBuf,
@@ -2545,7 +3009,22 @@ async fn spawn_and_register_member(
     pool: Arc<Mutex<HashMap<String, Arc<ManagedAgent>>>>,
     ui_tx: std::sync::mpsc::Sender<UiAsyncMessage>,
     ctx_wake: egui::Context,
-) {
+}
+
+async fn spawn_and_register_member(req: SpawnMemberRequest) {
+    let SpawnMemberRequest {
+        spec,
+        name,
+        cwd,
+        assigned_worktree,
+        mcp_servers,
+        resume_session_id,
+        policies,
+        rate_guard,
+        pool,
+        ui_tx,
+        ctx_wake,
+    } = req;
     let (event_tx, mut event_rx) = mpsc::channel(DEFAULT_EVENT_CHANNEL_CAPACITY);
     let (perm_tx, mut perm_rx) = mpsc::channel(DEFAULT_PERMISSION_CHANNEL_CAPACITY);
 
@@ -2607,6 +3086,41 @@ async fn spawn_and_register_member(
         }
     }
     ctx_wake.request_repaint();
+}
+
+fn resolve_tool_card_path(title: &str, lines: &[String], workspace_root: &Path) -> Option<PathBuf> {
+    for token in title.split_whitespace() {
+        let cleaned = token.trim_matches(|c| matches!(c, '`' | '\'' | '"' | '(' | ')' | ',' | ':'));
+        if cleaned.contains('/') || cleaned.contains('.') {
+            let candidate = if Path::new(cleaned).is_absolute() {
+                PathBuf::from(cleaned)
+            } else {
+                workspace_root.join(cleaned)
+            };
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    for line in lines {
+        if let Some(raw) = line
+            .strip_prefix("--- ")
+            .or_else(|| line.strip_prefix("+++ "))
+        {
+            let cleaned = raw.trim();
+            if !cleaned.is_empty() && cleaned != "/dev/null" {
+                let candidate = if Path::new(cleaned).is_absolute() {
+                    PathBuf::from(cleaned)
+                } else {
+                    workspace_root.join(cleaned)
+                };
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn extract_tool_call_lines(contents: &[ToolCallContent]) -> Vec<String> {
@@ -2710,8 +3224,7 @@ mod tests {
         let oc_claude_sub = opts
             .iter()
             .find(|o| {
-                o.provider == OfficialProvider::OpenCode
-                    && o.auth == AuthMode::ClaudeSubscription
+                o.provider == OfficialProvider::OpenCode && o.auth == AuthMode::ClaudeSubscription
             })
             .expect("opencode+claude_subscription");
         assert!(!oc_claude_sub.enabled);
@@ -2732,8 +3245,7 @@ mod tests {
         assert_eq!(&"ช่วยด้วย @"[idx..], "@");
 
         // Thai role prefix filtering works.
-        let (_, thai_cands) =
-            compute_mention_candidates("@นักพัฒ", &members).expect("thai filter");
+        let (_, thai_cands) = compute_mention_candidates("@นักพัฒ", &members).expect("thai filter");
         assert!(thai_cands.iter().any(|c| c.insert_token == "นักพัฒนา"));
 
         // Email address does NOT trigger mention autocomplete.
@@ -2836,6 +3348,7 @@ mod tests {
                 title: "Edit src/main.rs".to_string(),
                 status: "Completed".to_string(),
                 lines: vec!["- old".to_string(), "+ new".to_string()],
+                resolved_path: None,
                 expanded: true,
             },
         );
@@ -3124,5 +3637,204 @@ mod tests {
         ctrl.composer_text = "/help".to_string();
         ctrl.submit_composer(&ctx);
         assert_eq!(ctrl.timelines.get("general").map(VecDeque::len), Some(1));
+    }
+
+    #[test]
+    fn p0_fixes_stop_reset_tool_update_in_place_timeout_and_host_hooks() {
+        use agent_client_protocol::v1::schema::{
+            Plan, PlanEntry, PlanEntryPriority, ToolCall, ToolCallStatus,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let demo_file = dir.path().join("src").join("demo.rs");
+        std::fs::create_dir_all(demo_file.parent().expect("parent")).expect("mkdir src");
+        std::fs::write(&demo_file, "fn main() {}\n").expect("write demo.rs");
+
+        let mut ctrl = AiTeamController::new(dir.path().to_path_buf());
+        let ctx = egui::Context::default();
+
+        // 1. Stop All sets stopped flag (while a turn signal is active); subsequent
+        //    submit_composer resets stop_controller cleanly so future turns aren't cancelled.
+        let active_signal = ctrl.stop_controller.signal();
+        ctrl.stop_all();
+        assert!(active_signal.is_stopped());
+        assert!(ctrl.stop_controller.is_stopped());
+        ctrl.set_auto_connect(false);
+        assert!(!ctrl.auto_connect());
+        assert!(ctrl.prepare_autoconnect_members().is_empty());
+
+        ctrl.composer_text = "hello team".to_string();
+        ctrl.submit_composer(&ctx);
+        assert!(
+            !ctrl.stop_controller.is_stopped(),
+            "submit_composer must reset stop_controller after stop_all"
+        );
+        assert!(!active_signal.is_stopped());
+
+        // 2. Double-submit guard while is_running preserves typed composer text.
+        ctrl.is_running = true;
+        ctrl.composer_text = "queued message".to_string();
+        ctrl.submit_composer(&ctx);
+        assert_eq!(ctrl.composer_text, "queued message");
+
+        // `/stop` still works even while `is_running`.
+        ctrl.composer_text = "/stop".to_string();
+        ctrl.submit_composer(&ctx);
+        assert!(!ctrl.is_running);
+
+        // 3. ToolCall followed by ToolCallUpdate updates existing card in-place & caches path.
+        ctrl.clear_active_channel();
+        ctrl.handle_agent_event(AgentEvent::Update {
+            agent_name: "codex".to_string(),
+            session_id: "s1".to_string(),
+            update: Box::new(SessionUpdate::ToolCall(
+                ToolCall::new(ToolCallId::new("tc-42"), "Edit src/demo.rs")
+                    .status(ToolCallStatus::InProgress),
+            )),
+        });
+        assert_eq!(ctrl.timelines.get("general").map(VecDeque::len), Some(1));
+        ctrl.handle_agent_event(AgentEvent::Update {
+            agent_name: "codex".to_string(),
+            session_id: "s1".to_string(),
+            update: Box::new(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                ToolCallId::new("tc-42"),
+                ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+            ))),
+        });
+        let entries = ctrl.timelines.get("general").expect("general timeline");
+        assert_eq!(
+            entries.len(),
+            1,
+            "ToolCallUpdate must update existing ToolDiffCard in-place"
+        );
+        match &entries[0].kind {
+            TimelineKind::ToolCard(card) => {
+                assert_eq!(card.id, "tc-42");
+                assert_eq!(card.status, "Completed");
+                assert_eq!(card.resolved_path.as_deref(), Some(demo_file.as_path()));
+            }
+            TimelineKind::Message { .. } => panic!("expected ToolCard"),
+        }
+
+        // 4. Plan uses structured PlanItemStatus (zero emojis).
+        ctrl.handle_agent_event(AgentEvent::Update {
+            agent_name: "codex".to_string(),
+            session_id: "s1".to_string(),
+            update: Box::new(SessionUpdate::Plan(Plan::new(vec![
+                PlanEntry::new(
+                    "Step A",
+                    PlanEntryPriority::High,
+                    PlanEntryStatus::Completed,
+                ),
+                PlanEntry::new(
+                    "Step B",
+                    PlanEntryPriority::Medium,
+                    PlanEntryStatus::InProgress,
+                ),
+                PlanEntry::new("Step C", PlanEntryPriority::Low, PlanEntryStatus::Pending),
+            ]))),
+        });
+        assert_eq!(ctrl.plan_items.len(), 3);
+        assert_eq!(ctrl.plan_items[0].status, PlanItemStatus::Completed);
+        assert_eq!(ctrl.plan_items[1].status, PlanItemStatus::InProgress);
+        assert_eq!(ctrl.plan_items[2].status, PlanItemStatus::Pending);
+
+        // 5. AgentTimedOut resets Thinking -> Connected and clears streaming buffer.
+        ctrl.member_status
+            .insert("codex".to_string(), MemberRuntimeStatus::Thinking);
+        ctrl.streaming_buffers.insert(
+            ("general".to_string(), "codex".to_string()),
+            "partial".to_string(),
+        );
+        ctrl.handle_room_event(RoomEvent::AgentTimedOut {
+            channel: "general".to_string(),
+            agent: "codex".to_string(),
+            timeout: std::time::Duration::from_secs(60),
+        });
+        assert_eq!(
+            ctrl.member_status.get("codex"),
+            Some(&MemberRuntimeStatus::Connected)
+        );
+        assert!(ctrl.streaming_buffers.is_empty());
+
+        // 6. captures_keyboard includes menu_open; compliance_guard shares Arc; drawer width clamps.
+        ctrl.workspace_open = false;
+        ctrl.menu_open = true;
+        assert!(ctrl.captures_keyboard());
+        assert!(ctrl.dismiss_top_layer());
+        assert!(!ctrl.menu_open);
+
+        assert!(Arc::ptr_eq(&ctrl.compliance_guard(), &ctrl.compliance));
+        ctrl.set_drawer_width(512.0);
+        assert!((ctrl.preferred_drawer_width() - 512.0).abs() < 0.01);
+        ctrl.set_drawer_width(50.0);
+        assert!((ctrl.preferred_drawer_width() - MIN_DRAWER_WIDTH).abs() < 0.01);
+
+        // Narrow window preserves MIN_EDITOR_WIDTH = 240.0.
+        let narrow = ai_team_view::compute_docked_drawer_width(440.0, 500.0);
+        assert!(
+            500.0 - narrow >= ai_team_view::MIN_EDITOR_WIDTH,
+            "narrow window starved editor: drawer={narrow}"
+        );
+    }
+
+    #[test]
+    fn targeted_skill_autocomplete_use_preserves_mention_and_member_actions_work() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skill_dir = dir.path().join(".agents/skills/rust-review");
+        std::fs::create_dir_all(&skill_dir).expect("mkdir skill");
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: rust-review\ndescription: Review Rust code\n---\nCheck safety.\n",
+        )
+        .expect("write skill");
+
+        let mut ctrl = AiTeamController::new(dir.path().to_path_buf());
+        ctrl.load_team(build_default_starter_team());
+        let members = ctrl.team.members_in_channel("general");
+
+        // `@codex /rust` triggers skill autocomplete preserving `@codex `.
+        let popup =
+            compute_composer_popup("@codex /rust", &members, &ctrl.skills).expect("targeted slash");
+        match &popup {
+            ComposerPopupKind::Slash {
+                replace_start,
+                items,
+            } => {
+                assert_eq!(*replace_start, "@codex ".len());
+                assert!(items.iter().any(|i| i.command == "rust-review"));
+            }
+            ComposerPopupKind::Mention { .. } => panic!("expected slash popup"),
+        }
+        let mut text = "@codex /rust".to_string();
+        assert!(apply_popup_selection(&mut text, &popup, 0));
+        assert_eq!(text, "@codex /rust-review ");
+
+        // `Use` preserves existing `@codex ` prefix instead of clobbering it.
+        ctrl.composer_text = "@codex ".to_string();
+        ctrl.insert_skill_into_composer("rust-review");
+        assert_eq!(ctrl.composer_text, "@codex /rust-review ");
+
+        ctrl.composer_text.clear();
+        ctrl.insert_skill_into_composer("rust-review");
+        assert_eq!(ctrl.composer_text, "/rust-review ");
+
+        // Save team, mention, disconnect, and remove member work cleanly.
+        ctrl.save_current_team();
+        assert!(has_saved_teams(dir.path()));
+
+        ctrl.composer_text.clear();
+        ctrl.insert_mention_into_composer("agy");
+        assert_eq!(ctrl.composer_text, "@agy ");
+
+        let before = ctrl.team.members.len();
+        assert!(before >= 2);
+        assert!(ctrl.remove_member("opencode"));
+        assert_eq!(ctrl.team.members.len(), before - 1);
+        ctrl.disconnect_member("codex");
+        assert_eq!(
+            ctrl.member_status.get("codex"),
+            Some(&MemberRuntimeStatus::Disconnected)
+        );
     }
 }

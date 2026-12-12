@@ -45,9 +45,9 @@ impl CopilotStatus {
         match self {
             Self::Off => "Copilot: Off",
             Self::Unavailable => "Copilot: N/A",
-            Self::Starting => "✦ Copilot...",
-            Self::Ready(_) => "✦ Copilot",
-            Self::Thinking => "✦ Thinking...",
+            Self::Starting => "Copilot...",
+            Self::Ready(_) => "Copilot",
+            Self::Thinking => "Thinking...",
             Self::NeedsAuth => "Copilot: Auth",
             Self::Error(_) => "Copilot: Err",
         }
@@ -437,7 +437,11 @@ impl CopilotClient {
             }
             None => {
                 let name = format!("untitled-{}.txt", buffer_id.0);
-                (format!("file:///tmp/vimrs-{name}"), format!("/tmp/vimrs-{name}"), name)
+                (
+                    format!("file:///tmp/vimrs-{name}"),
+                    format!("/tmp/vimrs-{name}"),
+                    name,
+                )
             }
         };
 
@@ -480,7 +484,10 @@ impl CopilotClient {
             .is_some_and(|p| Instant::now() >= p.ready_at);
         if ready {
             if let (Some(req), Some(tx)) = (self.pending.take(), self.cmd_tx.as_ref()) {
-                if matches!(self.status, CopilotStatus::Ready(_) | CopilotStatus::Thinking) {
+                if matches!(
+                    self.status,
+                    CopilotStatus::Ready(_) | CopilotStatus::Thinking
+                ) {
                     self.status = CopilotStatus::Thinking;
                     let _ = tx.send(ServerMsg::RequestCompletion(req));
                 }
@@ -954,5 +961,21 @@ mod tests {
             reconstructed.push_str(&chunk);
         }
         assert_eq!(reconstructed, full);
+    }
+
+    #[test]
+    fn badge_label_has_no_sparkle_glyph_prefix() {
+        for status in [
+            CopilotStatus::Off,
+            CopilotStatus::Unavailable,
+            CopilotStatus::Starting,
+            CopilotStatus::Ready(Some("dev".to_owned())),
+            CopilotStatus::Thinking,
+            CopilotStatus::NeedsAuth,
+            CopilotStatus::Error("err".to_owned()),
+        ] {
+            let label = status.badge_label();
+            assert!(!label.contains('✦'), "unexpected sparkle glyph in {label}");
+        }
     }
 }

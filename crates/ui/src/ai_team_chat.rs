@@ -2,24 +2,24 @@
 //! renderer, and bottom-anchored multiline composer with keyboard-navigable `@` / `/`
 //! autocomplete.
 
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use egui::{Color32, CornerRadius, Margin, Pos2, Rect, RichText, Stroke, Vec2};
 use vimrs_agents::{
     autocomplete_slash, PermissionDecision, SkillRegistry, SlashCompletionKind, TeamMember,
 };
 
-use crate::agents_panel::{
-    compute_mention_candidates, parse_hex_color32, AiTeamAction, AiTeamController, AiTeamTab,
-    MemberRuntimeStatus, MentionCandidate, TimelineKind,
-};
 use crate::agents_panel::ai_team_view::show_quick_start_card;
+use crate::agents_panel::{
+    compute_mention_candidates, parse_hex_color32, split_leading_mentions, AiTeamAction,
+    AiTeamController, AiTeamTab, ComposerTarget, MemberRuntimeStatus, MentionCandidate,
+    TimelineKind,
+};
 use crate::icons;
-use crate::markdown::{render_diff_block, render_markdown, DiffViewLine, MarkdownAction};
+use crate::markdown::{render_diff_block_with_id, render_markdown, DiffViewLine, MarkdownAction};
 use crate::ui_theme::{
-    card_frame, elevated_frame, icon_button, keycap_chip, pill_badge, removable_pill, status_dot,
-    with_alpha, AiPalette,
+    card_frame, contrasting_text_color, elevated_frame, icon_button, keycap_chip,
+    member_text_color, pill_badge, removable_pill, status_dot, with_alpha, AiPalette,
 };
 
 /// Single owned suggestion item shown in the `/` slash command & local skill autocomplete popover.
@@ -83,19 +83,31 @@ pub struct ComposerAutocompleteState {
 }
 
 /// Computes the active composer autocomplete popup (`/` commands/skills or `@` mentions).
+///
+/// Triggers `/` autocomplete both at the start of the composer (built-in commands + local
+/// skills) and immediately after leading `@mention` prefixes (e.g. `@codex /at-review`,
+/// filtering to local skills so targeted invocation is seamless).
 #[must_use]
 pub fn compute_composer_popup(
     composer_text: &str,
     members: &[&TeamMember],
     registry: &SkillRegistry,
 ) -> Option<ComposerPopupKind> {
-    // 1. Slash completion when input starts with `/` and user is still typing the command token.
-    let leading_ws = composer_text.len() - composer_text.trim_start().len();
-    let trimmed_start = &composer_text[leading_ws..];
-    if let Some(after_slash) = trimmed_start.strip_prefix('/') {
+    // 1. Slash completion at start of input OR after leading `@mention ` prefix(es).
+    let (mentions_prefix, remainder) = split_leading_mentions(composer_text);
+    let after_mentions = !mentions_prefix.trim().is_empty();
+    let (slash_offset, candidate_slice) = if after_mentions {
+        (mentions_prefix.len(), remainder)
+    } else {
+        let leading_ws = composer_text.len() - composer_text.trim_start().len();
+        (leading_ws, &composer_text[leading_ws..])
+    };
+
+    if let Some(after_slash) = candidate_slice.strip_prefix('/') {
         if !after_slash.chars().any(char::is_whitespace) {
             let matches: Vec<SlashPopupItem> = autocomplete_slash(after_slash, registry)
                 .into_iter()
+                .filter(|c| !after_mentions || c.kind == SlashCompletionKind::Skill)
                 .take(12)
                 .map(|c| SlashPopupItem {
                     command: c.command,
@@ -107,7 +119,7 @@ pub fn compute_composer_popup(
                 .collect();
             if !matches.is_empty() {
                 return Some(ComposerPopupKind::Slash {
-                    replace_start: leading_ws,
+                    replace_start: slash_offset,
                     items: matches,
                 });
             }
@@ -233,7 +245,7 @@ fn show_channel_and_presence_strip(
                 palette.pill_bg
             };
             let fg = if selected {
-                palette.accent_text
+                palette.accent_fg
             } else {
                 palette.text_secondary
             };
@@ -241,7 +253,8 @@ fn show_channel_and_presence_strip(
                 .add(
                     egui::Button::new(RichText::new(format!("#{ch}")).size(11.0).color(fg))
                         .fill(fill)
-                        .stroke(Stroke::new(1.0_f32,
+                        .stroke(Stroke::new(
+                            1.0_f32,
                             if selected {
                                 with_alpha(palette.accent, 120)
                             } else {
@@ -337,7 +350,7 @@ fn show_presence_only_strip(
                         RichText::new("Connect All")
                             .size(10.5)
                             .strong()
-                            .color(palette.accent_text),
+                            .color(palette.accent_fg),
                     )
                     .fill(palette.accent_soft)
                     .stroke(Stroke::new(1.0_f32, with_alpha(palette.accent, 110)))
@@ -347,6 +360,24 @@ fn show_presence_only_strip(
                 .clicked()
         {
             ctrl.connect_all_members(ctx);
+        }
+
+        let has_messages = ctrl
+            .timelines
+            .get(&ctrl.active_channel.to_lowercase())
+            .is_some_and(|d| !d.is_empty());
+        if has_messages
+            && ui
+                .add(
+                    egui::Button::new(RichText::new("Clear").size(10.5).color(palette.text_muted))
+                        .fill(palette.pill_bg)
+                        .stroke(Stroke::new(1.0_f32, palette.border))
+                        .corner_radius(CornerRadius::same(10)),
+                )
+                .on_hover_text("Clear messages in the active channel (/clear)")
+                .clicked()
+        {
+            ctrl.clear_active_channel();
         }
     });
 }
@@ -373,7 +404,10 @@ fn show_permission_banners(ctrl: &mut AiTeamController, ui: &mut egui::Ui, palet
 
     for (id, agent_name, tool_title, detail_preview) in cards_view {
         egui::Frame::NONE
-            .fill(with_alpha(palette.warning, if palette.is_light { 24 } else { 30 }))
+            .fill(with_alpha(
+                palette.warning,
+                if palette.is_light { 24 } else { 30 },
+            ))
             .stroke(Stroke::new(1.0_f32, with_alpha(palette.warning, 160)))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(8))
@@ -408,7 +442,10 @@ fn show_permission_banners(ctrl: &mut AiTeamController, ui: &mut egui::Ui, palet
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Allow").size(11.0).strong().color(Color32::WHITE),
+                                RichText::new("Allow")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(contrasting_text_color(palette.success)),
                             )
                             .fill(palette.success)
                             .corner_radius(CornerRadius::same(6)),
@@ -420,7 +457,10 @@ fn show_permission_banners(ctrl: &mut AiTeamController, ui: &mut egui::Ui, palet
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Deny").size(11.0).strong().color(Color32::WHITE),
+                                RichText::new("Deny")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(contrasting_text_color(palette.danger)),
                             )
                             .fill(palette.danger)
                             .corner_radius(CornerRadius::same(6)),
@@ -490,7 +530,7 @@ fn show_message_stream(
 
             let entry_count = ctrl.timelines.get(&ch_key).map_or(0, |d| d.len());
             let mut toggle_card_idx: Option<usize> = None;
-            let mut copied_notice = false;
+            let mut copied_notice: Option<&'static str> = None;
 
             for idx in 0..entry_count {
                 let entry_snapshot = ctrl
@@ -502,6 +542,7 @@ fn show_message_stream(
                     continue;
                 };
 
+                let resolved_color = entry.author_color.resolve(palette);
                 let is_user = entry.author_role == "ผู้ใช้"
                     || entry.author_role.eq_ignore_ascii_case("user")
                     || entry.author_label == "คุณ"
@@ -529,19 +570,19 @@ fn show_message_stream(
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
 
-                                    // Author header
-                                    ui.horizontal_wrapped(|ui| {
+                                    // Author header + right-aligned Copy message button
+                                    ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 5.0;
-                                        paint_avatar_badge(
-                                            ui,
-                                            &entry.author_label,
-                                            entry.author_color,
-                                        );
+                                        paint_avatar_badge(ui, &entry.author_label, resolved_color);
                                         ui.label(
                                             RichText::new(&entry.author_label)
                                                 .strong()
                                                 .size(12.0)
-                                                .color(palette.text_primary),
+                                                .color(if is_user {
+                                                    palette.accent_fg
+                                                } else {
+                                                    palette.text_primary
+                                                }),
                                         );
                                         if !entry.author_role.is_empty() && !is_user {
                                             pill_badge(
@@ -564,9 +605,27 @@ fn show_message_stream(
                                                 ui,
                                                 &format!("Round {r}"),
                                                 palette.accent_soft,
-                                                palette.accent_text,
+                                                palette.accent_fg,
                                             );
                                         }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if icon_button(
+                                                    ui,
+                                                    palette,
+                                                    false,
+                                                    "Copy message",
+                                                    icons::paint_copy_icon,
+                                                )
+                                                .clicked()
+                                                {
+                                                    ctx.copy_text(text.clone());
+                                                    copied_notice =
+                                                        Some("Copied message to clipboard");
+                                                }
+                                            },
+                                        );
                                     });
 
                                     ui.add_space(4.0);
@@ -577,7 +636,8 @@ fn show_message_stream(
                                         match md_act {
                                             MarkdownAction::Copy(code) => {
                                                 ctx.copy_text(code);
-                                                copied_notice = true;
+                                                copied_notice =
+                                                    Some("Copied code block to clipboard");
                                             }
                                             MarkdownAction::InsertCode(code) => {
                                                 action = Some(AiTeamAction::InsertCode(code));
@@ -590,10 +650,10 @@ fn show_message_stream(
                     TimelineKind::ToolCard(card) => {
                         let card_action = show_tool_diff_card(
                             ui,
+                            entry.id,
                             &entry.author_label,
-                            entry.author_color,
+                            resolved_color,
                             card,
-                            &ctrl.workspace_root,
                             palette,
                             || {
                                 toggle_card_idx = Some(idx);
@@ -607,16 +667,12 @@ fn show_message_stream(
                 ui.add_space(6.0);
             }
 
-            if copied_notice {
-                ctrl.set_status_notice("Copied code block to clipboard".to_string());
+            if let Some(notice) = copied_notice {
+                ctrl.set_status_notice(notice.to_string());
             }
 
             if let Some(idx) = toggle_card_idx {
-                if let Some(entry) = ctrl
-                    .timelines
-                    .get_mut(&ch_key)
-                    .and_then(|d| d.get_mut(idx))
-                {
+                if let Some(entry) = ctrl.timelines.get_mut(&ch_key).and_then(|d| d.get_mut(idx)) {
                     if let TimelineKind::ToolCard(card) = &mut entry.kind {
                         card.expanded = !card.expanded;
                     }
@@ -628,8 +684,10 @@ fn show_message_stream(
                 let agent_color = ctrl
                     .team
                     .find_member(agent_name)
-                    .map(|m| parse_hex_color32(&m.color))
-                    .unwrap_or(palette.accent);
+                    .and_then(|m| parse_hex_color32(&m.color))
+                    .map_or(palette.accent_fg, |c| {
+                        member_text_color(c, palette.is_light)
+                    });
                 egui::Frame::NONE
                     .fill(palette.card_bg)
                     .stroke(Stroke::new(1.0_f32, with_alpha(palette.accent, 140)))
@@ -645,7 +703,7 @@ fn show_message_stream(
                                     .size(12.0)
                                     .color(palette.text_primary),
                             );
-                            pill_badge(ui, "Streaming...", palette.accent_soft, palette.accent_text);
+                            pill_badge(ui, "Streaming...", palette.accent_soft, palette.accent_fg);
                         });
                         ui.add_space(4.0);
                         if let Some(md_act) =
@@ -692,7 +750,8 @@ fn show_system_pill(ui: &mut egui::Ui, author: &str, text: &str, palette: &AiPal
         } else {
             palette.pill_bg
         })
-        .stroke(Stroke::new(1.0_f32,
+        .stroke(Stroke::new(
+            1.0_f32,
             if is_skill {
                 with_alpha(palette.accent, 90)
             } else {
@@ -706,34 +765,29 @@ fn show_system_pill(ui: &mut egui::Ui, author: &str, text: &str, palette: &AiPal
             ui.horizontal_wrapped(|ui| {
                 let (ic_rect, _) = ui.allocate_exact_size(Vec2::splat(13.0), egui::Sense::hover());
                 if is_skill {
-                    icons::paint_skill_icon(ui.painter(), ic_rect, palette.accent);
+                    icons::paint_skill_icon(ui.painter(), ic_rect, palette.accent_fg);
                 } else {
                     icons::paint_shield_icon(ui.painter(), ic_rect, palette.text_muted);
                 }
-                ui.label(
-                    RichText::new(text)
-                        .size(11.0)
-                        .color(if is_skill {
-                            palette.accent_text
-                        } else {
-                            palette.text_secondary
-                        }),
-                );
+                ui.label(RichText::new(text).size(11.0).color(if is_skill {
+                    palette.accent_fg
+                } else {
+                    palette.text_secondary
+                }));
             });
         });
 }
 
 fn show_tool_diff_card(
     ui: &mut egui::Ui,
+    entry_id: u64,
     agent_label: &str,
     agent_color: Color32,
     card: &crate::agents_panel::ToolDiffCard,
-    workspace_root: &Path,
     palette: &AiPalette,
     mut on_toggle: impl FnMut(),
 ) -> Option<AiTeamAction> {
     let mut action: Option<AiTeamAction> = None;
-    let detected_file = extract_file_path_from_title(&card.title, workspace_root);
 
     card_frame(palette).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -783,18 +837,13 @@ fn show_tool_diff_card(
             } else {
                 palette.warning
             };
-            pill_badge(
-                ui,
-                &card.status,
-                with_alpha(status_color, 30),
-                status_color,
-            );
+            pill_badge(ui, &card.status, with_alpha(status_color, 30), status_color);
 
-            if let Some(path) = detected_file {
+            if let Some(path) = card.resolved_path.as_ref() {
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new("Open").size(10.5).color(palette.accent_text),
+                            RichText::new("Open").size(10.5).color(palette.accent_fg),
                         )
                         .fill(palette.accent_soft)
                         .stroke(Stroke::NONE)
@@ -803,7 +852,7 @@ fn show_tool_diff_card(
                     .on_hover_text(path.display().to_string())
                     .clicked()
                 {
-                    action = Some(AiTeamAction::OpenFile(path));
+                    action = Some(AiTeamAction::OpenFile(path.clone()));
                 }
             }
         });
@@ -815,7 +864,7 @@ fn show_tool_diff_card(
                 .iter()
                 .map(|l| DiffViewLine::parse_unified(l))
                 .collect();
-            render_diff_block(ui, palette, &diff_lines);
+            render_diff_block_with_id(ui, ("tool_diff", entry_id, &card.id), palette, &diff_lines);
         }
     });
 
@@ -834,10 +883,7 @@ fn show_bottom_composer(
     // Compute active `@` / `/` popup candidates
     let popup = {
         let members = ctrl.team.members_in_channel(&ctrl.active_channel);
-        let dismissed = ctrl
-            .composer_autocomplete
-            .dismissed_text
-            .as_deref()
+        let dismissed = ctrl.composer_autocomplete.dismissed_text.as_deref()
             == Some(ctrl.composer_text.as_str());
         if dismissed {
             None
@@ -879,7 +925,11 @@ fn show_bottom_composer(
                     ctrl.composer_autocomplete.dismissed_text = Some(ctrl.composer_text.clone());
                 }
             }
-        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+        } else if ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                || i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)
+                || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+        }) {
             should_submit = true;
         }
     }
@@ -895,7 +945,9 @@ fn show_bottom_composer(
     // 1. Autocomplete popover rendered cleanly above the composer
     if let Some(ref p) = popup {
         if accept_popup_idx.is_none() {
-            if let Some(clicked_idx) = show_autocomplete_popover(ui, p, ctrl.composer_autocomplete.selected_idx, palette) {
+            if let Some(clicked_idx) =
+                show_autocomplete_popover(ui, p, ctrl.composer_autocomplete.selected_idx, palette)
+            {
                 if apply_popup_selection(&mut ctrl.composer_text, p, clicked_idx) {
                     ctrl.composer_autocomplete.selected_idx = 0;
                     ctrl.composer_autocomplete.dismissed_text = None;
@@ -974,13 +1026,82 @@ fn show_bottom_composer(
             ui.add_space(4.0);
 
             // Inline composer toolbar
+            let mut target_pill_rect: Option<Rect> = None;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
+
+                // Quick target-agent pill (`Auto` / `All` / `@<agent>`)
+                let (target_label, target_is_explicit) = match &ctrl.composer_target {
+                    ComposerTarget::Auto => ("To: Auto".to_string(), false),
+                    ComposerTarget::All => ("To: All".to_string(), true),
+                    ComposerTarget::Agent(name) => (format!("To: @{name}"), true),
+                };
+                let target_fg = if target_is_explicit || ctrl.target_menu_open {
+                    palette.accent_fg
+                } else {
+                    palette.text_secondary
+                };
+                let target_galley = ui.painter().layout_no_wrap(
+                    target_label,
+                    egui::FontId::proportional(11.0),
+                    target_fg,
+                );
+                let pill_size = Vec2::new(target_galley.size().x + 22.0, 22.0);
+                let (t_rect, t_resp) = ui.allocate_exact_size(pill_size, egui::Sense::click());
+                if ui.is_rect_visible(t_rect) {
+                    let painter = ui.painter();
+                    let fill = if target_is_explicit || ctrl.target_menu_open {
+                        palette.accent_soft
+                    } else if t_resp.hovered() {
+                        palette.hover_bg
+                    } else {
+                        palette.pill_bg
+                    };
+                    let stroke_col = if target_is_explicit || ctrl.target_menu_open {
+                        with_alpha(palette.accent, 130)
+                    } else {
+                        palette.border
+                    };
+                    painter.rect_filled(t_rect, CornerRadius::same(6), fill);
+                    painter.rect_stroke(
+                        t_rect,
+                        CornerRadius::same(6),
+                        Stroke::new(1.0_f32, stroke_col),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.galley(
+                        Pos2::new(
+                            t_rect.min.x + 7.0,
+                            t_rect.center().y - target_galley.size().y * 0.5,
+                        ),
+                        target_galley,
+                        target_fg,
+                    );
+                    icons::paint_chevron_icon(
+                        painter,
+                        Pos2::new(t_rect.max.x - 8.5, t_rect.center().y),
+                        true,
+                        target_fg,
+                    );
+                }
+                if t_resp.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                target_pill_rect = Some(t_rect);
+                if t_resp
+                    .on_hover_text("Pick default target agent (Auto / All / @agent)")
+                    .clicked()
+                {
+                    ctrl.target_menu_open = !ctrl.target_menu_open;
+                }
 
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new("@").strong().size(11.5).color(palette.text_secondary),
+                            RichText::new("@")
+                                .strong()
+                                .size(11.5)
+                                .color(palette.text_secondary),
                         )
                         .fill(palette.pill_bg)
                         .stroke(Stroke::new(1.0_f32, palette.border))
@@ -1011,8 +1132,13 @@ fn show_bottom_composer(
                     .on_hover_text("Invoke a local SKILL.md skill or slash command")
                     .clicked()
                 {
-                    if ctrl.composer_text.trim().is_empty() {
-                        ctrl.composer_text = "/".to_string();
+                    let (mentions_prefix, rem) = split_leading_mentions(&ctrl.composer_text);
+                    if rem.trim().is_empty() {
+                        if mentions_prefix.trim().is_empty() {
+                            ctrl.composer_text = "/".to_string();
+                        } else {
+                            ctrl.composer_text = format!("{} /", mentions_prefix.trim_end());
+                        }
                         ctrl.composer_autocomplete.dismissed_text = None;
                         ctrl.focus_composer_next_frame = true;
                     } else {
@@ -1023,25 +1149,27 @@ fn show_bottom_composer(
                 keycap_chip(ui, "Shift+Enter", palette);
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let can_send = !ctrl.composer_text.trim().is_empty();
+                    let can_send = !ctrl.composer_text.trim().is_empty() && !ctrl.is_running;
                     let send_fill = if can_send {
                         palette.accent
                     } else {
                         palette.pill_bg
                     };
                     let send_fg = if can_send {
-                        Color32::WHITE
+                        palette.accent_text
                     } else {
                         palette.text_muted
                     };
                     let send_btn = ui
                         .add_enabled(
                             can_send,
-                            egui::Button::new(RichText::new("Send").strong().size(11.5).color(send_fg))
-                                .fill(send_fill)
-                                .corner_radius(CornerRadius::same(7)),
+                            egui::Button::new(
+                                RichText::new("Send").strong().size(11.5).color(send_fg),
+                            )
+                            .fill(send_fill)
+                            .corner_radius(CornerRadius::same(7)),
                         )
-                        .on_hover_text("Send message (Enter)");
+                        .on_hover_text("Send message (Enter / Ctrl+Enter)");
                     if send_btn.clicked() {
                         should_submit = true;
                     }
@@ -1060,6 +1188,12 @@ fn show_bottom_composer(
                     }
                 });
             });
+
+            if ctrl.target_menu_open {
+                if let Some(anchor_rect) = target_pill_rect {
+                    show_target_agent_popover(ctrl, ctx, anchor_rect, palette);
+                }
+            }
         });
 
     if should_submit {
@@ -1133,7 +1267,7 @@ fn show_autocomplete_popover(
                                             .strong()
                                             .size(11.5)
                                             .color(if is_sel {
-                                                palette.accent_text
+                                                palette.accent_fg
                                             } else {
                                                 palette.text_primary
                                             }),
@@ -1159,7 +1293,8 @@ fn show_autocomplete_popover(
                                     );
                                 });
                                 if !item.description.is_empty() {
-                                    let short_desc: String = item.description.chars().take(90).collect();
+                                    let short_desc: String =
+                                        item.description.chars().take(90).collect();
                                     ui.label(
                                         RichText::new(short_desc)
                                             .size(10.5)
@@ -1189,13 +1324,13 @@ fn show_autocomplete_popover(
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    status_dot(ui, item.color, false);
+                                    status_dot(ui, item.color.resolve(palette), false);
                                     ui.label(
                                         RichText::new(format!("@{}", item.insert_token))
                                             .strong()
                                             .size(11.5)
                                             .color(if is_sel {
-                                                palette.accent_text
+                                                palette.accent_fg
                                             } else {
                                                 palette.text_primary
                                             }),
@@ -1228,7 +1363,11 @@ fn paint_avatar_badge(ui: &mut egui::Ui, name: &str, color: Color32) {
     }
     let painter = ui.painter();
     painter.circle_filled(rect.center(), 9.0, with_alpha(color, 44));
-    painter.circle_stroke(rect.center(), 8.5, Stroke::new(1.0_f32, with_alpha(color, 170)));
+    painter.circle_stroke(
+        rect.center(),
+        8.5,
+        Stroke::new(1.0_f32, with_alpha(color, 170)),
+    );
     let initial: String = name
         .chars()
         .next()
@@ -1243,6 +1382,121 @@ fn paint_avatar_badge(ui: &mut egui::Ui, name: &str, color: Color32) {
     );
 }
 
+fn show_target_agent_popover(
+    ctrl: &mut AiTeamController,
+    ctx: &egui::Context,
+    anchor: Rect,
+    palette: &AiPalette,
+) {
+    let members: Vec<(String, String)> = ctrl
+        .team
+        .members_in_channel(&ctrl.active_channel)
+        .into_iter()
+        .map(|m| (m.name.clone(), m.role.clone()))
+        .collect();
+    let est_h = (members.len() as f32 + 2.0) * 26.0 + 28.0;
+    let screen = ctx.screen_rect();
+    let pos = Pos2::new(
+        anchor.min.x.clamp(
+            screen.min.x + 8.0,
+            (screen.max.x - 210.0).max(screen.min.x + 8.0),
+        ),
+        (anchor.min.y - est_h - 6.0).max(screen.min.y + 8.0),
+    );
+    let mut chosen: Option<ComposerTarget> = None;
+
+    let area_resp = egui::Area::new(egui::Id::new("ai_team_composer_target_popover"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            elevated_frame(palette).show(ui, |ui| {
+                ui.set_min_width(196.0);
+                ui.label(
+                    RichText::new("TARGET AGENT")
+                        .size(10.0)
+                        .strong()
+                        .color(palette.text_muted),
+                );
+                ui.add_space(3.0);
+
+                if target_row(
+                    ui,
+                    "Auto (Mode default)",
+                    ctrl.composer_target == ComposerTarget::Auto,
+                    palette,
+                ) {
+                    chosen = Some(ComposerTarget::Auto);
+                }
+                if target_row(
+                    ui,
+                    "All (@all)",
+                    ctrl.composer_target == ComposerTarget::All,
+                    palette,
+                ) {
+                    chosen = Some(ComposerTarget::All);
+                }
+                for (name, role) in &members {
+                    let selected = matches!(&ctrl.composer_target, ComposerTarget::Agent(cur) if cur.eq_ignore_ascii_case(name));
+                    let label = format!("@{name} · {role}");
+                    if target_row(ui, &label, selected, palette) {
+                        chosen = Some(ComposerTarget::Agent(name.clone()));
+                    }
+                }
+            });
+        });
+
+    if let Some(next) = chosen {
+        ctrl.composer_target = next;
+        ctrl.target_menu_open = false;
+        ctrl.focus_composer_next_frame = true;
+        return;
+    }
+
+    let clicked_outside = ctx.input(|i| {
+        if i.pointer.primary_pressed() {
+            if let Some(p) = i.pointer.interact_pos() {
+                return !area_resp.response.rect.contains(p) && !anchor.contains(p);
+            }
+        }
+        false
+    });
+    if clicked_outside {
+        ctrl.target_menu_open = false;
+    }
+}
+
+fn target_row(ui: &mut egui::Ui, label: &str, selected: bool, palette: &AiPalette) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(190.0, 24.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if selected {
+            painter.rect_filled(rect, CornerRadius::same(6), palette.pill_active_bg);
+            let ck = Rect::from_center_size(
+                Pos2::new(rect.min.x + 11.0, rect.center().y),
+                Vec2::splat(11.0),
+            );
+            icons::paint_check_icon(painter, ck, palette.accent_fg);
+        } else if resp.hovered() {
+            painter.rect_filled(rect, CornerRadius::same(6), palette.hover_bg);
+        }
+        painter.text(
+            Pos2::new(rect.min.x + 22.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(11.5),
+            if selected {
+                palette.accent_fg
+            } else {
+                palette.text_primary
+            },
+        );
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
 fn format_context_pill(ctx: &vimrs_agents::CodeContext) -> String {
     let file_name = ctx
         .file_path
@@ -1254,21 +1508,4 @@ fn format_context_pill(ctx: &vimrs_agents::CodeContext) -> String {
         Some((start, end)) => format!("{file_name}:{}-{}", start + 1, end + 1),
         None => format!("{file_name}:L{}", ctx.cursor_line + 1),
     }
-}
-
-fn extract_file_path_from_title(title: &str, workspace_root: &Path) -> Option<PathBuf> {
-    for token in title.split_whitespace() {
-        let cleaned = token.trim_matches(|c| matches!(c, '`' | '\'' | '"' | '(' | ')' | ',' | ':'));
-        if cleaned.contains('/') || cleaned.contains('.') {
-            let candidate = if Path::new(cleaned).is_absolute() {
-                PathBuf::from(cleaned)
-            } else {
-                workspace_root.join(cleaned)
-            };
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
 }
