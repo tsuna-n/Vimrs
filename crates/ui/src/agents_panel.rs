@@ -1332,7 +1332,27 @@ impl AiTeamController {
         self.reload_skills();
     }
 
+    /// Returns `true` when the chat composer's `@` or `/` autocomplete popover is currently open
+    /// and not dismissed for the current `composer_text`.
+    #[must_use]
+    pub fn has_active_composer_autocomplete(&self) -> bool {
+        if !self.workspace_open || self.active_tab != AiTeamTab::Chat {
+            return false;
+        }
+        if self.composer_autocomplete.dismissed_text.as_deref() == Some(self.composer_text.as_str())
+        {
+            return false;
+        }
+        let members = self.team.members_in_channel(&self.active_channel);
+        ai_team_chat::compute_composer_popup(&self.composer_text, &members, &self.skills)
+            .is_some_and(|p| !p.is_empty())
+    }
+
     /// Dismisses the topmost active AI Team UI layer on `Escape`.
+    ///
+    /// Dismisses an active `@`/`/` composer autocomplete popover *before* unfocusing the drawer so
+    /// pressing `Esc` in autocomplete keeps keyboard focus safely inside the AI Team composer
+    /// (preventing follow-up `Ctrl+A` / `BackSpace` from leaking into the editor buffer).
     ///
     /// Returns `true` if a layer was dismissed.
     pub fn dismiss_top_layer(&mut self) -> bool {
@@ -1352,6 +1372,11 @@ impl AiTeamController {
         if self.menu_open {
             self.menu_open = false;
             self.header_menu_anchor = None;
+            return true;
+        }
+        if self.has_active_composer_autocomplete() {
+            self.composer_autocomplete.dismissed_text = Some(self.composer_text.clone());
+            self.focus_composer_next_frame = true;
             return true;
         }
         if self.workspace_open && !self.docked {
@@ -3835,5 +3860,42 @@ mod tests {
             ctrl.member_status.get("codex"),
             Some(&MemberRuntimeStatus::Disconnected)
         );
+    }
+
+    #[test]
+    fn esc_dismisses_composer_autocomplete_before_unfocusing_drawer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skill_dir = dir.path().join(".agents/skills/at-commit");
+        std::fs::create_dir_all(&skill_dir).expect("mkdir skill");
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: at-commit\ndescription: Generate commit message\n---\nDraft commit.\n",
+        )
+        .expect("write skill");
+
+        let mut ctrl = AiTeamController::new(dir.path().to_path_buf());
+        ctrl.load_team(build_default_starter_team());
+        ctrl.workspace_open = true;
+        ctrl.docked = true;
+        ctrl.active_tab = AiTeamTab::Chat;
+        ctrl.drawer_focused = true;
+        ctrl.composer_text = "/at-".to_string();
+
+        assert!(ctrl.has_active_composer_autocomplete());
+
+        // First Esc closes ONLY the slash autocomplete popover and keeps drawer/composer focused.
+        assert!(ctrl.dismiss_top_layer());
+        assert!(!ctrl.has_active_composer_autocomplete());
+        assert!(ctrl.drawer_focused);
+        assert!(ctrl.focus_composer_next_frame);
+        assert!(ctrl.captures_keyboard());
+
+        // Second Esc unfocuses the docked drawer cleanly.
+        assert!(ctrl.dismiss_top_layer());
+        assert!(!ctrl.drawer_focused);
+        assert!(!ctrl.captures_keyboard());
+
+        // Third Esc is a no-op.
+        assert!(!ctrl.dismiss_top_layer());
     }
 }

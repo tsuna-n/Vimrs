@@ -649,8 +649,10 @@ pub(crate) fn show_quick_start_card(
     ui: &mut egui::Ui,
     palette: &AiPalette,
 ) {
+    let card_inner_w = (ui.available_width() - 24.0).max(160.0);
     card_frame(palette).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+        ui.set_width(card_inner_w);
+        ui.set_max_width(card_inner_w);
 
         // Hero header
         ui.horizontal(|ui| {
@@ -664,12 +666,15 @@ pub(crate) fn show_quick_start_card(
             );
         });
         ui.add_space(3.0);
-        ui.label(
-            RichText::new(
-                "Pick a 1-click preset built from your locally installed CLIs, or start typing below to auto-connect.",
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Pick a 1-click preset built from your locally installed CLIs, or start typing below to auto-connect.",
+                )
+                .size(11.5)
+                .color(palette.text_secondary),
             )
-            .size(11.5)
-            .color(palette.text_secondary),
+            .wrap(),
         );
 
         ui.add_space(8.0);
@@ -751,13 +756,15 @@ pub(crate) fn show_quick_start_card(
                 palette.border
             };
 
+            let preset_inner_w = (card_inner_w - 18.0).max(140.0);
             let resp = egui::Frame::NONE
                 .fill(frame_fill)
                 .stroke(Stroke::new(1.0_f32, frame_border))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(9, 7))
                 .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                    ui.set_width(preset_inner_w);
+                    ui.set_max_width(preset_inner_w);
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(preset.title())
@@ -774,10 +781,13 @@ pub(crate) fn show_quick_start_card(
                             );
                         });
                     });
-                    ui.label(
-                        RichText::new(preset.subtitle())
-                            .size(11.0)
-                            .color(palette.text_secondary),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(preset.subtitle())
+                                .size(11.0)
+                                .color(palette.text_secondary),
+                        )
+                        .wrap(),
                     );
                 })
                 .response

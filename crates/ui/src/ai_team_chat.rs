@@ -20,7 +20,8 @@ use crate::icons;
 use crate::markdown::{render_diff_block_with_id, render_markdown, DiffViewLine, MarkdownAction};
 use crate::ui_theme::{
     card_frame, contrasting_text_color, elevated_frame, icon_button, keycap_chip,
-    member_text_color, pill_badge, removable_pill, status_dot, with_alpha, AiPalette,
+    member_text_color, pill_badge, removable_pill, status_dot, truncate_text_to_width, with_alpha,
+    AiPalette,
 };
 
 /// Single owned suggestion item shown in the `/` slash command & local skill autocomplete popover.
@@ -500,7 +501,9 @@ fn show_message_stream(
         .stick_to_bottom(true)
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            let stream_w = ui.available_width();
+            ui.set_width(stream_w);
+            ui.set_max_width(stream_w);
 
             if is_empty_timeline && active_streams.is_empty() && !ctrl.is_running {
                 show_quick_start_card(ctrl, ctx, ui, palette);
@@ -752,7 +755,9 @@ fn show_system_pill(ui: &mut egui::Ui, author: &str, text: &str, palette: &AiPal
         .corner_radius(CornerRadius::same(7))
         .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            let stream_w = ui.available_width();
+            ui.set_width(stream_w);
+            ui.set_max_width(stream_w);
             ui.horizontal_wrapped(|ui| {
                 let (ic_rect, _) = ui.allocate_exact_size(Vec2::splat(13.0), egui::Sense::hover());
                 if is_skill {
@@ -981,7 +986,9 @@ fn show_bottom_composer(
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            let stream_w = ui.available_width();
+            ui.set_width(stream_w);
+            ui.set_max_width(stream_w);
 
             let hint = match ctrl.team.mode {
                 vimrs_agents::TeamMode::Chat => {
@@ -1137,7 +1144,11 @@ fn show_bottom_composer(
                     }
                 }
 
-                keycap_chip(ui, "Shift+Enter", palette);
+                // Hide the shortcut hint chip on narrow drawer widths so `Send` never clips off
+                // the right edge.
+                if ui.available_width() >= 155.0 {
+                    keycap_chip(ui, "Shift+Enter", palette);
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let can_send = !ctrl.composer_text.trim().is_empty() && !ctrl.is_running;
@@ -1234,8 +1245,22 @@ fn show_autocomplete_popover(
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(6, 4))
                             .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
+                                let row_w = ui.available_width();
+                                ui.set_width(row_w);
+                                ui.set_max_width(row_w);
+                                let source_w = ui
+                                    .painter()
+                                    .layout_no_wrap(
+                                        item.source_label.clone(),
+                                        egui::FontId::proportional(11.0),
+                                        palette.text_muted,
+                                    )
+                                    .size()
+                                    .x
+                                    + 14.0
+                                    + 10.0;
                                 ui.horizontal(|ui| {
+                                    let row_right = ui.cursor().min.x + row_w;
                                     let (ic_rect, _) = ui.allocate_exact_size(
                                         Vec2::splat(12.0),
                                         egui::Sense::hover(),
@@ -1244,7 +1269,7 @@ fn show_autocomplete_popover(
                                         icons::paint_skill_icon(
                                             ui.painter(),
                                             ic_rect,
-                                            palette.accent,
+                                            palette.accent_fg,
                                         );
                                     } else {
                                         icons::paint_sparkle_icon(
@@ -1264,12 +1289,24 @@ fn show_autocomplete_popover(
                                             }),
                                     );
                                     if let Some(hint) = &item.argument_hint {
-                                        ui.label(
-                                            RichText::new(hint)
-                                                .monospace()
-                                                .size(10.0)
-                                                .color(palette.text_muted),
-                                        );
+                                        let rem_w =
+                                            (row_right - ui.cursor().min.x - source_w - 6.0)
+                                                .max(0.0);
+                                        if rem_w >= 26.0 {
+                                            let hint_font = egui::FontId::monospace(10.0);
+                                            let truncated = truncate_text_to_width(
+                                                ui.painter(),
+                                                hint,
+                                                &hint_font,
+                                                rem_w,
+                                            );
+                                            ui.label(
+                                                RichText::new(truncated)
+                                                    .monospace()
+                                                    .size(10.0)
+                                                    .color(palette.text_muted),
+                                            );
+                                        }
                                     }
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -1286,10 +1323,13 @@ fn show_autocomplete_popover(
                                 if !item.description.is_empty() {
                                     let short_desc: String =
                                         item.description.chars().take(90).collect();
-                                    ui.label(
-                                        RichText::new(short_desc)
-                                            .size(10.5)
-                                            .color(palette.text_secondary),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(short_desc)
+                                                .size(10.5)
+                                                .color(palette.text_secondary),
+                                        )
+                                        .wrap(),
                                     );
                                 }
                             })

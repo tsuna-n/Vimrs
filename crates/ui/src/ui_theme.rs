@@ -113,9 +113,6 @@ impl AiPalette {
 
         let text_primary = fg;
         let text_secondary = blend_color(status_fg, fg, 0.35);
-        let text_muted = ensure_muted_contrast(gutter_fg, surface_bg, is_light);
-
-        let accent_soft = with_alpha(accent, if is_light { 0x22 } else { 0x30 });
         let accent_text = contrasting_text_color(accent);
 
         let success = if is_light {
@@ -141,10 +138,13 @@ impl AiPalette {
             blend_color(code_bg, Color32::WHITE, 0.055)
         };
 
+        // Opaque surface tints via `blend_color` avoid `egui 0.31` `from_rgba_unmultiplied`
+        // sRGB gamma-lift in `egui_glow` (which turned dark translucent fills muddy gray or
+        // overly bright blue-on-blue).
         let diff_add_bg = if is_light {
-            Color32::from_rgba_unmultiplied(0x16, 0xA3, 0x4A, 0x1E)
+            blend_color(card_bg, Color32::from_rgb(0x16, 0xA3, 0x4A), 0.11)
         } else {
-            Color32::from_rgba_unmultiplied(0x22, 0xC5, 0x5E, 0x22)
+            blend_color(code_bg, Color32::from_rgb(0x22, 0xC5, 0x5E), 0.14)
         };
         let diff_add_fg = if is_light {
             Color32::from_rgb(0x14, 0x6C, 0x33)
@@ -152,9 +152,9 @@ impl AiPalette {
             Color32::from_rgb(0x6E, 0xE7, 0x9B)
         };
         let diff_del_bg = if is_light {
-            Color32::from_rgba_unmultiplied(0xDC, 0x26, 0x26, 0x1A)
+            blend_color(card_bg, Color32::from_rgb(0xDC, 0x26, 0x26), 0.10)
         } else {
-            Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 0x24)
+            blend_color(code_bg, Color32::from_rgb(0xEF, 0x44, 0x44), 0.15)
         };
         let diff_del_fg = if is_light {
             Color32::from_rgb(0xB9, 0x1C, 0x1C)
@@ -163,31 +163,38 @@ impl AiPalette {
         };
 
         let pill_bg = if is_light {
-            Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x0A)
+            blend_color(surface_bg, Color32::BLACK, 0.055)
         } else {
-            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 0x0E)
+            blend_color(surface_bg, Color32::WHITE, 0.075)
         };
-        let pill_active_bg = with_alpha(accent, if is_light { 0x24 } else { 0x36 });
-        let accent_fg = ensure_accent_fg_contrast(
-            accent,
-            &[
-                surface_bg,
-                card_bg,
-                elevated_bg,
-                composite_over(accent_soft, surface_bg),
-                composite_over(accent_soft, card_bg),
-                composite_over(accent_soft, elevated_bg),
-                composite_over(pill_active_bg, surface_bg),
-                composite_over(pill_active_bg, elevated_bg),
-            ],
-            is_light,
-            text_primary,
-        );
         let hover_bg = if is_light {
-            Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x12)
+            blend_color(surface_bg, Color32::BLACK, 0.10)
         } else {
-            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 0x16)
+            blend_color(surface_bg, Color32::WHITE, 0.12)
         };
+        let accent_soft = if is_light {
+            blend_color(card_bg, accent, 0.12)
+        } else {
+            blend_color(surface_bg, accent, 0.16)
+        };
+        let pill_active_bg = if is_light {
+            blend_color(card_bg, accent, 0.17)
+        } else {
+            blend_color(surface_bg, accent, 0.22)
+        };
+        let interactive_surfaces = [
+            surface_bg,
+            card_bg,
+            elevated_bg,
+            pill_bg,
+            accent_soft,
+            pill_active_bg,
+            hover_bg,
+        ];
+        let text_muted =
+            ensure_muted_contrast(gutter_fg, &interactive_surfaces, is_light, text_secondary);
+        let accent_fg =
+            ensure_accent_fg_contrast(accent, &interactive_surfaces, is_light, text_primary);
         let shadow_color = if is_light {
             Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x26)
         } else {
@@ -377,18 +384,24 @@ pub fn removable_pill(
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
-        let bg = with_alpha(
+        let base = if palette.is_light {
+            palette.card_bg
+        } else {
+            palette.surface_bg
+        };
+        let bg = blend_color(
+            base,
             accent,
             if hovered {
                 if palette.is_light {
-                    0x32
+                    0.18
                 } else {
-                    0x46
+                    0.24
                 }
             } else if palette.is_light {
-                0x1E
+                0.12
             } else {
-                0x2B
+                0.16
             },
         );
         let painter = ui.painter();
@@ -398,7 +411,7 @@ pub fn removable_pill(
             CornerRadius::same(10),
             Stroke::new(
                 1.0_f32,
-                with_alpha(accent, if hovered { 0xAA } else { 0x66 }),
+                blend_color(base, accent, if hovered { 0.55 } else { 0.35 }),
             ),
             StrokeKind::Inside,
         );
@@ -678,6 +691,53 @@ pub fn wcag_contrast_ratio(fg: Color32, bg: Color32) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+/// Truncates `text` cleanly on UTF-8 character boundaries with a trailing ellipsis (`…`) so its
+/// rendered single-line width in `font` stays within `max_width` logical points.
+#[must_use]
+pub fn truncate_text_to_width(
+    painter: &egui::Painter,
+    text: &str,
+    font: &FontId,
+    max_width: f32,
+) -> String {
+    if max_width <= 0.0 || text.is_empty() {
+        return String::new();
+    }
+    let full = painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE);
+    if full.size().x <= max_width {
+        return text.to_owned();
+    }
+    let ellipsis_w = painter
+        .layout_no_wrap(String::from("…"), font.clone(), Color32::WHITE)
+        .size()
+        .x;
+    if max_width <= ellipsis_w {
+        return String::from("…");
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0_usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push('…');
+        let w = painter
+            .layout_no_wrap(candidate, font.clone(), Color32::WHITE)
+            .size()
+            .x;
+        if w <= max_width {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut out: String = chars[..lo].iter().collect();
+    let trimmed = out.trim_end().len();
+    out.truncate(trimmed);
+    out.push('…');
+    out
+}
+
 /// Alpha-composites translucent `fg` over opaque `bg`.
 #[must_use]
 pub fn composite_over(fg: Color32, bg: Color32) -> Color32 {
@@ -726,15 +786,28 @@ fn perceived_luminance(c: Color32) -> f32 {
     0.299 * f32::from(c.r()) + 0.587 * f32::from(c.g()) + 0.114 * f32::from(c.b())
 }
 
-fn ensure_muted_contrast(muted: Color32, surface: Color32, is_light: bool) -> Color32 {
-    let diff = (perceived_luminance(muted) - perceived_luminance(surface)).abs();
-    if diff >= 58.0 {
-        muted
-    } else if is_light {
-        blend_color(muted, Color32::from_rgb(0x3A, 0x3A, 0x42), 0.45)
+fn ensure_muted_contrast(
+    muted: Color32,
+    backgrounds: &[Color32],
+    is_light: bool,
+    fallback: Color32,
+) -> Color32 {
+    let target = if is_light {
+        Color32::from_rgb(0x1C, 0x1C, 0x1E)
     } else {
-        blend_color(muted, Color32::from_rgb(0xA8, 0xAE, 0xBC), 0.40)
+        Color32::from_rgb(0xD4, 0xD8, 0xE2)
+    };
+    for step in 0..=24_u8 {
+        let t = f32::from(step) / 24.0;
+        let candidate = blend_color(muted, target, t);
+        if backgrounds
+            .iter()
+            .all(|&bg| wcag_contrast_ratio(candidate, bg) >= 4.5)
+        {
+            return candidate;
+        }
     }
+    fallback
 }
 
 #[cfg(test)]
@@ -811,30 +884,55 @@ mod tests {
             Theme::classic_dark(),
         ] {
             let p = AiPalette::from_theme(&theme);
-            let soft_on_card = composite_over(p.accent_soft, p.card_bg);
-            let soft_on_surface = composite_over(p.accent_soft, p.surface_bg);
-            let active_on_elevated = composite_over(p.pill_active_bg, p.elevated_bg);
 
-            assert!(
-                wcag_contrast_ratio(p.accent_fg, soft_on_card) >= 4.5,
-                "{}: accent_fg on accent_soft/card_bg below 4.5:1",
-                theme.name
-            );
-            assert!(
-                wcag_contrast_ratio(p.accent_fg, soft_on_surface) >= 4.5,
-                "{}: accent_fg on accent_soft/surface_bg below 4.5:1",
-                theme.name
-            );
-            assert!(
-                wcag_contrast_ratio(p.accent_fg, active_on_elevated) >= 4.5,
-                "{}: accent_fg on pill_active_bg/elevated_bg below 4.5:1",
-                theme.name
-            );
-            assert!(
-                wcag_contrast_ratio(p.accent_fg, p.elevated_bg) >= 4.5,
-                "{}: accent_fg on elevated_bg below 4.5:1",
-                theme.name
-            );
+            // Interactive pill & diff fills MUST be fully opaque (`a() == 255`) to avoid
+            // `egui 0.31` `from_rgba_unmultiplied` gamma-lift in `egui_glow`.
+            for (name, bg) in [
+                ("pill_bg", p.pill_bg),
+                ("pill_active_bg", p.pill_active_bg),
+                ("accent_soft", p.accent_soft),
+                ("hover_bg", p.hover_bg),
+                ("diff_add_bg", p.diff_add_bg),
+                ("diff_del_bg", p.diff_del_bg),
+            ] {
+                assert_eq!(
+                    bg.a(),
+                    255,
+                    "{}: {name} must be opaque (a == 255)",
+                    theme.name
+                );
+            }
+
+            // `text_primary`, `text_muted`, and `accent_fg` must all meet WCAG AA (>= 4.5:1)
+            // across every interactive pill/surface background in both light and dark themes.
+            for (bg_name, bg) in [
+                ("surface_bg", p.surface_bg),
+                ("card_bg", p.card_bg),
+                ("elevated_bg", p.elevated_bg),
+                ("pill_bg", p.pill_bg),
+                ("pill_active_bg", p.pill_active_bg),
+                ("accent_soft", p.accent_soft),
+                ("hover_bg", p.hover_bg),
+            ] {
+                assert!(
+                    wcag_contrast_ratio(p.text_primary, bg) >= 4.5,
+                    "{}: text_primary on {bg_name} below 4.5:1 ({:.2})",
+                    theme.name,
+                    wcag_contrast_ratio(p.text_primary, bg)
+                );
+                assert!(
+                    wcag_contrast_ratio(p.text_muted, bg) >= 4.5,
+                    "{}: text_muted on {bg_name} below 4.5:1 ({:.2})",
+                    theme.name,
+                    wcag_contrast_ratio(p.text_muted, bg)
+                );
+                assert!(
+                    wcag_contrast_ratio(p.accent_fg, bg) >= 4.5,
+                    "{}: accent_fg on {bg_name} below 4.5:1 ({:.2})",
+                    theme.name,
+                    wcag_contrast_ratio(p.accent_fg, bg)
+                );
+            }
             assert!(
                 wcag_contrast_ratio(p.accent_text, p.accent) >= 3.5,
                 "{}: accent_text on solid accent below 3.5:1",

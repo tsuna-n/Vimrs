@@ -11,7 +11,7 @@ use crate::icons::{
     paint_ai_team_icon, paint_close_icon, paint_refresh_icon, paint_shield_icon, paint_skill_icon,
     paint_sparkle_icon,
 };
-use crate::ui_theme::{with_alpha, AiPalette};
+use crate::ui_theme::{blend_color, with_alpha, AiPalette};
 
 /// Active tab inside the 2-tab Settings sheet header (`Editor` · `AI & Assist`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -293,11 +293,7 @@ pub fn paint_settings_panel_tabbed(
         ),
         ppp,
     );
-    let track_bg = if is_light {
-        Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x0A)
-    } else {
-        Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x30)
-    };
+    let track_bg = palette.pill_bg;
     painter.rect_filled(tab_track, CornerRadius::same(8), track_bg);
     painter.rect_stroke(
         tab_track,
@@ -874,7 +870,9 @@ fn paint_ai_assist_tab_body(
     let content_w = card_rect.width() - 40.0;
 
     // 1. Inline Ghost Text, Copilot LSP, Selection Quick Chip.
-    let mut y = card_rect.min.y + 58.0;
+    // Vertical rhythm is calibrated so the entire AI & Assist tab — including all 3 bottom
+    // quick-launch buttons — fits cleanly above the footer even on 800×600 viewports (`card_h = 580`).
+    let mut y = card_rect.min.y + 54.0;
     painter.text(
         Pos2::new(content_x, y + 4.0),
         egui::Align2::LEFT_CENTER,
@@ -882,7 +880,7 @@ fn paint_ai_assist_tab_body(
         FontId::proportional(10.5),
         muted,
     );
-    y += 18.0;
+    y += 16.0;
 
     let assist_rows = [
         (
@@ -905,7 +903,7 @@ fn paint_ai_assist_tab_body(
         ),
     ];
 
-    let row_h = 38.0;
+    let row_h = 36.0;
     let group1 = snap_rect_to_pixels(
         Rect::from_min_size(Pos2::new(content_x, y), Vec2::new(content_w, row_h * 3.0)),
         ppp,
@@ -930,14 +928,14 @@ fn paint_ai_assist_tab_body(
             );
         }
         painter.text(
-            Pos2::new(row_rect.min.x + 12.0, ry + 13.0),
+            Pos2::new(row_rect.min.x + 12.0, ry + 12.0),
             egui::Align2::LEFT_CENTER,
             title,
             FontId::proportional(12.5),
             fg,
         );
         painter.text(
-            Pos2::new(row_rect.min.x + 12.0, ry + 27.0),
+            Pos2::new(row_rect.min.x + 12.0, ry + 25.5),
             egui::Align2::LEFT_CENTER,
             desc,
             FontId::proportional(10.5),
@@ -957,7 +955,7 @@ fn paint_ai_assist_tab_body(
         }
     }
 
-    y = group1.max.y + 16.0;
+    y = group1.max.y + 12.0;
 
     // 2. Local CLI Assist Provider selector (`Auto`, `agy`, `codex`, `opencode`, `claude`).
     painter.text(
@@ -967,10 +965,10 @@ fn paint_ai_assist_tab_body(
         FontId::proportional(10.5),
         muted,
     );
-    y += 18.0;
+    y += 16.0;
 
     let prov_card = snap_rect_to_pixels(
-        Rect::from_min_size(Pos2::new(content_x, y), Vec2::new(content_w, 72.0)),
+        Rect::from_min_size(Pos2::new(content_x, y), Vec2::new(content_w, 68.0)),
         ppp,
     );
     painter.rect_filled(prov_card, CornerRadius::same(8), sub_bg);
@@ -990,7 +988,7 @@ fn paint_ai_assist_tab_body(
     ];
     let pill_gap = 6.0;
     let pill_w = (content_w - 24.0 - pill_gap * 4.0) / 5.0;
-    let pill_y = prov_card.min.y + 12.0;
+    let pill_y = prov_card.min.y + 10.0;
     for (idx, (prov_opt, label)) in providers.into_iter().enumerate() {
         let px = prov_card.min.x + 12.0 + idx as f32 * (pill_w + pill_gap);
         let pill_rect = snap_rect_to_pixels(
@@ -1020,7 +1018,11 @@ fn paint_ai_assist_tab_body(
         } else if hov {
             hover_bg
         } else if needs_key {
-            with_alpha(palette.warning, if palette.is_light { 0x1E } else { 0x26 })
+            blend_color(
+                sub_bg,
+                palette.warning,
+                if palette.is_light { 0.12 } else { 0.16 },
+            )
         } else {
             palette.pill_bg
         };
@@ -1085,11 +1087,11 @@ fn paint_ai_assist_tab_body(
         ),
     };
     let note_clip = Rect::from_min_max(
-        Pos2::new(prov_card.min.x + 10.0, prov_card.min.y + 42.0),
+        Pos2::new(prov_card.min.x + 10.0, prov_card.min.y + 40.0),
         Pos2::new(prov_card.max.x - 10.0, prov_card.max.y - 2.0),
     );
     painter.with_clip_rect(note_clip).text(
-        Pos2::new(prov_card.min.x + 12.0, prov_card.min.y + 53.0),
+        Pos2::new(prov_card.min.x + 12.0, prov_card.min.y + 52.0),
         egui::Align2::LEFT_CENTER,
         detected_note,
         FontId::proportional(10.5),
@@ -1100,7 +1102,7 @@ fn paint_ai_assist_tab_body(
         },
     );
 
-    y = prov_card.max.y + 16.0;
+    y = prov_card.max.y + 12.0;
 
     // 3. AI Team Auto-Connect & Reload Local Skills.
     painter.text(
@@ -1110,10 +1112,10 @@ fn paint_ai_assist_tab_body(
         FontId::proportional(10.5),
         muted,
     );
-    y += 18.0;
+    y += 16.0;
 
     let team_card = snap_rect_to_pixels(
-        Rect::from_min_size(Pos2::new(content_x, y), Vec2::new(content_w, 86.0)),
+        Rect::from_min_size(Pos2::new(content_x, y), Vec2::new(content_w, 80.0)),
         ppp,
     );
     painter.rect_filled(team_card, CornerRadius::same(8), sub_bg);
@@ -1125,16 +1127,16 @@ fn paint_ai_assist_tab_body(
     );
 
     // Row 1: AI Team Auto-Connect toggle.
-    let auto_row = Rect::from_min_size(team_card.min, Vec2::new(content_w, 40.0));
+    let auto_row = Rect::from_min_size(team_card.min, Vec2::new(content_w, 38.0));
     painter.text(
-        Pos2::new(auto_row.min.x + 12.0, auto_row.min.y + 14.0),
+        Pos2::new(auto_row.min.x + 12.0, auto_row.min.y + 13.0),
         egui::Align2::LEFT_CENTER,
         "AI Team Auto-Connect",
         FontId::proportional(12.5),
         fg,
     );
     painter.text(
-        Pos2::new(auto_row.min.x + 12.0, auto_row.min.y + 28.0),
+        Pos2::new(auto_row.min.x + 12.0, auto_row.min.y + 26.5),
         egui::Align2::LEFT_CENTER,
         "Automatically connect offline teammates on first message",
         FontId::proportional(10.5),
@@ -1154,14 +1156,14 @@ fn paint_ai_assist_tab_body(
 
     painter.hline(
         (team_card.min.x + 12.0)..=(team_card.max.x - 12.0),
-        team_card.min.y + 40.0,
+        team_card.min.y + 38.0,
         Stroke::new(1.0 / ppp, border.linear_multiply(0.6)),
     );
 
     // Row 2: Local Skills status + Reload button (text clipped cleanly before Reload button).
     let skill_row = Rect::from_min_size(
-        Pos2::new(team_card.min.x, team_card.min.y + 40.0),
-        Vec2::new(content_w, 46.0),
+        Pos2::new(team_card.min.x, team_card.min.y + 38.0),
+        Vec2::new(content_w, 42.0),
     );
     let reload_w = 116.0_f32.min((content_w * 0.34).max(96.0));
     let reload_skills_rect = snap_rect_to_pixels(
@@ -1188,14 +1190,14 @@ fn paint_ai_assist_tab_body(
     );
     let skill_text_painter = painter.with_clip_rect(skill_text_clip);
     skill_text_painter.text(
-        Pos2::new(skill_row.min.x + 36.0, skill_row.min.y + 15.0),
+        Pos2::new(skill_row.min.x + 36.0, skill_row.min.y + 14.0),
         egui::Align2::LEFT_CENTER,
         format!("Local Skills  ({} loaded)", ai_state.loaded_skills_count),
         FontId::proportional(12.5),
         fg,
     );
     skill_text_painter.text(
-        Pos2::new(skill_row.min.x + 36.0, skill_row.min.y + 31.0),
+        Pos2::new(skill_row.min.x + 36.0, skill_row.min.y + 29.0),
         egui::Align2::LEFT_CENTER,
         "From ~/.agents/skills, ~/.gemini & workspace",
         FontId::proportional(10.5),
@@ -1243,7 +1245,7 @@ fn paint_ai_assist_tab_body(
         ai_action = Some(AiSettingsAction::ReloadLocalSkills);
     }
 
-    y = team_card.max.y + 14.0;
+    y = team_card.max.y + 12.0;
 
     // 4. Compact AI Shortcuts card (responsive 2-column spacing, never collides with buttons).
     painter.text(
@@ -1253,10 +1255,10 @@ fn paint_ai_assist_tab_body(
         FontId::proportional(10.5),
         muted,
     );
-    y += 18.0;
+    y += 16.0;
 
     let shortcut_card = snap_rect_to_pixels(
-        Rect::from_min_size(Pos2::new(content_x, y), Vec2::new(content_w, 62.0)),
+        Rect::from_min_size(Pos2::new(content_x, y), Vec2::new(content_w, 58.0)),
         ppp,
     );
     painter.rect_filled(shortcut_card, CornerRadius::same(8), sub_bg);
@@ -1279,7 +1281,7 @@ fn paint_ai_assist_tab_body(
         let col = (idx % 2) as f32;
         let row = (idx / 2) as f32;
         let sx = shortcut_card.min.x + 12.0 + col * col_w;
-        let sy = shortcut_card.min.y + 18.0 + row * 25.0;
+        let sy = shortcut_card.min.y + 17.0 + row * 24.0;
         let cell_clip = Rect::from_min_max(
             Pos2::new(sx, sy - 11.0),
             Pos2::new((sx + col_w - 6.0).min(shortcut_card.max.x - 8.0), sy + 11.0),
@@ -1336,7 +1338,11 @@ fn paint_ai_assist_tab_body(
         );
         let hov = hover_pos.is_some_and(|p| btn_rect.contains(p));
         let fill = if accent_style {
-            with_alpha(accent, if hov { 0x38 } else { 0x22 })
+            if hov {
+                palette.pill_active_bg
+            } else {
+                palette.accent_soft
+            }
         } else if hov {
             hover_bg
         } else {
@@ -1482,12 +1488,12 @@ mod tests {
                     };
                     paint_settings_panel_tabbed(&painter, vp, &view).1
                 };
-                ghost_act = click_ai(Pos2::new(card_min.x + 120.0, card_min.y + 94.0));
-                provider_act = click_ai(Pos2::new(card_min.x + 165.0, card_min.y + 245.0));
-                reload_act = click_ai(Pos2::new(card_min.x + 540.0 - 90.0, card_min.y + 390.0));
-                open_team_act = click_ai(Pos2::new(card_min.x + 80.0, card_min.y + 530.0));
-                safe_mode_act = click_ai(Pos2::new(card_min.x + 270.0, card_min.y + 530.0));
-                assist_act = click_ai(Pos2::new(card_min.x + 455.0, card_min.y + 530.0));
+                ghost_act = click_ai(Pos2::new(card_min.x + 120.0, card_min.y + 88.0));
+                provider_act = click_ai(Pos2::new(card_min.x + 165.0, card_min.y + 229.0));
+                reload_act = click_ai(Pos2::new(card_min.x + 540.0 - 90.0, card_min.y + 361.0));
+                open_team_act = click_ai(Pos2::new(card_min.x + 80.0, card_min.y + 493.0));
+                safe_mode_act = click_ai(Pos2::new(card_min.x + 270.0, card_min.y + 493.0));
+                assist_act = click_ai(Pos2::new(card_min.x + 455.0, card_min.y + 493.0));
             });
             assert!(!out_ai.shapes.is_empty());
             assert_eq!(ghost_act, Some(AiSettingsAction::ToggleInlineGhostText));
@@ -1501,6 +1507,26 @@ mod tests {
             assert_eq!(open_team_act, Some(AiSettingsAction::OpenAiTeam));
             assert_eq!(safe_mode_act, Some(AiSettingsAction::OpenAccountsSafety));
             assert_eq!(assist_act, Some(AiSettingsAction::OpenCodeAssist));
+
+            // 2b. Compact 800×600 viewport (`card_h = 580`): all 3 bottom quick-launch buttons
+            //     stay completely above the footer bar (zero clipping).
+            let compact_vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+            let compact_card_min = Pos2::new((800.0 - 540.0) * 0.5, (600.0 - 580.0) * 0.5);
+            let mut compact_assist = None;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                let click = Pos2::new(compact_card_min.x + 455.0, compact_card_min.y + 493.0);
+                let view = SettingsView {
+                    editor_cfg: &cfg,
+                    theme: &theme,
+                    active_tab: SettingsTab::AiAssist,
+                    ai_state: &ai_state,
+                    hover_pos: Some(click),
+                    primary_click: Some(click),
+                };
+                compact_assist = paint_settings_panel_tabbed(&painter, compact_vp, &view).1;
+            });
+            assert_eq!(compact_assist, Some(AiSettingsAction::OpenCodeAssist));
 
             // 3. Narrow & short viewport clips body cleanly without panicking.
             let small_vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 420.0));

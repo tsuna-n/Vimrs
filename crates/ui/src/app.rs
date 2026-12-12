@@ -1919,7 +1919,15 @@ impl VimrsApp {
             GuiShortcut::ToggleExtensions => self.toggle_modal(ActiveModal::Extensions, ctx),
             GuiShortcut::ToggleSettings => self.toggle_modal(ActiveModal::Settings, ctx),
             GuiShortcut::ToggleVimMode => self.editor.toggle_vim_mode(),
-            GuiShortcut::OpenCommandPalette => self.editor.open_command_prompt(),
+            GuiShortcut::OpenCommandPalette => {
+                self.ai_team.drawer_focused = false;
+                ctx.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
+                self.editor.open_command_prompt();
+            }
             GuiShortcut::OpenSearch => self.editor.open_search_prompt(),
             GuiShortcut::ToggleComment => self.editor.toggle_line_comment(),
             GuiShortcut::ToggleSidebar => {
@@ -2576,7 +2584,12 @@ impl VimrsApp {
                     }
                 } else if ai_captures_input {
                     if key_events.iter().any(|k| k.code == KeyCode::Escape) {
-                        let _ = self.ai_team.dismiss_top_layer();
+                        let had_autocomplete = self.ai_team.has_active_composer_autocomplete();
+                        if self.ai_team.dismiss_top_layer() && had_autocomplete {
+                            ctx.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+                            });
+                        }
                     }
                 } else {
                     match self.active_modal {
@@ -3169,9 +3182,12 @@ impl VimrsApp {
                 //      BEFORE `ai_team.show(...)` so Code Assist strictly wins keyboard focus
                 //      (Esc / Enter / 1–6 / TextEdit) while painting at `Order::Foreground`.
                 let ai_theme = self.editor.theme().clone();
-                if let Some(assist_act) =
-                    self.code_assist.show(ctx, &ai_theme, editor_splits_rect)
-                {
+                let assist_bounds = if editor_splits_rect.width() < 360.0 {
+                    workspace_rect
+                } else {
+                    editor_splits_rect
+                };
+                if let Some(assist_act) = self.code_assist.show(ctx, &ai_theme, assist_bounds) {
                     self.apply_code_assist_action(assist_act, ctx);
                 }
                 self.poll_local_inline_result();
@@ -4026,5 +4042,12 @@ mod tests {
         let narrow = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(500.0, 600.0));
         let splits = compute_editor_splits_rect(narrow, 440.0, 1.0);
         assert!(splits.width() >= 240.0);
+
+        // Ctrl+Shift+P (OpenCommandPalette) clears AI Team drawer focus so `:` wins keyboard.
+        app.ai_team.workspace_open = true;
+        app.ai_team.drawer_focused = true;
+        app.apply_gui_shortcut(GuiShortcut::OpenCommandPalette, &ctx);
+        assert!(!app.ai_team.drawer_focused);
+        assert!(app.editor.cmdline().active);
     }
 }

@@ -6,7 +6,7 @@ use vimrs::StatusInfo;
 
 use crate::grid::{snap_rect_to_pixels, snap_to_pixel, to_color32};
 use crate::icons::paint_sparkle_icon;
-use crate::ui_theme::{with_alpha, AiPalette};
+use crate::ui_theme::{blend_color, AiPalette};
 
 /// Horizontal padding in logical pixels inside the mode badge and statusline segments.
 const SEGMENT_PAD_X: f32 = 8.0;
@@ -420,25 +420,32 @@ fn paint_statusline_core(
             } else {
                 palette.text_muted
             };
-            let fill =
-                active.then(|| with_alpha(fg_col, if palette.is_light { 0x1E } else { 0x26 }));
+            let fill = active.then(|| {
+                blend_color(
+                    palette.surface_bg,
+                    fg_col,
+                    if palette.is_light { 0.12 } else { 0.16 },
+                )
+            });
             (label.to_owned(), fg_col, fill)
         }
         AiPillConfig::Unified(ai_status) => {
             let (fg_col, fill) = match ai_status {
                 AiAssistStatus::CopilotReady => (
                     palette.success,
-                    Some(with_alpha(
+                    Some(blend_color(
+                        palette.surface_bg,
                         palette.success,
-                        if palette.is_light { 0x1E } else { 0x26 },
+                        if palette.is_light { 0.12 } else { 0.16 },
                     )),
                 ),
                 AiAssistStatus::LocalCli(_) => (palette.accent_fg, Some(palette.accent_soft)),
                 AiAssistStatus::Thinking(_) => (
                     palette.warning,
-                    Some(with_alpha(
+                    Some(blend_color(
+                        palette.surface_bg,
                         palette.warning,
-                        if palette.is_light { 0x22 } else { 0x2C },
+                        if palette.is_light { 0.14 } else { 0.18 },
                     )),
                 ),
                 AiAssistStatus::Off => (palette.text_muted, None),
@@ -464,7 +471,11 @@ fn paint_statusline_core(
                 ai_rect,
                 egui::CornerRadius::same(6),
                 if ai_hovered {
-                    with_alpha(ai_fg, if palette.is_light { 0x2E } else { 0x3A })
+                    blend_color(
+                        palette.surface_bg,
+                        ai_fg,
+                        if palette.is_light { 0.18 } else { 0.24 },
+                    )
                 } else {
                     fill
                 },

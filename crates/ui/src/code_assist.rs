@@ -38,8 +38,8 @@ use crate::icons::{
 };
 use crate::markdown::{render_diff_block, render_markdown, DiffViewLine, MarkdownAction};
 use crate::ui_theme::{
-    elevated_frame, icon_button, keycap_chip, pill_badge, removable_pill, status_dot, with_alpha,
-    AiPalette,
+    blend_color, elevated_frame, icon_button, keycap_chip, pill_badge, removable_pill, status_dot,
+    truncate_text_to_width, with_alpha, AiPalette,
 };
 
 /// Maximum surrounding lines included before or after the cursor/selection in [`CodeContext`].
@@ -51,8 +51,8 @@ const MAX_CONTEXT_CHARS: usize = 4_000;
 /// Default floating palette width in logical pixels.
 const PALETTE_MAX_WIDTH: f32 = 540.0;
 
-/// Minimum floating palette width in logical pixels.
-const PALETTE_MIN_WIDTH: f32 = 320.0;
+/// Minimum floating palette width in logical pixels (fits narrow split panes without clipping).
+const PALETTE_MIN_WIDTH: f32 = 220.0;
 
 /// Maximum floating palette height in logical pixels.
 const PALETTE_MAX_HEIGHT: f32 = 440.0;
@@ -650,7 +650,8 @@ impl CodeAssistController {
         }
 
         // 2. Compute clamped floating position anchored near cursor/selection.
-        let width = PALETTE_MAX_WIDTH.min((editor_rect.width() - 24.0).max(PALETTE_MIN_WIDTH));
+        let avail_w = (editor_rect.width() - 16.0).max(PALETTE_MIN_WIDTH);
+        let width = PALETTE_MAX_WIDTH.min(avail_w);
         let est_height = self.estimated_palette_height(editor_rect);
         let rect = compute_palette_rect(self.anchor, editor_rect, width, est_height);
 
@@ -673,16 +674,69 @@ impl CodeAssistController {
                 ui.set_max_height(PALETTE_MAX_HEIGHT.min((editor_rect.height() - 16.0).max(200.0)));
 
                 elevated_frame(&palette).show(ui, |ui| {
+                    let inner_w = (rect.width() - 24.0).max(180.0);
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
 
                     // --- Header: Sparkle + Context summary + Provider + Skills + Close ---
+                    let selected_det = self.selected_provider.and_then(|p| {
+                        self.detected_providers.iter().find(|d| d.provider == p)
+                    });
+                    let warn_pill_fill = blend_color(
+                        palette.elevated_bg,
+                        palette.warning,
+                        if palette.is_light { 0.14 } else { 0.18 },
+                    );
+                    let (prov_label, prov_fill, prov_fg) = match (
+                        self.selected_provider,
+                        selected_det.map(DetectedProvider::readiness),
+                    ) {
+                        (Some(p), Some(ProviderReadiness::NeedsApiKey)) => (
+                            format!("{} · Needs API Key", p.binary_name()),
+                            warn_pill_fill,
+                            palette.warning,
+                        ),
+                        (Some(p), _) => (
+                            p.binary_name().to_owned(),
+                            palette.accent_soft,
+                            palette.accent_fg,
+                        ),
+                        (None, _) => (String::from("No CLI"), warn_pill_fill, palette.warning),
+                    };
+
                     ui.horizontal(|ui| {
+                        let row_w = ui.available_width();
                         let (icon_rect, _) =
                             ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
                         paint_sparkle_icon(ui.painter(), icon_rect, palette.accent);
 
-                        let ctx_label = format_context_header(&self.context);
-                        pill_badge(ui, &ctx_label, palette.pill_bg, palette.text_secondary);
+                        let prov_pill_w = ui
+                            .painter()
+                            .layout_no_wrap(
+                                prov_label.clone(),
+                                FontId::proportional(11.0),
+                                prov_fg,
+                            )
+                            .size()
+                            .x
+                            + 16.0;
+                        // Reserve space for Close (24) + Skills (24) + Provider pill + gaps so
+                        // `demo.rs · L1` never overlaps the provider pill on narrow palettes.
+                        let right_reserved = 24.0 + 6.0 + 24.0 + 6.0 + prov_pill_w + 10.0;
+                        let max_ctx_text_w = (row_w - 18.0 - 6.0 - right_reserved - 16.0).max(36.0);
+                        let raw_ctx_label = format_context_header(&self.context);
+                        let ctx_label = truncate_text_to_width(
+                            ui.painter(),
+                            &raw_ctx_label,
+                            &FontId::proportional(11.0),
+                            max_ctx_text_w,
+                        );
+                        let ctx_resp =
+                            pill_badge(ui, &ctx_label, palette.pill_bg, palette.text_secondary);
+                        if ctx_label != raw_ctx_label {
+                            let _ = ctx_resp.on_hover_text(raw_ctx_label);
+                        }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if icon_button(
@@ -716,35 +770,6 @@ impl CodeAssistController {
 
                             // Provider badge (clickable to cycle ready providers when > 1, or
                             // re-scan PATH when no ready provider is selected).
-                            let selected_det = self.selected_provider.and_then(|p| {
-                                self.detected_providers.iter().find(|d| d.provider == p)
-                            });
-                            let (prov_label, prov_fill, prov_fg) = match (
-                                self.selected_provider,
-                                selected_det.map(DetectedProvider::readiness),
-                            ) {
-                                (Some(p), Some(ProviderReadiness::NeedsApiKey)) => (
-                                    format!("{} · Needs API Key", p.binary_name()),
-                                    with_alpha(
-                                        palette.warning,
-                                        if palette.is_light { 0x24 } else { 0x30 },
-                                    ),
-                                    palette.warning,
-                                ),
-                                (Some(p), _) => (
-                                    p.binary_name().to_owned(),
-                                    palette.accent_soft,
-                                    palette.accent_fg,
-                                ),
-                                (None, _) => (
-                                    String::from("No CLI"),
-                                    with_alpha(
-                                        palette.warning,
-                                        if palette.is_light { 0x24 } else { 0x30 },
-                                    ),
-                                    palette.warning,
-                                ),
-                            };
                             let prov_resp = paint_clickable_pill(
                                 ui,
                                 &prov_label,

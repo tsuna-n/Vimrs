@@ -13,8 +13,8 @@ use crate::agents_panel::{
 };
 use crate::icons;
 use crate::ui_theme::{
-    card_frame, contrasting_text_color, elevated_frame, icon_button, pill_badge, status_dot,
-    with_alpha, AiPalette,
+    blend_color, card_frame, contrasting_text_color, elevated_frame, icon_button, pill_badge,
+    status_dot, with_alpha, AiPalette,
 };
 
 /// Paints a dimmed full-screen modal backdrop behind `Order::Foreground` modal sheets.
@@ -1183,8 +1183,13 @@ pub(crate) fn show_accounts_safety_modal(
             });
 
             ui.add_space(6.0);
+            let banner_tint = if palette.is_light { 0.10 } else { 0.14 };
             egui::Frame::NONE
-                .fill(with_alpha(palette.success, if palette.is_light { 20 } else { 28 }))
+                .fill(blend_color(
+                    palette.elevated_bg,
+                    palette.success,
+                    banner_tint,
+                ))
                 .stroke(Stroke::new(1.0_f32, with_alpha(palette.success, 120)))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::same(8))
@@ -1214,20 +1219,21 @@ pub(crate) fn show_accounts_safety_modal(
                     let readiness = det.readiness();
                     let reason = det.readiness_reason();
                     ui.horizontal(|ui| {
+                        let pill_tint = if palette.is_light { 0.12 } else { 0.16 };
                         let (dot_color, pill_fill, pill_fg) = match readiness {
                             ProviderReadiness::Ready => (
                                 palette.success,
-                                with_alpha(palette.success, 28),
+                                blend_color(palette.card_bg, palette.success, pill_tint),
                                 palette.success,
                             ),
                             ProviderReadiness::NeedsApiKey => (
                                 palette.warning,
-                                with_alpha(palette.warning, 32),
+                                blend_color(palette.card_bg, palette.warning, pill_tint),
                                 palette.warning,
                             ),
                             ProviderReadiness::PolicyBlocked => (
                                 palette.danger,
-                                with_alpha(palette.danger, 28),
+                                blend_color(palette.card_bg, palette.danger, pill_tint),
                                 palette.danger,
                             ),
                             ProviderReadiness::NotInstalled => {
