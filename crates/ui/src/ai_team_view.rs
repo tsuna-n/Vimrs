@@ -5,7 +5,9 @@
 //! [`crate::icons`] so both `macos-dark` and `macos-light` themes render crisply without emojis.
 
 use egui::{Color32, CornerRadius, Margin, Pos2, Rect, RichText, Stroke, Vec2};
-use vimrs_agents::{OfficialProvider, PauseReason, SafetyLevel, TeamMode, TeamPresetId};
+use vimrs_agents::{
+    OfficialProvider, PauseReason, ProviderReadiness, SafetyLevel, TeamMode, TeamPresetId,
+};
 
 use crate::agents_panel::ai_team_chat::show_chat_tab;
 use crate::agents_panel::skills_ui::show_skills_tab;
@@ -684,13 +686,16 @@ pub(crate) fn show_quick_start_card(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
             for det in &detected_snapshot {
-                let (dot_color, badge_text) = if det.is_ready_for_orchestration() {
-                    (palette.success, "Ready")
-                } else if !det.installed {
-                    (palette.text_muted, "Not found")
-                } else {
-                    (palette.danger, "Blocked")
+                let (dot_color, badge_color) = match det.readiness() {
+                    ProviderReadiness::Ready => (palette.success, palette.success),
+                    ProviderReadiness::NeedsApiKey => (palette.warning, palette.warning),
+                    ProviderReadiness::PolicyBlocked => (palette.danger, palette.danger),
+                    ProviderReadiness::NotInstalled => (palette.text_muted, palette.text_muted),
                 };
+                let badge_text = det.status_label();
+                let hover_note = det
+                    .readiness_reason()
+                    .unwrap_or_else(|| det.policy_note.clone());
                 egui::Frame::NONE
                     .fill(palette.pill_bg)
                     .stroke(Stroke::new(1.0_f32, palette.border))
@@ -706,19 +711,11 @@ pub(crate) fn show_quick_start_card(
                                     .size(11.0)
                                     .color(palette.text_primary),
                             );
-                            ui.label(
-                                RichText::new(badge_text)
-                                    .size(10.0)
-                                    .color(if det.is_ready_for_orchestration() {
-                                        palette.success
-                                    } else {
-                                        palette.text_muted
-                                    }),
-                            );
+                            ui.label(RichText::new(badge_text).size(10.0).color(badge_color));
                         });
                     })
                     .response
-                    .on_hover_text(&det.policy_note);
+                    .on_hover_text(hover_note);
             }
         });
 

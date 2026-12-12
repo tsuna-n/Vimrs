@@ -38,13 +38,14 @@ use egui::{Color32, Rect};
 use tokio::sync::mpsc;
 use vimrs::config::Theme;
 use vimrs_agents::{
-    build_preset_team, parse_slash_command, probe_installed_providers_fast, render_skill_injection,
-    AgentEvent, AgentManager, AgentWorktree, AuthMode, ChannelConfig, ChannelContext, CodeContext,
-    ComplianceGuard, DetectedProvider, EmbeddedMcpHost, LoginCommand, ManagedAgent,
-    ManagedAgentPool, MessageAuthor, OfficialProvider, PermissionDecision, PermissionRequestEvent,
-    PersistedAuthorKind, PolicyDecision, PolicyTable, PromptExtras, RoomEvent, RoomMcpHub,
-    RunOutcome, SafetyLevel, SessionStore, SkillRegistry, SlashCommand, StopController, TeamConfig,
-    TeamMember, TeamMode, TeamPresetId, TeamRoom, TeamSessionManifest, WorktreeManager,
+    build_preset_team, parse_embedded_skill_invocation, parse_slash_command,
+    probe_installed_providers_fast, render_skill_injection, AgentEvent, AgentManager,
+    AgentWorktree, AuthMode, ChannelConfig, ChannelContext, CodeContext, ComplianceGuard,
+    DetectedProvider, EmbeddedMcpHost, LoginCommand, ManagedAgent, ManagedAgentPool, MessageAuthor,
+    OfficialProvider, PermissionDecision, PermissionRequestEvent, PersistedAuthorKind,
+    PolicyDecision, PolicyTable, PromptExtras, RoomEvent, RoomMcpHub, RunOutcome, SafetyLevel,
+    SessionStore, SkillRegistry, SlashCommand, StopController, TeamConfig, TeamMember, TeamMode,
+    TeamPresetId, TeamRoom, TeamSessionManifest, UserMessageRequest, WorktreeManager,
     DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_PERMISSION_CHANNEL_CAPACITY, MAX_MESSAGES_IN_RAM,
 };
 
@@ -2503,12 +2504,24 @@ impl AiTeamController {
         self.target_menu_open = false;
         self.compliance.rate_guard().record_user_interaction();
 
-        // 1. Parse leading slash commands, `@agent /skill [args]`, and bare `/skill [args]`.
+        // 1. Parse embedded `@agent /skill [args]` or plain `/skill [args]` via the backend
+        //    parser first so mention prefixes are preserved cleanly without duplicating them inside
+        //    `<skill>` prompt injection; then fall back to built-in `/mode`, `/stop`, `/help`, etc.
         let mut invoked_skill_name: Option<String> = None;
         let mut invoked_skill_args = String::new();
         let mut dispatch_text = text.clone();
 
-        if let Some(cmd) = parse_slash_command(&text, &self.skills) {
+        if let Some(inv) = parse_embedded_skill_invocation(&text, &self.skills) {
+            invoked_skill_name = Some(inv.skill_name.clone());
+            invoked_skill_args = inv.args.clone();
+            let base = inv.dispatch_text();
+            dispatch_text = if inv.has_leading_mentions() {
+                base
+            } else {
+                let prefix = self.resolve_skill_target_prefix();
+                format!("{prefix}{base}")
+            };
+        } else if let Some(cmd) = parse_slash_command(&text, &self.skills) {
             match cmd {
                 SlashCommand::Mode(mode) => {
                     self.set_team_mode(mode);
@@ -2589,26 +2602,13 @@ impl AiTeamController {
         } else {
             let (mentions_prefix, remainder) = split_leading_mentions(&text);
             if !mentions_prefix.trim().is_empty() && remainder.starts_with('/') {
-                if let Some(cmd) = parse_slash_command(remainder, &self.skills) {
-                    match cmd {
-                        SlashCommand::InvokeSkill { name, args } => {
-                            invoked_skill_name = Some(name.clone());
-                            invoked_skill_args = args.clone();
-                            let body = if args.is_empty() {
-                                format!("Apply local skill /{name} to the current request.")
-                            } else {
-                                args
-                            };
-                            dispatch_text = format!("{} {body}", mentions_prefix.trim_end());
-                        }
-                        SlashCommand::Unknown { name, .. } => {
-                            self.set_status_notice(format!(
-                                "Unknown skill '/{name}'. Type /skills to browse local skills."
-                            ));
-                            return;
-                        }
-                        _ => {}
-                    }
+                if let Some(SlashCommand::Unknown { name, .. }) =
+                    parse_slash_command(remainder, &self.skills)
+                {
+                    self.set_status_notice(format!(
+                        "Unknown skill '/{name}'. Type /skills to browse local skills."
+                    ));
+                    return;
                 }
             } else if mentions_prefix.trim().is_empty() {
                 if let Some(prefix) = self.composer_target_prefix() {
@@ -2735,16 +2735,15 @@ impl AiTeamController {
                 }
             });
 
+            let user_req = UserMessageRequest {
+                channel: &channel,
+                sender_label: "You",
+                content: &dispatch_text,
+                mode_override: None,
+                extras: &extras,
+            };
             let outcome_msg = match room
-                .send_user_message_with_extras(
-                    &channel,
-                    "You",
-                    &dispatch_text,
-                    None,
-                    &extras,
-                    &exec_pool,
-                    Some(&room_tx),
-                )
+                .send_user_message_with_extras(user_req, &exec_pool, Some(&room_tx))
                 .await
             {
                 Ok(summary) => match summary.outcome {

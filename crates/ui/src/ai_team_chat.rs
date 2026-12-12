@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use egui::{Color32, CornerRadius, Margin, Pos2, Rect, RichText, Stroke, Vec2};
 use vimrs_agents::{
-    autocomplete_slash, PermissionDecision, SkillRegistry, SlashCompletionKind, TeamMember,
+    active_slash_token, autocomplete_slash, PermissionDecision, SkillRegistry, SlashCompletionKind,
+    TeamMember,
 };
 
 use crate::agents_panel::ai_team_view::show_quick_start_card;
@@ -93,36 +94,26 @@ pub fn compute_composer_popup(
     members: &[&TeamMember],
     registry: &SkillRegistry,
 ) -> Option<ComposerPopupKind> {
-    // 1. Slash completion at start of input OR after leading `@mention ` prefix(es).
-    let (mentions_prefix, remainder) = split_leading_mentions(composer_text);
-    let after_mentions = !mentions_prefix.trim().is_empty();
-    let (slash_offset, candidate_slice) = if after_mentions {
-        (mentions_prefix.len(), remainder)
-    } else {
-        let leading_ws = composer_text.len() - composer_text.trim_start().len();
-        (leading_ws, &composer_text[leading_ws..])
-    };
-
-    if let Some(after_slash) = candidate_slice.strip_prefix('/') {
-        if !after_slash.chars().any(char::is_whitespace) {
-            let matches: Vec<SlashPopupItem> = autocomplete_slash(after_slash, registry)
-                .into_iter()
-                .filter(|c| !after_mentions || c.kind == SlashCompletionKind::Skill)
-                .take(12)
-                .map(|c| SlashPopupItem {
-                    command: c.command,
-                    description: c.description,
-                    argument_hint: c.argument_hint,
-                    source_label: c.source_label,
-                    kind: c.kind,
-                })
-                .collect();
-            if !matches.is_empty() {
-                return Some(ComposerPopupKind::Slash {
-                    replace_start: slash_offset,
-                    items: matches,
-                });
-            }
+    // 1. Slash completion at start of input OR after leading `@mention ` prefix(es)
+    //    via the shared backend `active_slash_token` helper.
+    if let Some((slash_offset, after_slash, after_mentions)) = active_slash_token(composer_text) {
+        let matches: Vec<SlashPopupItem> = autocomplete_slash(after_slash, registry)
+            .into_iter()
+            .filter(|c| !after_mentions || c.kind == SlashCompletionKind::Skill)
+            .take(12)
+            .map(|c| SlashPopupItem {
+                command: c.command,
+                description: c.description,
+                argument_hint: c.argument_hint,
+                source_label: c.source_label,
+                kind: c.kind,
+            })
+            .collect();
+        if !matches.is_empty() {
+            return Some(ComposerPopupKind::Slash {
+                replace_start: slash_offset,
+                items: matches,
+            });
         }
     }
 

@@ -155,6 +155,7 @@ pub fn paint_topbar(
     let fg = palette.text_primary;
     let muted_fg = palette.text_muted;
     let accent = palette.accent;
+    let accent_fg = palette.accent_fg;
     let hover_pill = palette.hover_bg;
     let active_tab_bg = palette.elevated_bg;
     let active_pill_bg = palette.pill_active_bg;
@@ -172,7 +173,10 @@ pub fn paint_topbar(
     // 2. macOS Traffic Lights (Close, Minimize, Maximize).
     let traffic_x0 = rect.min.x + 18.0;
     let traffic_group_rect = Rect::from_min_max(
-        Pos2::new(traffic_x0 - TRAFFIC_RADIUS - 2.0, center_y - TRAFFIC_RADIUS - 3.0),
+        Pos2::new(
+            traffic_x0 - TRAFFIC_RADIUS - 2.0,
+            center_y - TRAFFIC_RADIUS - 3.0,
+        ),
         Pos2::new(
             traffic_x0 + TRAFFIC_STEP * 2.0 + TRAFFIC_RADIUS + 2.0,
             center_y + TRAFFIC_RADIUS + 3.0,
@@ -186,7 +190,12 @@ pub fn paint_topbar(
     let dot_border = with_alpha(palette.shadow_color, if is_light { 0x22 } else { 0x40 });
 
     let lights = [
-        (TrafficLightKind::Close, TRAFFIC_CLOSE, TopBarAction::CloseWindow, "Close Window"),
+        (
+            TrafficLightKind::Close,
+            TRAFFIC_CLOSE,
+            TopBarAction::CloseWindow,
+            "Close Window",
+        ),
         (
             TrafficLightKind::Minimize,
             TRAFFIC_MINIMIZE,
@@ -237,7 +246,9 @@ pub fn paint_topbar(
         ),
         ppp,
     );
-    let sidebar_hovered = input.hover_pos.is_some_and(|p| sidebar_btn_rect.contains(p));
+    let sidebar_hovered = input
+        .hover_pos
+        .is_some_and(|p| sidebar_btn_rect.contains(p));
     if input.sidebar_open {
         painter.rect_filled(sidebar_btn_rect, CornerRadius::same(6), active_pill_bg);
     } else if sidebar_hovered {
@@ -246,20 +257,27 @@ pub fn paint_topbar(
     paint_sidebar_icon(
         &painter,
         sidebar_btn_rect,
-        if input.sidebar_open { accent } else { fg },
+        if input.sidebar_open { accent_fg } else { fg },
     );
     if sidebar_hovered {
         hovering_clickable = true;
         tooltip = Some("Toggle Sidebar (F2)");
     }
-    if input.primary_click.is_some_and(|p| sidebar_btn_rect.contains(p)) {
+    if input
+        .primary_click
+        .is_some_and(|p| sidebar_btn_rect.contains(p))
+    {
         action = TopBarAction::ToggleSidebar;
     }
 
     // 4. Right toolbar cluster (laid out right-to-left).
     let right_buttons: [(&'static str, TopBarAction, bool); 8] = [
         ("Shortcuts (F1)", TopBarAction::ToggleHelp, input.help_open),
-        ("Settings (Ctrl+,)", TopBarAction::ToggleSettings, input.settings_open),
+        (
+            "Settings (Ctrl+,)",
+            TopBarAction::ToggleSettings,
+            input.settings_open,
+        ),
         (
             "Extensions — VS Code / Open VSX (Ctrl+Shift+X)",
             TopBarAction::ToggleExtensions,
@@ -275,8 +293,16 @@ pub fn paint_topbar(
             false,
         ),
         ("Save File (Ctrl+S / Space+w)", TopBarAction::Save, false),
-        ("Split Vertical (Space+sv)", TopBarAction::SplitVertical, false),
-        ("Find in File (Space+df / /)", TopBarAction::OpenSearch, false),
+        (
+            "Split Vertical (Space+sv)",
+            TopBarAction::SplitVertical,
+            false,
+        ),
+        (
+            "Find in File (Space+df / /)",
+            TopBarAction::OpenSearch,
+            false,
+        ),
         ("Run File in Kitty (:Runcode)", TopBarAction::Runcode, false),
     ];
 
@@ -297,20 +323,28 @@ pub fn paint_topbar(
             painter.rect_filled(btn_rect, CornerRadius::same(6), hover_pill);
         }
 
-        let icon_color = if is_toggled { accent } else { fg };
+        let icon_color = if is_toggled { accent_fg } else { fg };
         match btn_action {
             TopBarAction::ToggleHelp => paint_help_icon(&painter, btn_rect, icon_color),
             TopBarAction::ToggleSettings => paint_settings_icon(&painter, btn_rect, icon_color),
             TopBarAction::ToggleExtensions => paint_extensions_icon(&painter, btn_rect, icon_color),
             TopBarAction::ToggleTheme => paint_theme_icon(&painter, btn_rect, icon_color, is_light),
             TopBarAction::Save => {
-                let dot = if input.active_dirty { Some(accent) } else { None };
+                let dot = if input.active_dirty {
+                    Some(accent)
+                } else {
+                    None
+                };
                 paint_save_icon(&painter, btn_rect, icon_color, dot);
             }
             TopBarAction::SplitVertical => paint_split_icon(&painter, btn_rect, icon_color),
             TopBarAction::OpenSearch => paint_search_icon(&painter, btn_rect, icon_color),
             TopBarAction::Runcode => {
-                paint_play_icon(&painter, btn_rect, to_color32(theme.ui.statusline_mode_insert));
+                paint_play_icon(
+                    &painter,
+                    btn_rect,
+                    to_color32(theme.ui.statusline_mode_insert),
+                );
             }
             _ => {}
         }
@@ -334,9 +368,7 @@ pub fn paint_topbar(
         ),
         ppp,
     );
-    let assist_hovered = input
-        .hover_pos
-        .is_some_and(|p| assist_btn_rect.contains(p));
+    let assist_hovered = input.hover_pos.is_some_and(|p| assist_btn_rect.contains(p));
     if input.code_assist_open {
         painter.rect_filled(assist_btn_rect, CornerRadius::same(6), active_pill_bg);
         painter.rect_stroke(
@@ -352,7 +384,7 @@ pub fn paint_topbar(
         &painter,
         assist_btn_rect,
         if input.code_assist_open || assist_hovered {
-            accent
+            accent_fg
         } else {
             fg
         },
@@ -372,7 +404,7 @@ pub fn paint_topbar(
     // 4c. Split `AI Team` pill button (vector icon + label toggles drawer; chevron or right-click
     //     opens the AI Team overflow menu; pending permissions & running status badges included).
     let ai_font = FontId::proportional(12.0);
-    let ai_fg = if input.ai_team_open { accent } else { fg };
+    let ai_fg = if input.ai_team_open { accent_fg } else { fg };
     let ai_galley = painter.layout_no_wrap(String::from("AI Team"), ai_font, ai_fg);
     let badge_galley = if input.pending_permissions > 0 {
         Some(painter.layout_no_wrap(
@@ -412,9 +444,7 @@ pub fn paint_topbar(
         ai_team_btn_rect.max,
     );
     let ai_main_hovered = input.hover_pos.is_some_and(|p| ai_main_rect.contains(p));
-    let ai_chev_hovered = input
-        .hover_pos
-        .is_some_and(|p| ai_chevron_rect.contains(p));
+    let ai_chev_hovered = input.hover_pos.is_some_and(|p| ai_chevron_rect.contains(p));
 
     if input.ai_team_open {
         painter.rect_filled(ai_team_btn_rect, CornerRadius::same(7), active_pill_bg);
@@ -495,7 +525,7 @@ pub fn paint_topbar(
         ai_chevron_rect.center(),
         true,
         if ai_chev_hovered || input.ai_team_open {
-            accent
+            accent_fg
         } else {
             muted_fg
         },
@@ -517,7 +547,10 @@ pub fn paint_topbar(
             .is_some_and(|p| ai_chevron_rect.contains(p))
     {
         action = TopBarAction::ToggleAiTeamMenu;
-    } else if input.primary_click.is_some_and(|p| ai_main_rect.contains(p)) {
+    } else if input
+        .primary_click
+        .is_some_and(|p| ai_main_rect.contains(p))
+    {
         action = TopBarAction::ToggleAiTeamDrawer;
     }
     right_x -= ICON_BTN_GAP;
@@ -590,7 +623,10 @@ pub fn paint_topbar(
             // Clipped tab title text.
             let label_clip = Rect::from_min_max(
                 Pos2::new(tab_rect.min.x + 10.0, tab_rect.min.y),
-                Pos2::new((close_rect.min.x - 4.0).max(tab_rect.min.x + 10.0), tab_rect.max.y),
+                Pos2::new(
+                    (close_rect.min.x - 4.0).max(tab_rect.min.x + 10.0),
+                    tab_rect.max.y,
+                ),
             );
             let label_color = if tab.is_active { fg } else { muted_fg };
             let label_painter = painter.with_clip_rect(label_clip);
@@ -636,7 +672,11 @@ pub fn paint_topbar(
             hovering_clickable = true;
             tooltip = Some("New File");
         }
-        paint_plus_icon(&painter, plus_rect, if plus_hovered { fg } else { muted_fg });
+        paint_plus_icon(
+            &painter,
+            plus_rect,
+            if plus_hovered { fg } else { muted_fg },
+        );
         if input.primary_click.is_some_and(|p| plus_rect.contains(p)) {
             action = TopBarAction::NewBuffer;
         }

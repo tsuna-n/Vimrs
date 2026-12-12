@@ -24,10 +24,10 @@ use tokio::task::JoinHandle;
 use vimrs::config::Theme;
 use vimrs::Editor;
 use vimrs_agents::{
-    preferred_assist_provider, probe_installed_providers_fast, render_skill_injection,
-    AssistEvent, AssistRequest, AssistResponse, CodeActionKind, CodeAssistEngine, CodeContext,
-    ComplianceGuard, DetectedProvider, DiffLine, InlineCompletionRequest, InlineCompletionResult,
-    OfficialProvider, PolicyTable, Skill, SkillRegistry,
+    preferred_assist_provider, probe_installed_providers_fast, render_skill_injection, AssistEvent,
+    AssistRequest, AssistResponse, CodeActionKind, CodeAssistEngine, CodeContext, ComplianceGuard,
+    DetectedProvider, DiffLine, InlineCompletionRequest, InlineCompletionResult, OfficialProvider,
+    PolicyTable, ProviderReadiness, Skill, SkillRegistry,
 };
 use vimrs_core::{Position, Range};
 
@@ -546,11 +546,7 @@ impl CodeAssistController {
         };
         let wake = egui_ctx.cloned();
         let handle = rt.spawn(async move {
-            let result = engine
-                .request_inline_completion(req)
-                .await
-                .ok()
-                .flatten();
+            let result = engine.request_inline_completion(req).await.ok().flatten();
             let _ = tx.send(InlineOutcome { request_id, result }).await;
             if let Some(w) = wake {
                 w.request_repaint();
@@ -643,9 +639,9 @@ impl CodeAssistController {
             ctx.input_mut(|i| {
                 for entry in QUICK_ACTIONS {
                     if i.consume_key(Modifiers::NONE, entry.key) {
-                        i.events.retain(|ev| {
-                            !matches!(ev, egui::Event::Text(t) if t == entry.key_label)
-                        });
+                        i.events.retain(
+                            |ev| !matches!(ev, egui::Event::Text(t) if t == entry.key_label),
+                        );
                         triggered_quick_action = Some(entry.kind.to_code_action());
                         break;
                     }
@@ -718,22 +714,40 @@ impl CodeAssistController {
                                 self.skill_picker_open = !self.skill_picker_open;
                             }
 
-                            // Provider badge (clickable to cycle ready providers when > 1).
-                            let (prov_label, prov_fill, prov_fg) = match self.selected_provider {
-                                Some(p) => (
-                                    p.binary_name(),
-                                    palette.accent_soft,
-                                    palette.accent,
+                            // Provider badge (clickable to cycle ready providers when > 1, or
+                            // re-scan PATH when no ready provider is selected).
+                            let selected_det = self.selected_provider.and_then(|p| {
+                                self.detected_providers.iter().find(|d| d.provider == p)
+                            });
+                            let (prov_label, prov_fill, prov_fg) = match (
+                                self.selected_provider,
+                                selected_det.map(DetectedProvider::readiness),
+                            ) {
+                                (Some(p), Some(ProviderReadiness::NeedsApiKey)) => (
+                                    format!("{} · Needs API Key", p.binary_name()),
+                                    with_alpha(
+                                        palette.warning,
+                                        if palette.is_light { 0x24 } else { 0x30 },
+                                    ),
+                                    palette.warning,
                                 ),
-                                None => (
-                                    "No CLI",
-                                    with_alpha(palette.warning, if palette.is_light { 0x24 } else { 0x30 }),
+                                (Some(p), _) => (
+                                    p.binary_name().to_owned(),
+                                    palette.accent_soft,
+                                    palette.accent_fg,
+                                ),
+                                (None, _) => (
+                                    String::from("No CLI"),
+                                    with_alpha(
+                                        palette.warning,
+                                        if palette.is_light { 0x24 } else { 0x30 },
+                                    ),
                                     palette.warning,
                                 ),
                             };
                             let prov_resp = paint_clickable_pill(
                                 ui,
-                                prov_label,
+                                &prov_label,
                                 prov_fill,
                                 prov_fg,
                                 &palette,
@@ -746,16 +760,35 @@ impl CodeAssistController {
                                 .iter()
                                 .filter(|d| d.is_ready_for_orchestration())
                                 .count();
-                            let prov_tip = match self.selected_provider {
-                                Some(p) if ready_count > 1 => format!(
-                                    "Provider: {} (click to switch among {} CLIs)",
+                            let prov_tip = match (self.selected_provider, selected_det) {
+                                (Some(_), Some(det))
+                                    if det.readiness() == ProviderReadiness::NeedsApiKey =>
+                                {
+                                    det.readiness_reason()
+                                        .unwrap_or_else(|| det.policy_note.clone())
+                                }
+                                (Some(p), _) if ready_count > 1 => format!(
+                                    "Provider: {} (click to switch among {} ready CLIs)",
                                     p.display_name(),
                                     ready_count
                                 ),
-                                Some(p) => format!("Provider: {}", p.display_name()),
-                                None => {
-                                    "No official CLI detected on PATH — click to re-scan (agy, codex, opencode, claude)"
-                                        .to_owned()
+                                (Some(p), _) => format!("Provider: {}", p.display_name()),
+                                (None, _) => {
+                                    let missing_keys: Vec<String> = self
+                                        .detected_providers
+                                        .iter()
+                                        .filter(|d| d.needs_api_key())
+                                        .filter_map(DetectedProvider::readiness_reason)
+                                        .collect();
+                                    if missing_keys.is_empty() {
+                                        "No ready official CLI detected on PATH — click to re-scan (agy, codex, opencode, claude)"
+                                            .to_owned()
+                                    } else {
+                                        format!(
+                                            "{} Click to re-scan.",
+                                            missing_keys.join(" ")
+                                        )
+                                    }
                                 }
                             };
                             let _ = prov_resp.on_hover_text(prov_tip);
@@ -828,7 +861,7 @@ impl CodeAssistController {
                                                             palette.pill_bg
                                                         },
                                                         if already {
-                                                            palette.accent
+                                                            palette.accent_fg
                                                         } else {
                                                             palette.text_primary
                                                         },
@@ -1786,12 +1819,7 @@ pub fn build_code_context_from_editor(editor: &Editor) -> CodeContext {
 /// Computes the Spotlight floating palette rectangle anchored near `anchor` and strictly
 /// clamped inside `editor_rect`.
 #[must_use]
-pub fn compute_palette_rect(
-    anchor: Pos2,
-    editor_rect: Rect,
-    width: f32,
-    est_height: f32,
-) -> Rect {
+pub fn compute_palette_rect(anchor: Pos2, editor_rect: Rect, width: f32, est_height: f32) -> Rect {
     let margin = 12.0;
     let clamped_w = width.min((editor_rect.width() - margin * 2.0).max(160.0));
     let clamped_h = est_height.min((editor_rect.height() - margin * 2.0).max(120.0));
@@ -1831,8 +1859,7 @@ pub fn paint_selection_chip(
     let label_font = FontId::proportional(11.0);
     let key_font = FontId::monospace(10.0);
     let label_galley = painter.layout_no_wrap(String::from("AI"), label_font, palette.text_primary);
-    let key_galley =
-        painter.layout_no_wrap(String::from("Ctrl+K"), key_font, palette.text_muted);
+    let key_galley = painter.layout_no_wrap(String::from("Ctrl+K"), key_font, palette.text_muted);
 
     let chip_h = 24.0;
     let chip_w = 18.0 + label_galley.size().x + 8.0 + key_galley.size().x + 14.0;
@@ -1958,10 +1985,7 @@ fn build_diff_display_lines(response: &AssistResponse) -> Vec<(char, String)> {
             .collect();
     }
     if let Some(code) = &response.proposed_code {
-        return code
-            .lines()
-            .map(|line| ('+', line.to_owned()))
-            .collect();
+        return code.lines().map(|line| ('+', line.to_owned())).collect();
     }
     Vec::new()
 }
@@ -2066,12 +2090,12 @@ fn paint_quick_action_chip(
     let key_font = FontId::monospace(10.0);
     let label_font = FontId::proportional(11.5);
     let key_color = if active {
-        palette.accent
+        palette.accent_fg
     } else {
         palette.text_muted
     };
     let text_color = if active {
-        palette.accent
+        palette.accent_fg
     } else {
         palette.text_primary
     };
@@ -2158,9 +2182,7 @@ fn paint_action_button(
         )
     });
 
-    let key_w = key_galley
-        .as_ref()
-        .map_or(0.0, |g| g.size().x + 6.0);
+    let key_w = key_galley.as_ref().map_or(0.0, |g| g.size().x + 6.0);
     let size = Vec2::new(22.0 + label_galley.size().x + key_w + 10.0, 26.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
@@ -2208,10 +2230,7 @@ fn paint_action_button(
         );
         if let Some(kg) = key_galley {
             p.galley(
-                Pos2::new(
-                    text_x + label_w + 6.0,
-                    rect.center().y - kg.size().y * 0.5,
-                ),
+                Pos2::new(text_x + label_w + 6.0, rect.center().y - kg.size().y * 0.5),
                 kg,
                 if primary {
                     with_alpha(palette.accent_text, 0xCC)
@@ -2286,7 +2305,9 @@ mod tests {
             cursor_line: 9,
             cursor_col: 4,
             selection_range: Some((9, 12)),
-            selected_text: Some(String::from("fn add(a: i32, b: i32) -> i32 {\n    a - b\n}")),
+            selected_text: Some(String::from(
+                "fn add(a: i32, b: i32) -> i32 {\n    a - b\n}",
+            )),
             prefix_context: String::from("// math helpers"),
             suffix_context: String::from("fn main() {}"),
         }
@@ -2313,7 +2334,10 @@ mod tests {
     #[test]
     fn context_header_formats_selection_and_cursor_modes() {
         let sel_ctx = sample_context();
-        assert_eq!(format_context_header(&sel_ctx), "math.rs · Selection L10–L13");
+        assert_eq!(
+            format_context_header(&sel_ctx),
+            "math.rs · Selection L10–L13"
+        );
 
         let mut cursor_ctx = sel_ctx;
         cursor_ctx.selection_range = None;
@@ -2378,7 +2402,9 @@ mod tests {
     #[test]
     fn palette_open_closed_and_diff_view_render_headlessly_in_dark_and_light() {
         let exec = Arc::new(MockExecutor {
-            reply: String::from("Fixed sign bug.\n```rust\nfn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n```"),
+            reply: String::from(
+                "Fixed sign bug.\n```rust\nfn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n```",
+            ),
         });
         let engine = Arc::new(CodeAssistEngine::with_executor(exec, OfficialProvider::Agy));
 

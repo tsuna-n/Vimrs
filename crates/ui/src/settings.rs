@@ -46,6 +46,8 @@ pub struct AiSettingsState {
     pub local_cli_provider: Option<String>,
     /// Installed & Safe-Mode-ready local CLI provider binary names (e.g. `["agy", "opencode"]`).
     pub available_providers: Vec<String>,
+    /// Installed & policy-allowed CLI providers missing a required API key env var (e.g. `["claude"]`).
+    pub needs_api_key_providers: Vec<String>,
     /// Show the subtle floating `AI Ctrl+K` chip on multi-line selections.
     pub selection_quick_chip: bool,
     /// Automatically connect offline agents when sending a message in AI Team.
@@ -61,6 +63,7 @@ impl Default for AiSettingsState {
             copilot_lsp: true,
             local_cli_provider: None,
             available_providers: Vec::new(),
+            needs_api_key_providers: Vec::new(),
             selection_quick_chip: true,
             ai_team_auto_connect: true,
             loaded_skills_count: 0,
@@ -284,7 +287,10 @@ pub fn paint_settings_panel_tabbed(
     let tab_track_w = 196.0;
     let tab_track_h = 26.0;
     let tab_track = snap_rect_to_pixels(
-        Rect::from_center_size(Pos2::new(card_rect.center().x, header_y), Vec2::new(tab_track_w, tab_track_h)),
+        Rect::from_center_size(
+            Pos2::new(card_rect.center().x, header_y),
+            Vec2::new(tab_track_w, tab_track_h),
+        ),
         ppp,
     );
     let track_bg = if is_light {
@@ -340,7 +346,7 @@ pub fn paint_settings_panel_tabbed(
             paint_sparkle_icon(
                 painter,
                 icon_rect,
-                if selected { accent } else { muted },
+                if selected { palette.accent_fg } else { muted },
             );
             painter.text(
                 Pos2::new(seg_rect.center().x + 6.0, seg_rect.center().y),
@@ -390,7 +396,10 @@ pub fn paint_settings_panel_tabbed(
     let footer_top = card_rect.max.y - 50.0;
     let body_clip = Rect::from_min_max(
         Pos2::new(card_rect.min.x, card_rect.min.y + 45.0),
-        Pos2::new(card_rect.max.x, (footer_top - 2.0).max(card_rect.min.y + 45.0)),
+        Pos2::new(
+            card_rect.max.x,
+            (footer_top - 2.0).max(card_rect.min.y + 45.0),
+        ),
     );
     let body_painter = painter.with_clip_rect(body_clip);
     let body_ctx = SheetPaintCtx {
@@ -427,11 +436,17 @@ pub fn paint_settings_panel_tabbed(
 
     let btn_y = footer_top + 11.0;
     let edit_btn = snap_rect_to_pixels(
-        Rect::from_min_size(Pos2::new(card_rect.min.x + 20.0, btn_y), Vec2::new(132.0, 28.0)),
+        Rect::from_min_size(
+            Pos2::new(card_rect.min.x + 20.0, btn_y),
+            Vec2::new(132.0, 28.0),
+        ),
         ppp,
     );
     let reload_btn = snap_rect_to_pixels(
-        Rect::from_min_size(Pos2::new(edit_btn.max.x + 8.0, btn_y), Vec2::new(82.0, 28.0)),
+        Rect::from_min_size(
+            Pos2::new(edit_btn.max.x + 8.0, btn_y),
+            Vec2::new(82.0, 28.0),
+        ),
         ppp,
     );
     let save_btn = snap_rect_to_pixels(
@@ -443,9 +458,19 @@ pub fn paint_settings_panel_tabbed(
     );
 
     for (rect, label, is_primary, btn_act) in [
-        (edit_btn, "Edit config.toml", false, SettingsAction::EditConfigFile),
+        (
+            edit_btn,
+            "Edit config.toml",
+            false,
+            SettingsAction::EditConfigFile,
+        ),
         (reload_btn, "Reload", false, SettingsAction::ReloadConfig),
-        (save_btn, "Save as Default", true, SettingsAction::SaveConfig),
+        (
+            save_btn,
+            "Save as Default",
+            true,
+            SettingsAction::SaveConfig,
+        ),
     ] {
         let hov = hover_pos.is_some_and(|p| rect.contains(p));
         let bg = if is_primary {
@@ -626,14 +651,24 @@ fn paint_editor_tab_body(
             editor_cfg.copilot_enabled,
             SettingsAction::ToggleCopilot,
         ),
-        ("Line Numbers", ":set nu", editor_cfg.number, SettingsAction::ToggleNumber),
+        (
+            "Line Numbers",
+            ":set nu",
+            editor_cfg.number,
+            SettingsAction::ToggleNumber,
+        ),
         (
             "Relative Line Numbers",
             ":set rnu",
             editor_cfg.relativenumber,
             SettingsAction::ToggleRelativeNumber,
         ),
-        ("Soft Word Wrap", ":set wrap", editor_cfg.wrap, SettingsAction::ToggleWrap),
+        (
+            "Soft Word Wrap",
+            ":set wrap",
+            editor_cfg.wrap,
+            SettingsAction::ToggleWrap,
+        ),
         (
             "Expand Tabs to Spaces",
             ":set et",
@@ -783,10 +818,8 @@ fn paint_editor_tab_body(
             Pos2::new(box_rect.max.x - 27.0, box_rect.min.y + 18.0),
             Vec2::new(22.0, 22.0),
         );
-        for (btn_rect, sym, btn_act) in [
-            (dec_rect, "−", dec_action),
-            (inc_rect, "+", inc_action),
-        ] {
+        for (btn_rect, sym, btn_act) in [(dec_rect, "−", dec_action), (inc_rect, "+", inc_action)]
+        {
             let hov = hover_pos.is_some_and(|p| btn_rect.contains(p));
             painter.rect_filled(
                 btn_rect,
@@ -887,7 +920,8 @@ fn paint_ai_assist_tab_body(
 
     for (idx, (title, desc, enabled, act)) in assist_rows.into_iter().enumerate() {
         let ry = group1.min.y + idx as f32 * row_h;
-        let row_rect = Rect::from_min_size(Pos2::new(group1.min.x, ry), Vec2::new(content_w, row_h));
+        let row_rect =
+            Rect::from_min_size(Pos2::new(group1.min.x, ry), Vec2::new(content_w, row_h));
         if idx > 0 {
             painter.hline(
                 (group1.min.x + 12.0)..=(group1.max.x - 12.0),
@@ -910,7 +944,11 @@ fn paint_ai_assist_tab_body(
             muted,
         );
 
-        let sw_hov = paint_pill_switch(sctx, Pos2::new(row_rect.max.x - 30.0, row_rect.center().y), enabled);
+        let sw_hov = paint_pill_switch(
+            sctx,
+            Pos2::new(row_rect.max.x - 30.0, row_rect.center().y),
+            enabled,
+        );
         if sw_hov {
             hovering_clickable = true;
         }
@@ -970,11 +1008,19 @@ fn paint_ai_assist_tab_body(
                 .iter()
                 .any(|p| p.eq_ignore_ascii_case(name))
         });
+        let needs_key = prov_opt.is_some_and(|name| {
+            ai_state
+                .needs_api_key_providers
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(name))
+        });
         let hov = hover_pos.is_some_and(|p| pill_rect.contains(p));
         let bg = if selected {
             accent
         } else if hov {
             hover_bg
+        } else if needs_key {
+            with_alpha(palette.warning, if palette.is_light { 0x1E } else { 0x26 })
         } else {
             palette.pill_bg
         };
@@ -983,12 +1029,21 @@ fn paint_ai_assist_tab_body(
             painter.rect_stroke(
                 pill_rect,
                 CornerRadius::same(6),
-                Stroke::new(1.0 / ppp, border),
+                Stroke::new(
+                    1.0 / ppp,
+                    if needs_key {
+                        with_alpha(palette.warning, 0x99)
+                    } else {
+                        border
+                    },
+                ),
                 StrokeKind::Inside,
             );
         }
         let text_col = if selected {
             palette.accent_text
+        } else if needs_key {
+            palette.warning
         } else if installed {
             fg
         } else {
@@ -1011,20 +1066,38 @@ fn paint_ai_assist_tab_body(
         }
     }
 
-    let detected_note = if ai_state.available_providers.is_empty() {
-        String::from("Auto selects the best installed official CLI on PATH (agy, codex, opencode, claude).")
-    } else {
-        format!(
-            "Detected on PATH: {}",
-            ai_state.available_providers.join(", ")
-        )
+    let detected_note = match (
+        ai_state.available_providers.is_empty(),
+        ai_state.needs_api_key_providers.is_empty(),
+    ) {
+        (true, true) => String::from(
+            "Auto selects the best ready official CLI on PATH (agy, codex, opencode, claude).",
+        ),
+        (true, false) => format!(
+            "Needs API Key: {} (set env var or install another official CLI)",
+            ai_state.needs_api_key_providers.join(", ")
+        ),
+        (false, true) => format!("Ready on PATH: {}", ai_state.available_providers.join(", ")),
+        (false, false) => format!(
+            "Ready: {}  ·  Needs API Key: {}",
+            ai_state.available_providers.join(", "),
+            ai_state.needs_api_key_providers.join(", ")
+        ),
     };
-    painter.text(
+    let note_clip = Rect::from_min_max(
+        Pos2::new(prov_card.min.x + 10.0, prov_card.min.y + 42.0),
+        Pos2::new(prov_card.max.x - 10.0, prov_card.max.y - 2.0),
+    );
+    painter.with_clip_rect(note_clip).text(
         Pos2::new(prov_card.min.x + 12.0, prov_card.min.y + 53.0),
         egui::Align2::LEFT_CENTER,
         detected_note,
         FontId::proportional(10.5),
-        muted,
+        if ai_state.available_providers.is_empty() && !ai_state.needs_api_key_providers.is_empty() {
+            palette.warning
+        } else {
+            muted
+        },
     );
 
     y = prov_card.max.y + 16.0;
@@ -1093,7 +1166,10 @@ fn paint_ai_assist_tab_body(
     let reload_w = 116.0_f32.min((content_w * 0.34).max(96.0));
     let reload_skills_rect = snap_rect_to_pixels(
         Rect::from_center_size(
-            Pos2::new(skill_row.max.x - reload_w * 0.5 - 12.0, skill_row.center().y),
+            Pos2::new(
+                skill_row.max.x - reload_w * 0.5 - 12.0,
+                skill_row.center().y,
+            ),
             Vec2::new(reload_w, 26.0),
         ),
         ppp,
@@ -1105,7 +1181,10 @@ fn paint_ai_assist_tab_body(
     paint_skill_icon(painter, skill_icon_rect, accent);
     let skill_text_clip = Rect::from_min_max(
         Pos2::new(skill_row.min.x + 34.0, skill_row.min.y),
-        Pos2::new((reload_skills_rect.min.x - 8.0).max(skill_row.min.x + 40.0), skill_row.max.y),
+        Pos2::new(
+            (reload_skills_rect.min.x - 8.0).max(skill_row.min.x + 40.0),
+            skill_row.max.y,
+        ),
     );
     let skill_text_painter = painter.with_clip_rect(skill_text_clip);
     skill_text_painter.text(
@@ -1140,12 +1219,18 @@ fn paint_ai_assist_tab_body(
         StrokeKind::Inside,
     );
     let ref_icon_rect = Rect::from_center_size(
-        Pos2::new(reload_skills_rect.min.x + 15.0, reload_skills_rect.center().y),
+        Pos2::new(
+            reload_skills_rect.min.x + 15.0,
+            reload_skills_rect.center().y,
+        ),
         Vec2::splat(13.0),
     );
     paint_refresh_icon(painter, ref_icon_rect, fg);
     painter.text(
-        Pos2::new(reload_skills_rect.min.x + 26.0, reload_skills_rect.center().y),
+        Pos2::new(
+            reload_skills_rect.min.x + 26.0,
+            reload_skills_rect.center().y,
+        ),
         egui::Align2::LEFT_CENTER,
         "Reload Skills",
         FontId::proportional(11.5),
@@ -1205,7 +1290,7 @@ fn paint_ai_assist_tab_body(
             egui::Align2::LEFT_CENTER,
             keys,
             FontId::monospace(10.5),
-            accent,
+            palette.accent_fg,
         );
         cell_painter.text(
             Pos2::new(sx + key_col_w, sy),
@@ -1223,7 +1308,12 @@ fn paint_ai_assist_tab_body(
     let quick_h = 30.0;
     type QuickIconFn = fn(&egui::Painter, Rect, Color32);
     let quick_buttons: [(&str, QuickIconFn, bool, AiSettingsAction); 3] = [
-        ("Open AI Team", paint_ai_team_icon, false, AiSettingsAction::OpenAiTeam),
+        (
+            "Open AI Team",
+            paint_ai_team_icon,
+            false,
+            AiSettingsAction::OpenAiTeam,
+        ),
         (
             "Safe Mode",
             paint_shield_icon,
@@ -1252,7 +1342,7 @@ fn paint_ai_assist_tab_body(
         } else {
             palette.pill_bg
         };
-        let label_col = if accent_style { accent } else { fg };
+        let label_col = if accent_style { palette.accent_fg } else { fg };
         painter.rect_filled(btn_rect, CornerRadius::same(7), fill);
         painter.rect_stroke(
             btn_rect,
@@ -1295,13 +1385,16 @@ fn paint_pill_switch(sctx: &SheetPaintCtx<'_>, center: Pos2, enabled: bool) -> b
         Rect::from_center_size(center, Vec2::new(34.0, 18.0)),
         sctx.ppp,
     );
-    let sw_hovered = sctx.hover_pos.is_some_and(|p| sw_rect.expand(4.0).contains(p));
+    let sw_hovered = sctx
+        .hover_pos
+        .is_some_and(|p| sw_rect.expand(4.0).contains(p));
     let sw_bg = if enabled {
         sctx.palette.accent
     } else {
         sctx.palette.border_strong
     };
-    sctx.painter.rect_filled(sw_rect, CornerRadius::same(9), sw_bg);
+    sctx.painter
+        .rect_filled(sw_rect, CornerRadius::same(9), sw_bg);
     let knob_x = if enabled {
         sw_rect.max.x - 9.0
     } else {
@@ -1400,9 +1493,9 @@ mod tests {
             assert_eq!(ghost_act, Some(AiSettingsAction::ToggleInlineGhostText));
             assert_eq!(
                 provider_act,
-                Some(AiSettingsAction::SelectLocalCliProvider(Some(String::from(
-                    "agy"
-                ))))
+                Some(AiSettingsAction::SelectLocalCliProvider(Some(
+                    String::from("agy")
+                )))
             );
             assert_eq!(reload_act, Some(AiSettingsAction::ReloadLocalSkills));
             assert_eq!(open_team_act, Some(AiSettingsAction::OpenAiTeam));

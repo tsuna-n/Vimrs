@@ -5,7 +5,7 @@
 //! so they render crisply in both `macos-dark` and `macos-light`.
 
 use egui::{Color32, CornerRadius, Margin, Pos2, Rect, RichText, Stroke, Vec2};
-use vimrs_agents::{OfficialProvider, SafetyLevel, TeamConfig, TeamPresetId};
+use vimrs_agents::{OfficialProvider, ProviderReadiness, SafetyLevel, TeamConfig, TeamPresetId};
 
 use crate::agents_panel::{
     evaluate_provider_auth_options, launch_login_in_terminal, AiTeamAction, AiTeamController,
@@ -1211,13 +1211,28 @@ pub(crate) fn show_accounts_safety_modal(
             for det in &detected {
                 card_frame(palette).show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    let readiness = det.readiness();
+                    let reason = det.readiness_reason();
                     ui.horizontal(|ui| {
-                        let dot_color = if det.is_ready_for_orchestration() {
-                            palette.success
-                        } else if !det.installed {
-                            palette.text_muted
-                        } else {
-                            palette.danger
+                        let (dot_color, pill_fill, pill_fg) = match readiness {
+                            ProviderReadiness::Ready => (
+                                palette.success,
+                                with_alpha(palette.success, 28),
+                                palette.success,
+                            ),
+                            ProviderReadiness::NeedsApiKey => (
+                                palette.warning,
+                                with_alpha(palette.warning, 32),
+                                palette.warning,
+                            ),
+                            ProviderReadiness::PolicyBlocked => (
+                                palette.danger,
+                                with_alpha(palette.danger, 28),
+                                palette.danger,
+                            ),
+                            ProviderReadiness::NotInstalled => {
+                                (palette.text_muted, palette.pill_bg, palette.text_muted)
+                            }
                         };
                         status_dot(ui, dot_color, false);
                         ui.label(
@@ -1232,16 +1247,14 @@ pub(crate) fn show_accounts_safety_modal(
                             palette.pill_bg,
                             palette.text_secondary,
                         );
+                        let status_badge =
+                            pill_badge(ui, det.status_label(), pill_fill, pill_fg);
+                        if let Some(ref why) = reason {
+                            status_badge.on_hover_text(why);
+                        } else if let Some(ref bin_path) = det.binary_path {
+                            status_badge.on_hover_text(bin_path.display().to_string());
+                        }
                         if det.installed {
-                            let badge = pill_badge(
-                                ui,
-                                "Installed",
-                                with_alpha(palette.success, 28),
-                                palette.success,
-                            );
-                            if let Some(ref bin_path) = det.binary_path {
-                                badge.on_hover_text(bin_path.display().to_string());
-                            }
                             if let Some(ref version) = det.version {
                                 let trimmed = version.trim();
                                 if !trimmed.is_empty() {
@@ -1255,8 +1268,6 @@ pub(crate) fn show_accounts_safety_modal(
                                     .on_hover_text(trimmed);
                                 }
                             }
-                        } else {
-                            pill_badge(ui, "Not Found", palette.pill_bg, palette.text_muted);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
@@ -1279,10 +1290,15 @@ pub(crate) fn show_accounts_safety_modal(
                             }
                         });
                     });
+                    let note_text = reason.as_deref().unwrap_or(&det.policy_note);
                     ui.label(
-                        RichText::new(&det.policy_note)
+                        RichText::new(note_text)
                             .size(10.5)
-                            .color(palette.text_muted),
+                            .color(if readiness == ProviderReadiness::NeedsApiKey {
+                                palette.warning
+                            } else {
+                                palette.text_muted
+                            }),
                     );
                 });
                 ui.add_space(4.0);

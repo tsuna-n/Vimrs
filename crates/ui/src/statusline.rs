@@ -280,12 +280,15 @@ fn paint_statusline_core(
     );
 
     // 2. Left side: mode badge.
-    let (badge_color, mode_label) =
-        if view.vim_mode || matches!(status.mode, Mode::CommandLine(_)) {
-            (mode_badge_color(status.mode, theme), status.mode.display_name())
-        } else {
-            (theme.ui.statusline_mode_normal, "STANDARD")
-        };
+    let (badge_color, mode_label) = if view.vim_mode || matches!(status.mode, Mode::CommandLine(_))
+    {
+        (
+            mode_badge_color(status.mode, theme),
+            status.mode.display_name(),
+        )
+    } else {
+        (theme.ui.statusline_mode_normal, "STANDARD")
+    };
     let badge_fg = contrasting_badge_fg(badge_color, theme);
     let mode_galley = painter_clipped.layout_no_wrap(mode_label.to_owned(), badge_font, badge_fg);
     let badge_h = (rect.height() - 6.0).clamp(16.0, 20.0);
@@ -344,8 +347,7 @@ fn paint_statusline_core(
     );
 
     right_cursor_x -= SEGMENT_PAD_X;
-    let ft_galley =
-        painter_clipped.layout_no_wrap(status.filetype.to_owned(), ui_font.clone(), fg);
+    let ft_galley = painter_clipped.layout_no_wrap(status.filetype.to_owned(), ui_font.clone(), fg);
     right_cursor_x -= ft_galley.size().x;
     painter_clipped.galley(
         egui::Pos2::new(right_cursor_x, center_y - ft_galley.size().y * 0.5),
@@ -373,7 +375,8 @@ fn paint_statusline_core(
     right_cursor_x -= SEGMENT_PAD_X;
     let vim_label = if view.vim_mode { "Vim: On" } else { "Vim: Off" };
     let vim_color = if view.vim_mode { accent_fg } else { muted_fg };
-    let vim_galley = painter_clipped.layout_no_wrap(vim_label.to_owned(), ui_font.clone(), vim_color);
+    let vim_galley =
+        painter_clipped.layout_no_wrap(vim_label.to_owned(), ui_font.clone(), vim_color);
     let pill_h = (rect.height() - 6.0).clamp(16.0, 20.0);
     let vim_w = vim_galley.size().x + 12.0;
     right_cursor_x -= vim_w;
@@ -387,7 +390,11 @@ fn paint_statusline_core(
         );
         let vim_hovered = view.hover_pos.is_some_and(|p| vim_rect.contains(p));
         if view.vim_mode {
-            painter_clipped.rect_filled(vim_rect, egui::CornerRadius::same(5), palette.pill_active_bg);
+            painter_clipped.rect_filled(
+                vim_rect,
+                egui::CornerRadius::same(5),
+                palette.pill_active_bg,
+            );
         } else if vim_hovered {
             painter_clipped.rect_filled(vim_rect, egui::CornerRadius::same(5), palette.hover_bg);
         }
@@ -413,9 +420,8 @@ fn paint_statusline_core(
             } else {
                 palette.text_muted
             };
-            let fill = active.then(|| {
-                with_alpha(fg_col, if palette.is_light { 0x1E } else { 0x26 })
-            });
+            let fill =
+                active.then(|| with_alpha(fg_col, if palette.is_light { 0x1E } else { 0x26 }));
             (label.to_owned(), fg_col, fill)
         }
         AiPillConfig::Unified(ai_status) => {
@@ -427,7 +433,7 @@ fn paint_statusline_core(
                         if palette.is_light { 0x1E } else { 0x26 },
                     )),
                 ),
-                AiAssistStatus::LocalCli(_) => (palette.accent, Some(palette.accent_soft)),
+                AiAssistStatus::LocalCli(_) => (palette.accent_fg, Some(palette.accent_soft)),
                 AiAssistStatus::Thinking(_) => (
                     palette.warning,
                     Some(with_alpha(
@@ -503,8 +509,16 @@ fn paint_statusline_core(
 
     // Wrap pill.
     right_cursor_x -= SEGMENT_PAD_X + 2.0;
-    let wrap_label = if view.wrap_enabled { "Wrap: On" } else { "Wrap" };
-    let wrap_color = if view.wrap_enabled { accent_fg } else { muted_fg };
+    let wrap_label = if view.wrap_enabled {
+        "Wrap: On"
+    } else {
+        "Wrap"
+    };
+    let wrap_color = if view.wrap_enabled {
+        accent_fg
+    } else {
+        muted_fg
+    };
     let wrap_galley =
         painter_clipped.layout_no_wrap(wrap_label.to_owned(), ui_font.clone(), wrap_color);
     let wrap_w = wrap_galley.size().x + 12.0;
@@ -519,7 +533,11 @@ fn paint_statusline_core(
         );
         let wrap_hovered = view.hover_pos.is_some_and(|p| wrap_rect.contains(p));
         if view.wrap_enabled {
-            painter_clipped.rect_filled(wrap_rect, egui::CornerRadius::same(5), palette.pill_active_bg);
+            painter_clipped.rect_filled(
+                wrap_rect,
+                egui::CornerRadius::same(5),
+                palette.pill_active_bg,
+            );
         } else if wrap_hovered {
             painter_clipped.rect_filled(wrap_rect, egui::CornerRadius::same(5), palette.hover_bg);
         }
@@ -761,7 +779,10 @@ mod tests {
                     }
                 });
             }
-            assert!(got_open, "expected primary click on AI Assist pill to open Code Assist");
+            assert!(
+                got_open,
+                "expected primary click on AI Assist pill to open Code Assist"
+            );
             assert!(
                 got_toggle,
                 "expected secondary click on AI Assist pill to toggle inline assist"
