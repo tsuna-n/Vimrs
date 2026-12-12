@@ -109,6 +109,10 @@ pub enum UiPanelRequest {
     OpenAgents,
     /// Stop all running AI agents immediately (`:AgentStop`).
     AgentStop,
+    /// Open the floating AI Code Assist palette (`:Assist`).
+    OpenCodeAssist,
+    /// Open the AI Team Local Skills browser tab (`:Skills`).
+    OpenSkills,
     /// Run the saved active source file in an external terminal (`:Runcode [args...]`).
     Runcode(Vec<String>),
 }
@@ -1257,6 +1261,15 @@ impl Editor {
         self.handle_cmdline_event(CommandLineEvent::Open(CommandLineKind::Ex));
         self.cmdline.text = String::from("w ");
         self.cmdline.cursor_col = 2;
+    }
+
+    /// Copies arbitrary `text` to the configured clipboard backend and updates the status notice.
+    pub fn copy_text_to_clipboard(&mut self, text: &str) {
+        if let Err(err) = self.clipboard.set_text(text) {
+            self.set_error(format!("Copy failed: {err}"));
+        } else {
+            self.set_info("Copied to clipboard".to_owned());
+        }
     }
 
     /// Copies the active selection (or current line if nothing is selected) to the system clipboard.
@@ -2416,6 +2429,12 @@ impl Editor {
                 self.pending_ui_request = UiPanelRequest::AgentStop;
                 self.set_info("หยุดการทำงานของทีม AI ทั้งหมดแล้ว (Stop All)".to_string());
             }
+            ExCommand::OpenCodeAssist => {
+                self.pending_ui_request = UiPanelRequest::OpenCodeAssist;
+            }
+            ExCommand::OpenSkills => {
+                self.pending_ui_request = UiPanelRequest::OpenSkills;
+            }
             ExCommand::Split { vertical, path } => {
                 let dir = if vertical {
                     SplitDirection::Vertical
@@ -3529,5 +3548,25 @@ mod tests {
             ed.active_buffer().text(),
             "fn add(a: i32, b: i32) -> i32 {\n    a - b\n}"
         );
+    }
+
+    #[test]
+    fn ex_assist_and_skills_emit_ui_panel_requests() {
+        let mut ed = Editor::with_text("let x = 1;\n");
+        ed.handle_keys(":Assist<CR>").expect("run :Assist");
+        assert_eq!(ed.take_ui_request(), UiPanelRequest::OpenCodeAssist);
+        assert_eq!(ed.take_ui_request(), UiPanelRequest::None);
+
+        ed.handle_keys(":Skills<CR>").expect("run :Skills");
+        assert_eq!(ed.take_ui_request(), UiPanelRequest::OpenSkills);
+        assert_eq!(ed.take_ui_request(), UiPanelRequest::None);
+    }
+
+    #[test]
+    fn copy_text_to_clipboard_round_trips_through_clipboard() {
+        let mut ed = Editor::with_text("");
+        ed.copy_text_to_clipboard("fn hello() {}");
+        ed.paste_clipboard();
+        assert_eq!(ed.active_buffer().text(), "fn hello() {}");
     }
 }

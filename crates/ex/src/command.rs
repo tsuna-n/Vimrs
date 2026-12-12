@@ -210,6 +210,10 @@ pub enum ExCommand {
     OpenAgents,
     /// Immediately trigger Stop All across all running AI agents (`:AgentStop`).
     AgentStop,
+    /// Open the floating AI Code Assist palette (`:Assist` / `:assist`).
+    OpenCodeAssist,
+    /// Open the AI Team Local Skills browser tab (`:Skills` / `:skills`).
+    OpenSkills,
 }
 
 /// Parses an Ex command string (with or without a leading `:`) into an [`ExCommand`].
@@ -525,6 +529,16 @@ fn parse_regular_command(rest: &str) -> Result<ExCommand, ExError> {
             reject_force(verb, force)?;
             reject_args(verb, args)?;
             Ok(ExCommand::AgentStop)
+        }
+        "Assist" | "assist" | "CodeAssist" | "codeassist" => {
+            reject_force(verb, force)?;
+            reject_args(verb, args)?;
+            Ok(ExCommand::OpenCodeAssist)
+        }
+        "Skills" | "skills" => {
+            reject_force(verb, force)?;
+            reject_args(verb, args)?;
+            Ok(ExCommand::OpenSkills)
         }
         _ => Err(ExError::UnknownCommand(rest.to_string())),
     }
@@ -1051,6 +1065,28 @@ mod tests {
         assert_eq!(parse(":agents").unwrap(), ExCommand::OpenAgents);
         assert_eq!(parse(":AgentStop").unwrap(), ExCommand::AgentStop);
         assert_eq!(parse(":agentstop").unwrap(), ExCommand::AgentStop);
+        assert_eq!(parse(":Assist").unwrap(), ExCommand::OpenCodeAssist);
+        assert_eq!(parse(":assist").unwrap(), ExCommand::OpenCodeAssist);
+        assert_eq!(parse(":CodeAssist").unwrap(), ExCommand::OpenCodeAssist);
+        assert_eq!(parse(":codeassist").unwrap(), ExCommand::OpenCodeAssist);
+        assert_eq!(parse(":Skills").unwrap(), ExCommand::OpenSkills);
+        assert_eq!(parse(":skills").unwrap(), ExCommand::OpenSkills);
+        assert!(matches!(
+            parse(":Assist!"),
+            Err(ExError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            parse(":Assist extra"),
+            Err(ExError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            parse(":Skills!"),
+            Err(ExError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            parse(":Skills extra"),
+            Err(ExError::InvalidArgument(_))
+        ));
     }
 
     #[test]
