@@ -1591,7 +1591,7 @@ pub fn capture_editor_context(editor: &Editor) -> (CodeContext, Option<Range>) {
     let cursor = editor.active_window().cursor.pos;
     let total_lines = buf.len_lines();
 
-    let (selected_text, replace_range, selection_range, prefix_end_line, suffix_start_line) =
+    let (selected_text, replace_range, selection_range, prefix_anchor, suffix_anchor) =
         if let Some((text, range)) = editor.selected_text_and_range() {
             let start_line = range.start.line;
             let end_line = if range.end.col_grapheme == 0 && range.end.line > range.start.line {
@@ -1603,38 +1603,45 @@ pub fn capture_editor_context(editor: &Editor) -> (CodeContext, Option<Range>) {
                 Some(text),
                 Some(range),
                 Some((start_line, end_line)),
-                start_line,
-                end_line.saturating_add(1),
+                range.start,
+                range.end,
             )
         } else {
-            (
-                None,
-                None,
-                None,
-                cursor.line,
-                cursor.line.saturating_add(1),
-            )
+            (None, None, None, cursor, cursor)
         };
 
-    let prefix_start = prefix_end_line.saturating_sub(MAX_CONTEXT_LINES);
-    let mut prefix_lines = Vec::new();
-    for line_idx in prefix_start..prefix_end_line.min(total_lines) {
-        if let Some(line) = buf.line_text(line_idx) {
-            prefix_lines.push(line);
-        }
-    }
-    let prefix_context = clamp_tail_chars(&prefix_lines.join("\n"), MAX_CONTEXT_CHARS);
+    let prefix_start_line = prefix_anchor.line.saturating_sub(MAX_CONTEXT_LINES);
+    let prefix_start_byte = buf.pos_to_byte(Position::new(prefix_start_line, 0));
+    let prefix_end_byte = buf.pos_to_byte(prefix_anchor);
+    let prefix_context = if prefix_end_byte > prefix_start_byte {
+        let raw = buf
+            .rope()
+            .byte_slice(prefix_start_byte..prefix_end_byte)
+            .to_string();
+        clamp_tail_chars(&raw, MAX_CONTEXT_CHARS)
+    } else {
+        String::new()
+    };
 
-    let suffix_end = suffix_start_line
+    let suffix_end_line = suffix_anchor
+        .line
         .saturating_add(MAX_CONTEXT_LINES)
         .min(total_lines);
-    let mut suffix_lines = Vec::new();
-    for line_idx in suffix_start_line.min(total_lines)..suffix_end {
-        if let Some(line) = buf.line_text(line_idx) {
-            suffix_lines.push(line);
-        }
-    }
-    let suffix_context = clamp_head_chars(&suffix_lines.join("\n"), MAX_CONTEXT_CHARS);
+    let suffix_start_byte = buf.pos_to_byte(suffix_anchor);
+    let suffix_end_byte = if suffix_end_line >= total_lines {
+        buf.rope().len_bytes()
+    } else {
+        buf.pos_to_byte(Position::new(suffix_end_line, 0))
+    };
+    let suffix_context = if suffix_end_byte > suffix_start_byte {
+        let raw = buf
+            .rope()
+            .byte_slice(suffix_start_byte..suffix_end_byte)
+            .to_string();
+        clamp_head_chars(&raw, MAX_CONTEXT_CHARS)
+    } else {
+        String::new()
+    };
 
     let ctx = CodeContext {
         file_path: buf.path().map(Path::to_path_buf),
@@ -2202,7 +2209,50 @@ mod tests {
             "line 1\nline 2\nline 3\nline 4",
         );
         let (ctx, _range) = capture_editor_context(&editor);
-        assert!(!ctx.prefix_context.is_empty() || !ctx.suffix_context.is_empty());
+        assert!(ctx.prefix_context.contains("line 1"));
+        assert_eq!(
+            format!("{}{}", ctx.prefix_context, ctx.suffix_context),
+            "line 1\nline 2\nline 3\nline 4"
+        );
+    }
+
+    #[test]
+    fn capture_editor_context_splits_single_and_mid_line_at_cursor_and_selection() {
+        // 1. Single-line buffer split at mid-line cursor.
+        let mut editor = Editor::new(Config::default());
+        let _ = editor.replace_range(
+            Range::new(Position::new(0, 0), Position::new(0, 0)),
+            "let sum = a + b;",
+        );
+        let win_id = editor.active_window_id();
+        editor.set_cursor_in_window(win_id, Position::new(0, 10));
+        let (ctx, range) = capture_editor_context(&editor);
+        assert!(range.is_none());
+        assert_eq!(ctx.cursor_line, 0);
+        assert_eq!(ctx.cursor_col, 10);
+        assert_eq!(ctx.prefix_context, "let sum = ");
+        assert_eq!(ctx.suffix_context, "a + b;");
+
+        // 2. Multi-line buffer split at mid-line cursor preserves same-line prefix & suffix.
+        let mut multi = Editor::new(Config::default());
+        let _ = multi.replace_range(
+            Range::new(Position::new(0, 0), Position::new(0, 0)),
+            "fn demo() {\n    let x = foo(bar);\n}",
+        );
+        let multi_win = multi.active_window_id();
+        multi.set_cursor_in_window(multi_win, Position::new(1, 12));
+        let (ctx_m, _) = capture_editor_context(&multi);
+        assert_eq!(ctx_m.prefix_context, "fn demo() {\n    let x = ");
+        assert_eq!(ctx_m.suffix_context, "foo(bar);\n}");
+
+        // 3. Partial-line selection preserves non-selected same-line prefix & suffix.
+        multi.begin_mouse_selection(multi_win, Position::new(1, 12));
+        multi.extend_mouse_selection(multi_win, Position::new(1, 12), Position::new(1, 19));
+        let (ctx_sel, sel_range) = capture_editor_context(&multi);
+        assert!(sel_range.is_some());
+        assert_eq!(ctx_sel.selected_text.as_deref(), Some("foo(bar)"));
+        assert_eq!(ctx_sel.prefix_context, "fn demo() {\n    let x = ");
+        assert_eq!(ctx_sel.suffix_context, ";\n}");
     }
 
     #[test]
