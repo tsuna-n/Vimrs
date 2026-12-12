@@ -1306,6 +1306,18 @@ impl AiTeamController {
                     &format!("↪ '{from}' ส่งต่อให้ '{to}' (ชั้นที่ {depth})"),
                 );
             }
+            RoomEvent::TurnChunk { .. } => {}
+            RoomEvent::SkillInvoked {
+                channel,
+                skill_name,
+                targets,
+            } => {
+                let target_list = targets.join(", ");
+                self.push_system_entry(
+                    &channel,
+                    &format!("Invoked skill /{skill_name} -> {target_list}"),
+                );
+            }
             RoomEvent::RunFinished { .. } => {
                 self.is_running = false;
             }
