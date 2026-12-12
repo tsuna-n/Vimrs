@@ -492,11 +492,19 @@ impl AcpSession {
                         let _ = tx.send(Ok((session_id_str.clone(), was_resumed)));
                     }
 
-                    // Forward out-of-band `session/cancel` notifications even while a prompt is active.
+                    // Forward out-of-band `session/cancel` notifications even while a prompt is active,
+                    // and immediately release any active streaming chunk sender so callers never hang.
                     let cancel_cx = connection.clone();
                     let cancel_session_id = session_id.clone();
+                    let cancel_chunk_tx = Arc::clone(&active_chunk_tx);
                     let _ = connection.spawn(async move {
                         while cancel_rx.recv().await.is_some() {
+                            {
+                                let mut sink = cancel_chunk_tx
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                *sink = None;
+                            }
                             let _ = cancel_cx
                                 .send_notification(CancelNotification::new(
                                     cancel_session_id.clone(),

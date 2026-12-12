@@ -21,7 +21,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_client_protocol::v1::schema::{ContentBlock, SessionUpdate};
 use futures::future::BoxFuture;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 
@@ -390,7 +389,6 @@ pub struct AcpAssistExecutor {
     compliance: Arc<ComplianceGuard>,
     session: AsyncMutex<Option<Arc<ManagedAgent>>>,
     active_agent: Mutex<Option<Arc<ManagedAgent>>>,
-    active_chunk_tx: Arc<Mutex<Option<mpsc::Sender<String>>>>,
 }
 
 impl std::fmt::Debug for AcpAssistExecutor {
@@ -441,7 +439,6 @@ impl AcpAssistExecutor {
             compliance,
             session: AsyncMutex::new(None),
             active_agent: Mutex::new(None),
-            active_chunk_tx: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -455,23 +452,10 @@ impl AcpAssistExecutor {
         let (perm_tx, mut perm_rx) =
             mpsc::channel::<PermissionRequestEvent>(DEFAULT_PERMISSION_CHANNEL_CAPACITY);
 
-        let chunk_slot = Arc::clone(&self.active_chunk_tx);
+        // Drain ACP event notifications so the bounded event channel never backpressures;
+        // streaming text chunks are delivered directly via `ManagedAgent::send_prompt_streaming`.
         tokio::spawn(async move {
-            while let Some(evt) = event_rx.recv().await {
-                if let AgentEvent::Update { update, .. } = evt {
-                    if let SessionUpdate::AgentMessageChunk(chunk) = *update {
-                        if let ContentBlock::Text(text) = chunk.content {
-                            let tx_opt = chunk_slot
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .clone();
-                            if let Some(tx) = tx_opt {
-                                let _ = tx.send(text.text).await;
-                            }
-                        }
-                    }
-                }
-            }
+            while event_rx.recv().await.is_some() {}
         });
 
         // Code Assist runs read-only: reject unsolicited tool execution requests immediately
@@ -512,21 +496,7 @@ impl AssistExecutor for AcpAssistExecutor {
         Box::pin(async move {
             self.compliance.rate_guard().record_user_interaction();
             let agent = self.ensure_agent().await?;
-            {
-                let mut sink = self
-                    .active_chunk_tx
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                *sink = chunk_tx;
-            }
-            let result = agent.send_prompt_with_text(prompt_owned).await;
-            {
-                let mut sink = self
-                    .active_chunk_tx
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                *sink = None;
-            }
+            let result = agent.send_prompt_streaming(prompt_owned, chunk_tx).await;
             match result {
                 Ok(turn) => Ok(turn.text),
                 Err(err) => {
@@ -686,12 +656,11 @@ impl CodeAssistEngine {
             res = tokio::time::timeout(self.action_timeout, self.executor.run_prompt(&prompt, chunk_tx)) => res,
         };
 
-        if let Some(h) = fwd_handle {
-            let _ = h.await;
-        }
-
         match outcome {
             Ok(Ok(raw)) => {
+                if let Some(h) = fwd_handle {
+                    let _ = h.await;
+                }
                 let response = parse_assist_response(
                     request_id,
                     req.action,
@@ -702,6 +671,9 @@ impl CodeAssistEngine {
                 Ok(response)
             }
             Ok(Err(err)) => {
+                if let Some(h) = fwd_handle {
+                    let _ = h.await;
+                }
                 let msg = err.to_string();
                 emit_assist(
                     evt_tx,
@@ -715,6 +687,9 @@ impl CodeAssistEngine {
             }
             Err(_) => {
                 self.executor.cancel();
+                if let Some(h) = fwd_handle {
+                    h.abort();
+                }
                 let err = AgentsError::Timeout(self.action_timeout);
                 emit_assist(
                     evt_tx,
@@ -1264,5 +1239,73 @@ mod tests {
             }
         }
         assert!(saw_cancelled);
+    }
+
+    struct HungAssistExecutor {
+        held_sender: Mutex<Option<mpsc::Sender<String>>>,
+        cancelled: Arc<AtomicBool>,
+    }
+
+    impl AssistExecutor for HungAssistExecutor {
+        fn run_prompt<'a>(
+            &'a self,
+            _prompt: &'a str,
+            chunk_tx: Option<mpsc::Sender<String>>,
+        ) -> BoxFuture<'a, Result<String, AgentsError>> {
+            // Hold `chunk_tx` open past the engine timeout to prove `run_action` aborts its
+            // chunk forwarder rather than deadlocking on `fwd_handle.await`.
+            *self.held_sender.lock().expect("lock held_sender") = chunk_tx;
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok("never".to_string())
+            })
+        }
+
+        fn cancel(&self) {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn timeout_with_held_chunk_sender_aborts_without_deadlocking() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let exec = Arc::new(HungAssistExecutor {
+            held_sender: Mutex::new(None),
+            cancelled: Arc::clone(&cancelled),
+        });
+        let engine = CodeAssistEngine::with_executor(exec, OfficialProvider::Agy)
+            .with_timeouts(Duration::from_millis(60), Duration::from_millis(60));
+        let (tx, mut rx) = mpsc::channel(16);
+
+        let started = tokio::time::Instant::now();
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            engine.run_action(
+                AssistRequest {
+                    id: 77,
+                    action: CodeActionKind::Refactor,
+                    instruction: String::new(),
+                    context: sample_context(),
+                    skills: Vec::new(),
+                },
+                Some(&tx),
+            ),
+        )
+        .await
+        .expect("timeout must not deadlock waiting on held chunk_tx")
+        .expect_err("must time out");
+
+        assert!(matches!(err, AgentsError::Timeout(_)));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(cancelled.load(Ordering::SeqCst));
+
+        drop(tx);
+        let mut saw_failed = false;
+        while let Some(evt) = rx.recv().await {
+            if matches!(evt, AssistEvent::Failed { request_id: 77, .. }) {
+                saw_failed = true;
+            }
+        }
+        assert!(saw_failed);
     }
 }
