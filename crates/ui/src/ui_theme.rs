@@ -39,7 +39,10 @@ pub struct AiPalette {
     pub accent: Color32,
     /// Soft translucent accent tint for active chips, focus rings, and selections.
     pub accent_soft: Color32,
-    /// High-contrast foreground text painted over solid `accent` fills.
+    /// High-contrast accent foreground (WCAG AA >= 4.5:1) for text and icons over translucent
+    /// `accent_soft`, `pill_active_bg`, and `elevated_bg` surfaces in both light and dark themes.
+    pub accent_fg: Color32,
+    /// High-contrast foreground text painted strictly over solid `accent` fills.
     pub accent_text: Color32,
     /// Semantic green (connected, compliant, completed, allowed).
     pub success: Color32,
@@ -165,6 +168,21 @@ impl AiPalette {
             Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 0x0E)
         };
         let pill_active_bg = with_alpha(accent, if is_light { 0x24 } else { 0x36 });
+        let accent_fg = ensure_accent_fg_contrast(
+            accent,
+            &[
+                surface_bg,
+                card_bg,
+                elevated_bg,
+                composite_over(accent_soft, surface_bg),
+                composite_over(accent_soft, card_bg),
+                composite_over(accent_soft, elevated_bg),
+                composite_over(pill_active_bg, surface_bg),
+                composite_over(pill_active_bg, elevated_bg),
+            ],
+            is_light,
+            text_primary,
+        );
         let hover_bg = if is_light {
             Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x12)
         } else {
@@ -189,6 +207,7 @@ impl AiPalette {
             text_muted,
             accent,
             accent_soft,
+            accent_fg,
             accent_text,
             success,
             warning,
@@ -240,7 +259,7 @@ pub fn apply_egui_theme_visuals(ctx: &egui::Context, theme: &Theme) {
     visuals.faint_bg_color = p.card_bg;
     visuals.code_bg_color = p.code_bg;
     visuals.override_text_color = Some(p.text_primary);
-    visuals.hyperlink_color = p.accent;
+    visuals.hyperlink_color = p.accent_fg;
     visuals.warn_fg_color = p.warning;
     visuals.error_fg_color = p.danger;
     visuals.selection = egui::style::Selection {
@@ -352,11 +371,7 @@ pub fn removable_pill(
 ) -> bool {
     let text = format!("{label}  ×");
     let font = FontId::proportional(11.0);
-    let fg = if palette.is_light {
-        blend_color(accent, Color32::BLACK, 0.25)
-    } else {
-        blend_color(accent, Color32::WHITE, 0.25)
-    };
+    let fg = member_text_color(accent, palette.is_light);
     let galley = ui.painter().layout_no_wrap(text, font, fg);
     let size = Vec2::new(galley.size().x + 14.0, (galley.size().y + 6.0).max(20.0));
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
@@ -365,7 +380,11 @@ pub fn removable_pill(
         let bg = with_alpha(
             accent,
             if hovered {
-                if palette.is_light { 0x32 } else { 0x46 }
+                if palette.is_light {
+                    0x32
+                } else {
+                    0x46
+                }
             } else if palette.is_light {
                 0x1E
             } else {
@@ -377,7 +396,10 @@ pub fn removable_pill(
         painter.rect_stroke(
             rect,
             CornerRadius::same(10),
-            Stroke::new(1.0_f32, with_alpha(accent, if hovered { 0xAA } else { 0x66 })),
+            Stroke::new(
+                1.0_f32,
+                with_alpha(accent, if hovered { 0xAA } else { 0x66 }),
+            ),
             StrokeKind::Inside,
         );
         painter.galley(
@@ -496,12 +518,7 @@ pub fn segmented_tabs<T: Copy + PartialEq>(
 }
 
 /// Renders an uppercase macOS section header with an optional right-aligned subtitle.
-pub fn section_header(
-    ui: &mut egui::Ui,
-    title: &str,
-    subtitle: Option<&str>,
-    palette: &AiPalette,
-) {
+pub fn section_header(ui: &mut egui::Ui, title: &str, subtitle: Option<&str>, palette: &AiPalette) {
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new(title.to_uppercase())
@@ -574,7 +591,7 @@ pub fn icon_button(
             painter.rect_filled(rect, CornerRadius::same(6), palette.hover_bg);
         }
         let icon_color = if active {
-            palette.accent
+            palette.accent_fg
         } else if response.hovered() {
             palette.text_primary
         } else {
@@ -612,16 +629,101 @@ pub fn with_alpha(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
-fn perceived_luminance(c: Color32) -> f32 {
-    0.299 * f32::from(c.r()) + 0.587 * f32::from(c.g()) + 0.114 * f32::from(c.b())
+/// Returns a crisp, WCAG-readable foreground color derived from an agent member's raw hex
+/// badge color (`#38BDF8`, `#F59E0B`, `#10B981`, etc.) so names and avatar glyphs remain
+/// legible on both white light-mode cards and dark elevated surfaces.
+#[must_use]
+pub fn member_text_color(raw: Color32, is_light: bool) -> Color32 {
+    if is_light {
+        let backdrop = Color32::WHITE;
+        let dark_ink = Color32::from_rgb(0x14, 0x16, 0x1C);
+        for step in 0..=24_u8 {
+            let t = f32::from(step) / 24.0;
+            let candidate = blend_color(raw, dark_ink, t);
+            if wcag_contrast_ratio(candidate, backdrop) >= 4.5 {
+                return candidate;
+            }
+        }
+        dark_ink
+    } else {
+        let backdrop = Color32::from_rgb(0x28, 0x29, 0x30);
+        for step in 0..=24_u8 {
+            let t = f32::from(step) / 24.0;
+            let candidate = blend_color(raw, Color32::WHITE, t);
+            if wcag_contrast_ratio(candidate, backdrop) >= 4.5 {
+                return candidate;
+            }
+        }
+        Color32::WHITE
+    }
 }
 
-fn contrasting_text_color(bg: Color32) -> Color32 {
+/// Picks a high-contrast foreground color (white or near-black ink) for text painted over
+/// a solid opaque background `bg` (such as primary `accent`, `success`, or `danger` buttons).
+#[must_use]
+pub fn contrasting_text_color(bg: Color32) -> Color32 {
     if perceived_luminance(bg) >= 150.0 {
         Color32::from_rgb(0x1C, 0x1C, 0x1E)
     } else {
         Color32::WHITE
     }
+}
+
+/// Computes the WCAG 2.1 contrast ratio (`1.0..=21.0`) between two opaque sRGB colors.
+#[must_use]
+pub fn wcag_contrast_ratio(fg: Color32, bg: Color32) -> f32 {
+    let l1 = relative_luminance(fg);
+    let l2 = relative_luminance(bg);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Alpha-composites translucent `fg` over opaque `bg`.
+#[must_use]
+pub fn composite_over(fg: Color32, bg: Color32) -> Color32 {
+    let alpha = f32::from(fg.a()) / 255.0;
+    blend_color(bg, fg, alpha)
+}
+
+fn srgb_to_linear(channel: u8) -> f32 {
+    let c = f32::from(channel) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance(c: Color32) -> f32 {
+    0.2126 * srgb_to_linear(c.r()) + 0.7152 * srgb_to_linear(c.g()) + 0.0722 * srgb_to_linear(c.b())
+}
+
+fn ensure_accent_fg_contrast(
+    accent: Color32,
+    backgrounds: &[Color32],
+    is_light: bool,
+    fallback: Color32,
+) -> Color32 {
+    let target = if is_light {
+        Color32::from_rgb(0x0B, 0x16, 0x2C)
+    } else {
+        Color32::WHITE
+    };
+    for step in 0..=24_u8 {
+        let t = f32::from(step) / 24.0;
+        let candidate = blend_color(accent, target, t);
+        if backgrounds
+            .iter()
+            .all(|&bg| wcag_contrast_ratio(candidate, bg) >= 4.6)
+        {
+            return candidate;
+        }
+    }
+    fallback
+}
+
+fn perceived_luminance(c: Color32) -> f32 {
+    0.299 * f32::from(c.r()) + 0.587 * f32::from(c.g()) + 0.114 * f32::from(c.b())
 }
 
 fn ensure_muted_contrast(muted: Color32, surface: Color32, is_light: bool) -> Color32 {
@@ -679,16 +781,11 @@ mod tests {
                         ui.horizontal(|ui| {
                             status_dot(ui, palette.success, false);
                             status_dot(ui, palette.warning, true);
-                            pill_badge(ui, "Safe Mode", palette.accent_soft, palette.accent);
+                            pill_badge(ui, "Safe Mode", palette.accent_soft, palette.accent_fg);
                             let _ = removable_pill(ui, "/rust-review", palette.accent, &palette);
                             keycap_chip(ui, "Ctrl+K", &palette);
-                            let _ = icon_button(
-                                ui,
-                                &palette,
-                                true,
-                                "AI Assist",
-                                paint_sparkle_icon,
-                            );
+                            let _ =
+                                icon_button(ui, &palette, true, "AI Assist", paint_sparkle_icon);
                         });
                         let _ = segmented_tabs(
                             ui,
@@ -703,6 +800,66 @@ mod tests {
                 });
             });
             assert!(!output.shapes.is_empty());
+        }
+    }
+
+    #[test]
+    fn accent_fg_and_member_colors_meet_wcag_aa_in_light_and_dark_themes() {
+        for theme in [
+            Theme::macos_light(),
+            Theme::macos_dark(),
+            Theme::classic_dark(),
+        ] {
+            let p = AiPalette::from_theme(&theme);
+            let soft_on_card = composite_over(p.accent_soft, p.card_bg);
+            let soft_on_surface = composite_over(p.accent_soft, p.surface_bg);
+            let active_on_elevated = composite_over(p.pill_active_bg, p.elevated_bg);
+
+            assert!(
+                wcag_contrast_ratio(p.accent_fg, soft_on_card) >= 4.5,
+                "{}: accent_fg on accent_soft/card_bg below 4.5:1",
+                theme.name
+            );
+            assert!(
+                wcag_contrast_ratio(p.accent_fg, soft_on_surface) >= 4.5,
+                "{}: accent_fg on accent_soft/surface_bg below 4.5:1",
+                theme.name
+            );
+            assert!(
+                wcag_contrast_ratio(p.accent_fg, active_on_elevated) >= 4.5,
+                "{}: accent_fg on pill_active_bg/elevated_bg below 4.5:1",
+                theme.name
+            );
+            assert!(
+                wcag_contrast_ratio(p.accent_fg, p.elevated_bg) >= 4.5,
+                "{}: accent_fg on elevated_bg below 4.5:1",
+                theme.name
+            );
+            assert!(
+                wcag_contrast_ratio(p.accent_text, p.accent) >= 3.5,
+                "{}: accent_text on solid accent below 3.5:1",
+                theme.name
+            );
+        }
+
+        // Bright member hex colors must darken to WCAG AA >= 4.5:1 on white light-mode cards.
+        for raw in [
+            Color32::from_rgb(0x38, 0xBD, 0xF8),
+            Color32::from_rgb(0xF5, 0x9E, 0x0B),
+            Color32::from_rgb(0x10, 0xB9, 0x81),
+            Color32::from_rgb(0xEC, 0x48, 0x99),
+            Color32::from_rgb(0x63, 0x66, 0xF1),
+        ] {
+            let light_fg = member_text_color(raw, true);
+            assert!(
+                wcag_contrast_ratio(light_fg, Color32::WHITE) >= 4.5,
+                "light member color {raw:?} -> {light_fg:?} below 4.5:1"
+            );
+            let dark_fg = member_text_color(raw, false);
+            assert!(
+                wcag_contrast_ratio(dark_fg, Color32::from_rgb(0x28, 0x29, 0x30)) >= 4.5,
+                "dark member color {raw:?} -> {dark_fg:?} below 4.5:1"
+            );
         }
     }
 }

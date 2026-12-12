@@ -8,22 +8,51 @@ use egui::{Color32, CornerRadius, Margin, Pos2, Rect, RichText, Stroke, Vec2};
 use vimrs_agents::{OfficialProvider, SafetyLevel, TeamConfig, TeamPresetId};
 
 use crate::agents_panel::{
-    evaluate_provider_auth_options, launch_login_in_terminal, AiTeamController, AiTeamOverlay,
-    AiTeamTab, NewTeamWizard, SafetyBadge, WizardMemberDraft, WizardTemplate,
+    evaluate_provider_auth_options, launch_login_in_terminal, AiTeamAction, AiTeamController,
+    AiTeamOverlay, AiTeamTab, NewTeamWizard, WizardMemberDraft, WizardTemplate,
 };
 use crate::icons;
 use crate::ui_theme::{
-    card_frame, elevated_frame, icon_button, pill_badge, status_dot, with_alpha, AiPalette,
+    card_frame, contrasting_text_color, elevated_frame, icon_button, pill_badge, status_dot,
+    with_alpha, AiPalette,
 };
 
-/// Renders the compact topbar / overflow menu popover with vector icons and outside-click close.
+/// Paints a dimmed full-screen modal backdrop behind `Order::Foreground` modal sheets.
+///
+/// Returns `true` if the user clicked the backdrop outside the modal to dismiss it.
+pub(crate) fn show_modal_backdrop(ctx: &egui::Context, id_salt: &str, palette: &AiPalette) -> bool {
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new((id_salt, "modal_backdrop")))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, palette.shadow_color);
+            resp.clicked()
+        })
+        .inner
+}
+
+/// Renders the compact topbar / overflow menu popover with vector icons, shortcut hints,
+/// viewport clamping, and outside-click close.
 pub(crate) fn show_top_dropdown_menu(
     ctrl: &mut AiTeamController,
     ctx: &egui::Context,
     anchor: Rect,
     palette: &AiPalette,
-) {
-    let menu_pos = Pos2::new((anchor.min.x - 40.0).max(8.0), anchor.max.y + 4.0);
+) -> Option<AiTeamAction> {
+    let mut action: Option<AiTeamAction> = None;
+    let screen = ctx.screen_rect();
+    let menu_w = 274.0_f32;
+    let est_h = 410.0_f32;
+    let clamped_x = (anchor.max.x - menu_w)
+        .max(screen.min.x + 8.0)
+        .min((screen.max.x - menu_w - 8.0).max(screen.min.x + 8.0));
+    let clamped_y = (anchor.max.y + 4.0)
+        .max(screen.min.y + 8.0)
+        .min((screen.max.y - est_h - 8.0).max(screen.min.y + 8.0));
+    let menu_pos = Pos2::new(clamped_x, clamped_y);
     let is_paused = ctrl
         .compliance
         .rate_guard()
@@ -35,22 +64,92 @@ pub(crate) fn show_top_dropdown_menu(
         .fixed_pos(menu_pos)
         .show(ctx, |ui| {
             elevated_frame(palette).show(ui, |ui| {
-                ui.set_min_width(220.0);
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
+                ui.set_min_width(menu_w - 24.0);
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
 
                 let open_label = if ctrl.workspace_open {
-                    "Hide AI Team Panel"
+                    "Hide AI Team"
                 } else {
-                    "Open AI Team Panel"
+                    "Open AI Team"
                 };
-                if menu_row(ui, open_label, palette.accent_text, palette, icons::paint_ai_team_icon) {
+                if menu_row(
+                    ui,
+                    open_label,
+                    Some("Ctrl+Shift+A"),
+                    palette.accent_fg,
+                    palette,
+                    icons::paint_ai_team_icon,
+                ) {
                     ctrl.toggle();
                     ctrl.menu_open = false;
                 }
 
                 if menu_row(
                     ui,
-                    "Local Skills Browser",
+                    "AI Code Assist",
+                    Some("Ctrl+K"),
+                    palette.text_primary,
+                    palette,
+                    icons::paint_sparkle_icon,
+                ) {
+                    action = Some(AiTeamAction::OpenCodeAssist);
+                    ctrl.menu_open = false;
+                }
+
+                if menu_row(
+                    ui,
+                    "Send Selection",
+                    Some("Ctrl+Shift+L"),
+                    palette.text_primary,
+                    palette,
+                    icons::paint_send_icon,
+                ) {
+                    action = Some(AiTeamAction::SendSelectionToTeam);
+                    ctrl.menu_open = false;
+                }
+
+                ui.separator();
+
+                if menu_row(
+                    ui,
+                    "Connect All",
+                    None,
+                    palette.text_primary,
+                    palette,
+                    icons::paint_play_icon,
+                ) {
+                    ctrl.connect_all_members(ctx);
+                    ctrl.menu_open = false;
+                }
+
+                if menu_row(
+                    ui,
+                    "Clear Channel",
+                    Some("/clear"),
+                    palette.text_primary,
+                    palette,
+                    icons::paint_close_icon,
+                ) {
+                    ctrl.clear_active_channel();
+                    ctrl.menu_open = false;
+                }
+
+                if menu_row(
+                    ui,
+                    "Save Team",
+                    None,
+                    palette.text_primary,
+                    palette,
+                    |p, r, c| icons::paint_save_icon(p, r, c, None),
+                ) {
+                    ctrl.save_current_team();
+                    ctrl.menu_open = false;
+                }
+
+                if menu_row(
+                    ui,
+                    "Local Skills",
+                    Some(":Skills"),
                     palette.text_primary,
                     palette,
                     icons::paint_skill_icon,
@@ -64,9 +163,10 @@ pub(crate) fn show_top_dropdown_menu(
                 if menu_row(
                     ui,
                     "New Team Wizard...",
+                    None,
                     palette.text_primary,
                     palette,
-                    icons::paint_sparkle_icon,
+                    icons::paint_plus_icon,
                 ) {
                     ctrl.wizard = NewTeamWizard::default();
                     ctrl.overlay = AiTeamOverlay::NewTeamWizard;
@@ -76,6 +176,7 @@ pub(crate) fn show_top_dropdown_menu(
                 if menu_row(
                     ui,
                     "Open Saved Team...",
+                    None,
                     palette.text_primary,
                     palette,
                     icons::paint_expand_icon,
@@ -88,6 +189,7 @@ pub(crate) fn show_top_dropdown_menu(
                 if menu_row(
                     ui,
                     "Add Teammate...",
+                    None,
                     palette.text_primary,
                     palette,
                     icons::paint_plus_icon,
@@ -96,9 +198,24 @@ pub(crate) fn show_top_dropdown_menu(
                     ctrl.menu_open = false;
                 }
 
+                ui.separator();
+
+                if menu_row(
+                    ui,
+                    "AI & Assist Settings",
+                    Some("Ctrl+,"),
+                    palette.text_primary,
+                    palette,
+                    icons::paint_settings_icon,
+                ) {
+                    action = Some(AiTeamAction::OpenSettings);
+                    ctrl.menu_open = false;
+                }
+
                 if menu_row(
                     ui,
                     "Accounts & Safe Mode",
+                    None,
                     palette.text_primary,
                     palette,
                     icons::paint_shield_icon,
@@ -117,6 +234,7 @@ pub(crate) fn show_top_dropdown_menu(
                 if menu_row(
                     ui,
                     pause_label,
+                    None,
                     palette.text_primary,
                     palette,
                     icons::paint_play_icon,
@@ -128,6 +246,7 @@ pub(crate) fn show_top_dropdown_menu(
                 if menu_row(
                     ui,
                     "Stop All Agents",
+                    Some("/stop"),
                     palette.danger,
                     palette,
                     icons::paint_stop_icon,
@@ -150,6 +269,8 @@ pub(crate) fn show_top_dropdown_menu(
     if clicked_outside {
         ctrl.menu_open = false;
     }
+
+    action
 }
 
 /// Renders the styled 3-step New Team Wizard modal sheet.
@@ -158,11 +279,12 @@ pub(crate) fn show_new_team_wizard(
     ctx: &egui::Context,
     palette: &AiPalette,
 ) {
-    let mut close = false;
+    let mut close = show_modal_backdrop(ctx, "ai_team_new_wizard", palette);
     let mut created_team: Option<TeamConfig> = None;
 
     egui::Window::new("New AI Team Wizard")
         .id(egui::Id::new("ai_team_new_wizard_modal"))
+        .order(egui::Order::Foreground)
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
@@ -175,7 +297,7 @@ pub(crate) fn show_new_team_wizard(
             // Modal header
             ui.horizontal(|ui| {
                 let (ic, _) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
-                icons::paint_sparkle_icon(ui.painter(), ic, palette.accent);
+                icons::paint_sparkle_icon(ui.painter(), ic, palette.accent_fg);
                 ui.label(
                     RichText::new("New AI Team Wizard")
                         .strong()
@@ -186,7 +308,7 @@ pub(crate) fn show_new_team_wizard(
                     ui,
                     &format!("Step {} of 3", ctrl.wizard.step),
                     palette.accent_soft,
-                    palette.accent_text,
+                    palette.accent_fg,
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if icon_button(ui, palette, false, "Close (Esc)", icons::paint_close_icon)
@@ -246,7 +368,10 @@ pub(crate) fn show_new_team_wizard(
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Next").strong().size(12.0).color(Color32::WHITE),
+                                    RichText::new("Next")
+                                        .strong()
+                                        .size(12.0)
+                                        .color(palette.accent_text),
                                 )
                                 .fill(palette.accent)
                                 .corner_radius(CornerRadius::same(7)),
@@ -262,7 +387,7 @@ pub(crate) fn show_new_team_wizard(
                                 RichText::new("Create & Save Team")
                                     .strong()
                                     .size(12.0)
-                                    .color(Color32::WHITE),
+                                    .color(contrasting_text_color(palette.success)),
                             )
                             .fill(palette.success)
                             .corner_radius(CornerRadius::same(7)),
@@ -278,7 +403,9 @@ pub(crate) fn show_new_team_wizard(
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Cancel").size(12.0).color(palette.text_secondary),
+                                RichText::new("Cancel")
+                                    .size(12.0)
+                                    .color(palette.text_secondary),
                             )
                             .fill(Color32::TRANSPARENT)
                             .stroke(Stroke::NONE),
@@ -301,9 +428,9 @@ pub(crate) fn show_new_team_wizard(
         ctrl.overlay = AiTeamOverlay::None;
         match save_res {
             Ok(_) => ctrl.set_status_notice(format!("Created & saved team '{team_name}'")),
-            Err(err) => ctrl.set_status_notice(format!(
-                "Loaded team '{team_name}' (save warning: {err})"
-            )),
+            Err(err) => {
+                ctrl.set_status_notice(format!("Loaded team '{team_name}' (save warning: {err})"))
+            }
         }
     } else if close {
         ctrl.overlay = AiTeamOverlay::None;
@@ -327,7 +454,8 @@ fn show_wizard_step1(ctrl: &mut AiTeamController, ui: &mut egui::Ui, palette: &A
             } else {
                 palette.card_bg
             })
-            .stroke(Stroke::new(1.0_f32,
+            .stroke(Stroke::new(
+                1.0_f32,
                 if selected {
                     palette.accent
                 } else {
@@ -370,12 +498,20 @@ fn show_wizard_step1(ctrl: &mut AiTeamController, ui: &mut egui::Ui, palette: &A
 
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Team slug:").size(11.5).color(palette.text_secondary));
+        ui.label(
+            RichText::new("Team slug:")
+                .size(11.5)
+                .color(palette.text_secondary),
+        );
         ui.add(egui::TextEdit::singleline(&mut ctrl.wizard.team_name).desired_width(200.0));
     });
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Description:").size(11.5).color(palette.text_secondary));
+        ui.label(
+            RichText::new("Description:")
+                .size(11.5)
+                .color(palette.text_secondary),
+        );
         ui.add(egui::TextEdit::singleline(&mut ctrl.wizard.description).desired_width(340.0));
     });
 }
@@ -389,26 +525,33 @@ fn show_wizard_step2(ctrl: &mut AiTeamController, ui: &mut egui::Ui, palette: &A
     );
     ui.add_space(6.0);
 
-    // Member selector pills
+    // Member selector pills + Add / Remove controls
+    let mut remove_selected = false;
+    let can_remove = ctrl.wizard.members.len() > 1;
     ui.horizontal_wrapped(|ui| {
         for idx in 0..ctrl.wizard.members.len() {
             let sel = ctrl.wizard.selected_member_idx == idx;
             let name = ctrl.wizard.members[idx].name.clone();
             if ui
                 .add(
-                    egui::Button::new(
-                        RichText::new(format!("@{name}")).size(11.5).color(if sel {
-                            palette.accent_text
-                        } else {
-                            palette.text_primary
-                        }),
-                    )
+                    egui::Button::new(RichText::new(format!("@{name}")).size(11.5).color(if sel {
+                        palette.accent_fg
+                    } else {
+                        palette.text_primary
+                    }))
                     .fill(if sel {
                         palette.pill_active_bg
                     } else {
                         palette.pill_bg
                     })
-                    .stroke(Stroke::new(1.0_f32, palette.border))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if sel {
+                            with_alpha(palette.accent, 140)
+                        } else {
+                            palette.border
+                        },
+                    ))
                     .corner_radius(CornerRadius::same(7)),
                 )
                 .clicked()
@@ -418,9 +561,14 @@ fn show_wizard_step2(ctrl: &mut AiTeamController, ui: &mut egui::Ui, palette: &A
         }
         if ui
             .add(
-                egui::Button::new(RichText::new("+ Member").size(11.0).color(palette.accent_text))
-                    .fill(palette.accent_soft)
-                    .corner_radius(CornerRadius::same(7)),
+                egui::Button::new(
+                    RichText::new("+ Member")
+                        .size(11.0)
+                        .color(palette.accent_fg),
+                )
+                .fill(palette.accent_soft)
+                .stroke(Stroke::new(1.0_f32, with_alpha(palette.accent, 100)))
+                .corner_radius(CornerRadius::same(7)),
             )
             .clicked()
         {
@@ -440,7 +588,43 @@ fn show_wizard_step2(ctrl: &mut AiTeamController, ui: &mut egui::Ui, palette: &A
             ));
             ctrl.wizard.selected_member_idx = ctrl.wizard.members.len().saturating_sub(1);
         }
+        if ui
+            .add_enabled(
+                can_remove,
+                egui::Button::new(RichText::new("Remove").size(11.0).color(if can_remove {
+                    palette.danger
+                } else {
+                    palette.text_muted
+                }))
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if can_remove {
+                        with_alpha(palette.danger, 110)
+                    } else {
+                        palette.border
+                    },
+                ))
+                .corner_radius(CornerRadius::same(7)),
+            )
+            .on_hover_text(if can_remove {
+                "Remove selected teammate"
+            } else {
+                "A team must keep at least one teammate"
+            })
+            .clicked()
+        {
+            remove_selected = true;
+        }
     });
+    if remove_selected && ctrl.wizard.members.len() > 1 {
+        let idx = ctrl
+            .wizard
+            .selected_member_idx
+            .min(ctrl.wizard.members.len().saturating_sub(1));
+        ctrl.wizard.members.remove(idx);
+        ctrl.wizard.selected_member_idx = idx.min(ctrl.wizard.members.len().saturating_sub(1));
+    }
 
     ui.add_space(6.0);
 
@@ -455,9 +639,17 @@ fn show_wizard_step2(ctrl: &mut AiTeamController, ui: &mut egui::Ui, palette: &A
         card_frame(palette).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Handle:").size(11.5).color(palette.text_secondary));
+                ui.label(
+                    RichText::new("Handle:")
+                        .size(11.5)
+                        .color(palette.text_secondary),
+                );
                 ui.add(egui::TextEdit::singleline(&mut member.name).desired_width(130.0));
-                ui.label(RichText::new("Role:").size(11.5).color(palette.text_secondary));
+                ui.label(
+                    RichText::new("Role:")
+                        .size(11.5)
+                        .color(palette.text_secondary),
+                );
                 ui.add(egui::TextEdit::singleline(&mut member.role).desired_width(140.0));
                 ui.checkbox(&mut member.is_lead, "Lead");
             });
@@ -468,15 +660,12 @@ fn show_wizard_step2(ctrl: &mut AiTeamController, ui: &mut egui::Ui, palette: &A
                 .max_height(210.0)
                 .show(ui, |ui| {
                     for opt in &opts {
-                        let is_selected = member.provider == opt.provider && member.auth == opt.auth;
+                        let is_selected =
+                            member.provider == opt.provider && member.auth == opt.auth;
                         let is_installed = installed_map
                             .iter()
                             .any(|(p, inst)| *p == opt.provider && *inst);
-                        let dot_color = match opt.badge {
-                            SafetyBadge::Green => palette.success,
-                            SafetyBadge::Yellow => palette.warning,
-                            SafetyBadge::Red => palette.danger,
-                        };
+                        let dot_color = opt.badge.color(palette);
 
                         ui.add_enabled_ui(opt.enabled, |ui| {
                             let row = egui::Frame::NONE
@@ -485,7 +674,8 @@ fn show_wizard_step2(ctrl: &mut AiTeamController, ui: &mut egui::Ui, palette: &A
                                 } else {
                                     palette.elevated_bg
                                 })
-                                .stroke(Stroke::new(1.0_f32,
+                                .stroke(Stroke::new(
+                                    1.0_f32,
                                     if is_selected {
                                         palette.accent
                                     } else {
@@ -567,14 +757,20 @@ fn show_wizard_step3(ctrl: &mut AiTeamController, ui: &mut egui::Ui, palette: &A
             } else {
                 palette.card_bg
             })
-            .stroke(Stroke::new(1.0_f32,
+            .stroke(Stroke::new(
+                1.0_f32,
                 if sel { palette.accent } else { palette.border },
             ))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(title).strong().size(12.0).color(palette.text_primary));
+                ui.label(
+                    RichText::new(title)
+                        .strong()
+                        .size(12.0)
+                        .color(palette.text_primary),
+                );
                 ui.label(RichText::new(desc).size(11.0).color(palette.text_secondary));
             })
             .response
@@ -598,23 +794,25 @@ pub(crate) fn show_open_team_modal(
     ctx: &egui::Context,
     palette: &AiPalette,
 ) {
-    let mut close = false;
+    let mut close = show_modal_backdrop(ctx, "ai_team_open_team", palette);
     let mut load_path: Option<std::path::PathBuf> = None;
     let mut apply_preset: Option<TeamPresetId> = None;
+    let active_team_name = ctrl.team.name.clone();
 
     egui::Window::new("Open Team")
         .id(egui::Id::new("ai_team_open_team_modal"))
+        .order(egui::Order::Foreground)
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
-        .default_width(480.0)
+        .default_width(500.0)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .frame(elevated_frame(palette))
         .show(ctx, |ui| {
-            ui.set_min_width(440.0);
+            ui.set_min_width(460.0);
             ui.horizontal(|ui| {
                 let (ic, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
-                icons::paint_ai_team_icon(ui.painter(), ic, palette.accent);
+                icons::paint_ai_team_icon(ui.painter(), ic, palette.accent_fg);
                 ui.label(
                     RichText::new("Open Team")
                         .strong()
@@ -634,91 +832,147 @@ pub(crate) fn show_open_team_modal(
             ui.separator();
             ui.add_space(6.0);
 
-            ui.label(
-                RichText::new("WORKSPACE TEAMS (.agents/teams/*.toml)")
-                    .size(10.0)
-                    .strong()
-                    .color(palette.text_muted),
-            );
-            ui.add_space(4.0);
-            if ctrl.discovered_teams.is_empty() {
-                ui.label(
-                    RichText::new("No saved team files found in this workspace yet.")
-                        .size(11.5)
-                        .color(palette.text_muted),
-                );
-            } else {
-                for path in &ctrl.discovered_teams {
-                    let name = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("team");
-                    card_frame(palette).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(name)
-                                    .strong()
-                                    .size(12.0)
-                                    .color(palette.text_primary),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Load")
-                                                    .size(11.0)
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(palette.accent)
-                                            .corner_radius(CornerRadius::same(6)),
-                                        )
-                                        .clicked()
-                                    {
-                                        load_path = Some(path.clone());
-                                        close = true;
-                                    }
-                                },
-                            );
-                        });
-                    });
+            egui::ScrollArea::vertical()
+                .id_salt("open_team_modal_scroll")
+                .max_height(460.0)
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("WORKSPACE TEAMS (.agents/teams/*.toml)")
+                            .size(10.0)
+                            .strong()
+                            .color(palette.text_muted),
+                    );
                     ui.add_space(4.0);
-                }
-            }
-
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new("QUICK-START PRESETS (INSTALLED CLIS)")
-                    .size(10.0)
-                    .strong()
-                    .color(palette.text_muted),
-            );
-            ui.add_space(4.0);
-            for preset in [
-                TeamPresetId::SmartAuto,
-                TeamPresetId::QuickSolo,
-                TeamPresetId::BugfixReview,
-            ] {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(format!("{} — {}", preset.title(), preset.default_mode()))
+                    if ctrl.discovered_teams.is_empty() {
+                        ui.label(
+                            RichText::new("No saved team files found in this workspace yet.")
                                 .size(11.5)
-                                .color(palette.text_primary),
-                        )
-                        .min_size(Vec2::new(ui.available_width(), 28.0))
-                        .fill(palette.pill_bg)
-                        .stroke(Stroke::new(1.0_f32, palette.border))
-                        .corner_radius(CornerRadius::same(7)),
-                    )
-                    .clicked()
-                {
-                    apply_preset = Some(preset);
-                    close = true;
-                }
-                ui.add_space(3.0);
-            }
+                                .color(palette.text_muted),
+                        );
+                    } else {
+                        for path in &ctrl.discovered_teams {
+                            let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("team");
+                            let is_active = active_team_name.eq_ignore_ascii_case(name);
+                            card_frame(palette).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    if is_active {
+                                        let (ck, _) = ui.allocate_exact_size(
+                                            Vec2::splat(13.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        icons::paint_check_icon(
+                                            ui.painter(),
+                                            ck,
+                                            palette.accent_fg,
+                                        );
+                                    }
+                                    ui.label(
+                                        RichText::new(name)
+                                            .strong()
+                                            .size(12.0)
+                                            .color(palette.text_primary),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("Load")
+                                                            .size(11.0)
+                                                            .color(palette.accent_text),
+                                                    )
+                                                    .fill(palette.accent)
+                                                    .corner_radius(CornerRadius::same(6)),
+                                                )
+                                                .clicked()
+                                            {
+                                                load_path = Some(path.clone());
+                                                close = true;
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                            ui.add_space(4.0);
+                        }
+                    }
+
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("QUICK-START PRESETS (INSTALLED CLIS)")
+                            .size(10.0)
+                            .strong()
+                            .color(palette.text_muted),
+                    );
+                    ui.add_space(4.0);
+                    for preset in TeamPresetId::ALL {
+                        let is_active = active_team_name.eq_ignore_ascii_case(preset.slug());
+                        let fill = if is_active {
+                            palette.accent_soft
+                        } else {
+                            palette.pill_bg
+                        };
+                        let border = if is_active {
+                            with_alpha(palette.accent, 140)
+                        } else {
+                            palette.border
+                        };
+                        let resp = egui::Frame::NONE
+                            .fill(fill)
+                            .stroke(Stroke::new(1.0_f32, border))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(9, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    if is_active {
+                                        let (ck, _) = ui.allocate_exact_size(
+                                            Vec2::splat(13.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        icons::paint_check_icon(
+                                            ui.painter(),
+                                            ck,
+                                            palette.accent_fg,
+                                        );
+                                    }
+                                    ui.label(
+                                        RichText::new(preset.title()).strong().size(11.5).color(
+                                            if is_active {
+                                                palette.accent_fg
+                                            } else {
+                                                palette.text_primary
+                                            },
+                                        ),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            pill_badge(
+                                                ui,
+                                                preset.default_mode().as_str(),
+                                                palette.pill_bg,
+                                                palette.text_muted,
+                                            );
+                                        },
+                                    );
+                                });
+                                ui.label(
+                                    RichText::new(preset.subtitle())
+                                        .size(10.5)
+                                        .color(palette.text_secondary),
+                                );
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+                        if resp.clicked() {
+                            apply_preset = Some(preset);
+                            close = true;
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
         });
 
     if let Some(path) = load_path {
@@ -739,12 +993,13 @@ pub(crate) fn show_add_teammate_modal(
     ctx: &egui::Context,
     palette: &AiPalette,
 ) {
-    let mut close = false;
+    let mut close = show_modal_backdrop(ctx, "ai_team_add_teammate", palette);
     let mut add_clicked = false;
     let opts = evaluate_provider_auth_options(&ctrl.compliance);
 
     egui::Window::new("Add Teammate")
         .id(egui::Id::new("ai_team_add_teammate_modal"))
+        .order(egui::Order::Foreground)
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
@@ -755,7 +1010,7 @@ pub(crate) fn show_add_teammate_modal(
             ui.set_min_width(460.0);
             ui.horizontal(|ui| {
                 let (ic, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
-                icons::paint_plus_icon(ui.painter(), ic, palette.accent);
+                icons::paint_plus_icon(ui.painter(), ic, palette.accent_fg);
                 ui.label(
                     RichText::new("Add Teammate")
                         .strong()
@@ -776,10 +1031,24 @@ pub(crate) fn show_add_teammate_modal(
             ui.add_space(6.0);
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Handle:").size(11.5).color(palette.text_secondary));
-                ui.add(egui::TextEdit::singleline(&mut ctrl.add_member_draft.name).desired_width(140.0));
-                ui.label(RichText::new("Role:").size(11.5).color(palette.text_secondary));
-                ui.add(egui::TextEdit::singleline(&mut ctrl.add_member_draft.role).desired_width(140.0));
+                ui.label(
+                    RichText::new("Handle:")
+                        .size(11.5)
+                        .color(palette.text_secondary),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut ctrl.add_member_draft.name)
+                        .desired_width(140.0),
+                );
+                ui.label(
+                    RichText::new("Role:")
+                        .size(11.5)
+                        .color(palette.text_secondary),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut ctrl.add_member_draft.role)
+                        .desired_width(140.0),
+                );
             });
             ui.add_space(4.0);
             ui.checkbox(&mut ctrl.add_member_draft.is_lead, "Assign as Team Lead");
@@ -792,11 +1061,7 @@ pub(crate) fn show_add_teammate_modal(
                     for opt in &opts {
                         let sel = ctrl.add_member_draft.provider == opt.provider
                             && ctrl.add_member_draft.auth == opt.auth;
-                        let dot_color = match opt.badge {
-                            SafetyBadge::Green => palette.success,
-                            SafetyBadge::Yellow => palette.warning,
-                            SafetyBadge::Red => palette.danger,
-                        };
+                        let dot_color = opt.badge.color(palette);
                         ui.add_enabled_ui(opt.enabled, |ui| {
                             let row = egui::Frame::NONE
                                 .fill(if sel {
@@ -804,7 +1069,8 @@ pub(crate) fn show_add_teammate_modal(
                                 } else {
                                     palette.card_bg
                                 })
-                                .stroke(Stroke::new(1.0_f32,
+                                .stroke(Stroke::new(
+                                    1.0_f32,
                                     if sel { palette.accent } else { palette.border },
                                 ))
                                 .corner_radius(CornerRadius::same(7))
@@ -842,7 +1108,7 @@ pub(crate) fn show_add_teammate_modal(
                                 RichText::new("Add to Team")
                                     .strong()
                                     .size(12.0)
-                                    .color(Color32::WHITE),
+                                    .color(palette.accent_text),
                             )
                             .fill(palette.accent)
                             .corner_radius(CornerRadius::same(7)),
@@ -854,7 +1120,9 @@ pub(crate) fn show_add_teammate_modal(
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Cancel").size(12.0).color(palette.text_secondary),
+                                RichText::new("Cancel")
+                                    .size(12.0)
+                                    .color(palette.text_secondary),
                             )
                             .fill(Color32::TRANSPARENT)
                             .stroke(Stroke::NONE),
@@ -882,11 +1150,12 @@ pub(crate) fn show_accounts_safety_modal(
     ctx: &egui::Context,
     palette: &AiPalette,
 ) {
-    let mut close = false;
+    let mut close = show_modal_backdrop(ctx, "ai_team_accounts_safety", palette);
     let detected = ctrl.detected_providers.clone();
 
     egui::Window::new("Accounts & Safe Mode")
         .id(egui::Id::new("ai_team_accounts_safety_modal"))
+        .order(egui::Order::Foreground)
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
@@ -964,12 +1233,28 @@ pub(crate) fn show_accounts_safety_modal(
                             palette.text_secondary,
                         );
                         if det.installed {
-                            pill_badge(
+                            let badge = pill_badge(
                                 ui,
                                 "Installed",
                                 with_alpha(palette.success, 28),
                                 palette.success,
                             );
+                            if let Some(ref bin_path) = det.binary_path {
+                                badge.on_hover_text(bin_path.display().to_string());
+                            }
+                            if let Some(ref version) = det.version {
+                                let trimmed = version.trim();
+                                if !trimmed.is_empty() {
+                                    let short_ver: String = trimmed.chars().take(28).collect();
+                                    pill_badge(
+                                        ui,
+                                        &short_ver,
+                                        palette.pill_bg,
+                                        palette.text_muted,
+                                    )
+                                    .on_hover_text(trimmed);
+                                }
+                            }
                         } else {
                             pill_badge(ui, "Not Found", palette.pill_bg, palette.text_muted);
                         }
@@ -979,9 +1264,10 @@ pub(crate) fn show_accounts_safety_modal(
                                     egui::Button::new(
                                         RichText::new("Login in Terminal")
                                             .size(11.0)
-                                            .color(palette.accent_text),
+                                            .color(palette.accent_fg),
                                     )
                                     .fill(palette.accent_soft)
+                                    .stroke(Stroke::new(1.0_f32, with_alpha(palette.accent, 100)))
                                     .corner_radius(CornerRadius::same(6)),
                                 )
                                 .on_hover_text(det.login_command.command_line())
@@ -1021,7 +1307,10 @@ pub(crate) fn show_accounts_safety_modal(
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new("Stop All").strong().size(11.5).color(Color32::WHITE),
+                            RichText::new("Stop All")
+                                .strong()
+                                .size(11.5)
+                                .color(contrasting_text_color(palette.danger)),
                         )
                         .fill(palette.danger)
                         .corner_radius(CornerRadius::same(6)),
@@ -1041,11 +1330,12 @@ pub(crate) fn show_accounts_safety_modal(
 fn menu_row(
     ui: &mut egui::Ui,
     label: &str,
+    shortcut: Option<&str>,
     fg: Color32,
     palette: &AiPalette,
     paint_icon: impl FnOnce(&egui::Painter, Rect, Color32),
 ) -> bool {
-    let desired = Vec2::new(ui.available_width().max(200.0), 26.0);
+    let desired = Vec2::new(ui.available_width().max(244.0), 26.0);
     let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -1064,6 +1354,18 @@ fn menu_row(
             egui::FontId::proportional(12.0),
             fg,
         );
+        if let Some(hint) = shortcut {
+            painter.text(
+                Pos2::new(rect.max.x - 8.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                hint,
+                egui::FontId::monospace(10.0),
+                palette.text_muted,
+            );
+        }
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp.clicked()
 }

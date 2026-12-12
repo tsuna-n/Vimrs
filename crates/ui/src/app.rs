@@ -1484,6 +1484,9 @@ impl VimrsApp {
                 }
                 Err(err) => self.editor.notify_error(format!("Open file failed: {err}")),
             },
+            AiTeamAction::OpenCodeAssist
+            | AiTeamAction::OpenSettings
+            | AiTeamAction::SendSelectionToTeam => {}
         }
     }
 

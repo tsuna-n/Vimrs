@@ -4,7 +4,8 @@
 //! responses render with clean typography, copyable/insertable code blocks, and
 //! color-coded diffs without adding external crate dependencies.
 
-use std::hash::Hash;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 use egui::text::LayoutJob;
 use egui::{Color32, CornerRadius, FontFamily, FontId, Margin, Stroke, TextFormat, Vec2};
@@ -24,9 +25,9 @@ pub enum MarkdownAction {
 /// Block-level element parsed from a Markdown string.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MarkdownBlock {
-    /// ATX heading (`#`, `##`, `###`).
+    /// ATX heading (`#`, `##`, `###`, `####`).
     Heading {
-        /// Heading level (`1..=3`).
+        /// Heading level (`1..=4`).
         level: u8,
         /// Inline text content of the heading.
         text: String,
@@ -260,7 +261,7 @@ pub fn parse_inline_spans(input: &str) -> Vec<InlineSpan> {
             }
         }
 
-        // 2. Bold emphasis: **...**
+        // 2. Bold emphasis: **...** or __...__
         if let Some(after_stars) = rest.strip_prefix("**") {
             if let Some(close_rel) = after_stars.find("**") {
                 if close_rel > 0 {
@@ -269,6 +270,27 @@ pub fn parse_inline_spans(input: &str) -> Vec<InlineSpan> {
                     spans.push(InlineSpan::Bold(content.to_owned()));
                     i += close_rel + 4;
                     continue;
+                }
+            }
+        }
+        if let Some(after_under) = rest.strip_prefix("__") {
+            let prev_is_word = plain.chars().next_back().is_some_and(char::is_alphanumeric);
+            if !prev_is_word && !after_under.starts_with(' ') {
+                if let Some(close_rel) = after_under.find("__") {
+                    if close_rel > 0 {
+                        let content = &after_under[..close_rel];
+                        let after_close = &after_under[close_rel + 2..];
+                        let next_is_word = after_close
+                            .chars()
+                            .next()
+                            .is_some_and(char::is_alphanumeric);
+                        if !content.ends_with(' ') && !next_is_word {
+                            flush_plain(&mut plain, &mut spans);
+                            spans.push(InlineSpan::Bold(content.to_owned()));
+                            i += close_rel + 4;
+                            continue;
+                        }
+                    }
                 }
             }
         }
@@ -337,7 +359,7 @@ pub fn build_inline_layout_job(
     };
     let code_fmt = TextFormat {
         font_id: FontId::new((font_size - 0.5).max(10.0), FontFamily::Monospace),
-        color: palette.accent,
+        color: palette.accent_fg,
         background: palette.code_bg,
         ..Default::default()
     };
@@ -374,18 +396,14 @@ pub fn render_markdown(
                     let size = match level {
                         1 => 16.0,
                         2 => 14.2,
-                        _ => 13.0,
+                        3 => 13.0,
+                        _ => 12.2,
                     };
                     if idx > 0 {
                         ui.add_space(3.0);
                     }
-                    let job = build_inline_layout_job(
-                        text,
-                        size,
-                        palette,
-                        palette.text_primary,
-                        true,
-                    );
+                    let job =
+                        build_inline_layout_job(text, size, palette, palette.text_primary, true);
                     ui.label(job);
                     if *level == 1 {
                         let (line_rect, _) = ui.allocate_exact_size(
@@ -400,13 +418,8 @@ pub fn render_markdown(
                     }
                 }
                 MarkdownBlock::Paragraph(text) => {
-                    let job = build_inline_layout_job(
-                        text,
-                        12.5,
-                        palette,
-                        palette.text_primary,
-                        false,
-                    );
+                    let job =
+                        build_inline_layout_job(text, 12.5, palette, palette.text_primary, false);
                     ui.label(job);
                 }
                 MarkdownBlock::BulletItem(text) => {
@@ -444,7 +457,10 @@ pub fn render_markdown(
                 }
                 MarkdownBlock::BlockQuote(text) => {
                     egui::Frame::NONE
-                        .fill(with_alpha(palette.accent, if palette.is_light { 0x10 } else { 0x18 }))
+                        .fill(with_alpha(
+                            palette.accent,
+                            if palette.is_light { 0x10 } else { 0x18 },
+                        ))
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin {
                             left: 10,
@@ -453,12 +469,6 @@ pub fn render_markdown(
                             bottom: 6,
                         })
                         .show(ui, |ui| {
-                            let rect = ui.max_rect();
-                            ui.painter().vline(
-                                rect.min.x - 7.0,
-                                (rect.min.y - 2.0)..=(rect.max.y + 2.0),
-                                Stroke::new(2.5_f32, palette.accent),
-                            );
                             let job = build_inline_layout_job(
                                 text,
                                 12.0,
@@ -466,7 +476,12 @@ pub fn render_markdown(
                                 palette.text_secondary,
                                 false,
                             );
-                            ui.label(job);
+                            let resp = ui.label(job);
+                            ui.painter().vline(
+                                resp.rect.min.x - 6.0,
+                                resp.rect.y_range(),
+                                Stroke::new(2.5_f32, palette.accent),
+                            );
                         });
                 }
                 MarkdownBlock::HorizontalRule => {
@@ -475,14 +490,21 @@ pub fn render_markdown(
                         Vec2::new(ui.available_width().max(24.0), 1.0),
                         egui::Sense::hover(),
                     );
-                    ui.painter()
-                        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0_f32, palette.border));
+                    ui.painter().hline(
+                        rect.x_range(),
+                        rect.center().y,
+                        Stroke::new(1.0_f32, palette.border),
+                    );
                     ui.add_space(2.0);
                 }
                 MarkdownBlock::CodeBlock { language, code } => {
-                    if let Some(act) =
-                        render_code_block(ui, idx, language, code, palette)
+                    if language.eq_ignore_ascii_case("diff")
+                        || language.eq_ignore_ascii_case("patch")
                     {
+                        let diff_lines: Vec<DiffViewLine<'_>> =
+                            code.lines().map(DiffViewLine::parse_unified).collect();
+                        render_diff_block_with_id(ui, ("md_diff_block", idx), palette, &diff_lines);
+                    } else if let Some(act) = render_code_block(ui, idx, language, code, palette) {
                         action = Some(act);
                     }
                 }
@@ -501,7 +523,11 @@ fn render_code_block(
     palette: &AiPalette,
 ) -> Option<MarkdownAction> {
     let mut action = None;
-    let lang_label = if language.is_empty() { "code" } else { language };
+    let lang_label = if language.is_empty() {
+        "code"
+    } else {
+        language
+    };
 
     egui::Frame::NONE
         .fill(palette.code_bg)
@@ -509,7 +535,7 @@ fn render_code_block(
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::ZERO)
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width().min(200.0));
+            ui.set_min_width(ui.available_width());
 
             // Header bar with language badge + Copy / Insert action buttons.
             egui::Frame::NONE
@@ -542,14 +568,8 @@ fn render_code_block(
                             {
                                 action = Some(MarkdownAction::InsertCode(code.to_owned()));
                             }
-                            if icon_button(
-                                ui,
-                                palette,
-                                false,
-                                "Copy Code",
-                                paint_copy_icon,
-                            )
-                            .clicked()
+                            if icon_button(ui, palette, false, "Copy Code", paint_copy_icon)
+                                .clicked()
                             {
                                 action = Some(MarkdownAction::Copy(code.to_owned()));
                             }
@@ -582,7 +602,28 @@ fn render_code_block(
 
 /// Renders a unified diff block from [`DiffViewLine`] slices with color-coded `+` / `-`
 /// row washes and horizontal scrolling for long lines.
+///
+/// Uses a content hash as its default scroll-area ID salt so equal-length diff blocks with
+/// distinct contents do not collide. Prefer [`render_diff_block_with_id`] when rendering
+/// multiple cards that may contain identical diff lines in the same container.
 pub fn render_diff_block(ui: &mut egui::Ui, palette: &AiPalette, lines: &[DiffViewLine<'_>]) {
+    let mut hasher = DefaultHasher::new();
+    lines.len().hash(&mut hasher);
+    for line in lines {
+        line.kind.hash(&mut hasher);
+        line.text.hash(&mut hasher);
+    }
+    render_diff_block_with_id(ui, ("diff_block", hasher.finish()), palette, lines);
+}
+
+/// Renders a unified diff block with an explicit caller-provided `id_salt` so multiple
+/// diff blocks in the same panel never collide on scroll state.
+pub fn render_diff_block_with_id(
+    ui: &mut egui::Ui,
+    id_salt: impl Hash,
+    palette: &AiPalette,
+    lines: &[DiffViewLine<'_>],
+) {
     if lines.is_empty() {
         return;
     }
@@ -593,21 +634,40 @@ pub fn render_diff_block(ui: &mut egui::Ui, palette: &AiPalette, lines: &[DiffVi
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(0, 4))
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             egui::ScrollArea::horizontal()
-                .id_salt(("diff_block", lines.len()))
+                .id_salt(id_salt)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for line in lines {
                         let (row_bg, gutter_fg, text_fg, prefix) = match line.kind {
-                            '+' => (palette.diff_add_bg, palette.diff_add_fg, palette.diff_add_fg, "+ "),
-                            '-' => (palette.diff_del_bg, palette.diff_del_fg, palette.diff_del_fg, "- "),
+                            '+' => (
+                                palette.diff_add_bg,
+                                palette.diff_add_fg,
+                                palette.diff_add_fg,
+                                "+ ",
+                            ),
+                            '-' => (
+                                palette.diff_del_bg,
+                                palette.diff_del_fg,
+                                palette.diff_del_fg,
+                                "- ",
+                            ),
                             '@' => (
-                                with_alpha(palette.accent, if palette.is_light { 0x14 } else { 0x1E }),
-                                palette.accent,
-                                palette.accent,
+                                with_alpha(
+                                    palette.accent,
+                                    if palette.is_light { 0x14 } else { 0x1E },
+                                ),
+                                palette.accent_fg,
+                                palette.accent_fg,
                                 "",
                             ),
-                            _ => (Color32::TRANSPARENT, palette.text_muted, palette.text_secondary, "  "),
+                            _ => (
+                                Color32::TRANSPARENT,
+                                palette.text_muted,
+                                palette.text_secondary,
+                                "  ",
+                            ),
                         };
 
                         egui::Frame::NONE
@@ -674,15 +734,15 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
 
 fn parse_heading(trimmed: &str) -> Option<(u8, &str)> {
     let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-    if !(1..=3).contains(&hashes) {
+    if !(1..=4).contains(&hashes) {
         return None;
     }
     let rest = &trimmed[hashes..];
     if !rest.starts_with(' ') {
         return None;
     }
-    #[allow(clippy::cast_possible_truncation)]
-    Some((hashes as u8, rest.trim()))
+    let level = u8::try_from(hashes).ok()?;
+    Some((level, rest.trim()))
 }
 
 fn parse_bullet_item(trimmed: &str) -> Option<&str> {
@@ -835,6 +895,70 @@ fn add(a: i32, b: i32) -> i32 {
                 });
             });
             assert!(!output.shapes.is_empty());
+        }
+    }
+
+    #[test]
+    fn supports_h4_headings_double_underscore_bold_and_diff_fences() {
+        let md = "#### Deep Section\nUse __strong text__ and keep foo__bar__baz intact.\n```diff\n-old()\n+new()\n```";
+        let blocks = parse_markdown(md);
+        assert_eq!(
+            blocks[0],
+            MarkdownBlock::Heading {
+                level: 4,
+                text: String::from("Deep Section"),
+            }
+        );
+        let spans = parse_inline_spans("Use __strong text__ and keep foo__bar__baz intact.");
+        assert_eq!(
+            spans,
+            vec![
+                InlineSpan::Plain(String::from("Use ")),
+                InlineSpan::Bold(String::from("strong text")),
+                InlineSpan::Plain(String::from(" and keep foo__bar__baz intact.")),
+            ]
+        );
+
+        let ctx = egui::Context::default();
+        let palette = AiPalette::from_theme(&Theme::macos_light());
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let act = render_markdown(ui, "h4_diff_test", md, &palette);
+                assert!(act.is_none());
+                let diff_a = [DiffViewLine::new('-', "a"), DiffViewLine::new('+', "b")];
+                let diff_b = [DiffViewLine::new('-', "c"), DiffViewLine::new('+', "d")];
+                render_diff_block_with_id(ui, "diff_1", &palette, &diff_a);
+                render_diff_block_with_id(ui, "diff_2", &palette, &diff_b);
+            });
+        });
+        assert!(!output.shapes.is_empty());
+    }
+
+    #[test]
+    fn blockquote_vertical_bar_stays_bounded_to_label_height() {
+        let ctx = egui::Context::default();
+        let palette = AiPalette::from_theme(&Theme::macos_dark());
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(600.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_markdown(ui, "bq_bound", "> Single line quote", &palette);
+            });
+        });
+        // Verify no vertical line segment spans anywhere near the 900px viewport height.
+        for clipped in &output.shapes {
+            if let egui::Shape::LineSegment { points, .. } = &clipped.shape {
+                let dy = (points[1].y - points[0].y).abs();
+                assert!(
+                    dy < 100.0,
+                    "blockquote accent bar overflowed vertically: dy={dy}"
+                );
+            }
         }
     }
 }

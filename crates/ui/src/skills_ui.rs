@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use vimrs_agents::{Skill, SkillRegistry, SkillScope};
 
+use crate::agents_panel::ai_team_modals::show_modal_backdrop;
 use crate::agents_panel::{AiTeamAction, AiTeamController, AiTeamOverlay, AiTeamTab};
 use crate::icons;
 use crate::markdown::{render_markdown, MarkdownAction};
@@ -89,6 +90,10 @@ pub struct SkillsUiState {
     pub pinned_skills: Vec<String>,
     /// Canonical skill name currently opened in the `SKILL.md` preview modal.
     pub preview_skill_name: Option<String>,
+    /// Optional target teammate handle selected for direct skill invocation (`None` = Auto).
+    pub run_target_agent: Option<String>,
+    /// Optional argument input when running a skill directly from the preview modal.
+    pub preview_run_args: String,
     /// Whether non-fatal discovery warnings are expanded.
     pub warnings_expanded: bool,
 }
@@ -155,6 +160,7 @@ pub fn filtered_skills<'a>(
 /// Renders the Local Skills browser tab inside the AI Team drawer or inspector column.
 pub(crate) fn show_skills_tab(
     ctrl: &mut AiTeamController,
+    ctx: &egui::Context,
     ui: &mut egui::Ui,
     palette: &AiPalette,
 ) -> Option<AiTeamAction> {
@@ -163,7 +169,7 @@ pub(crate) fn show_skills_tab(
     // Header bar: count badge + Reload button
     ui.horizontal(|ui| {
         let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
-        icons::paint_skill_icon(ui.painter(), icon_rect, palette.accent);
+        icons::paint_skill_icon(ui.painter(), icon_rect, palette.accent_fg);
 
         ui.label(
             RichText::new("Local Skills")
@@ -172,7 +178,7 @@ pub(crate) fn show_skills_tab(
                 .color(palette.text_primary),
         );
         let count_text = format!("{}", ctrl.skills.len());
-        pill_badge(ui, &count_text, palette.accent_soft, palette.accent_text);
+        pill_badge(ui, &count_text, palette.accent_soft, palette.accent_fg);
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let reload_resp = icon_button(
@@ -245,7 +251,7 @@ pub(crate) fn show_skills_tab(
                 palette.pill_bg
             };
             let fg = if selected {
-                palette.accent_text
+                palette.accent_fg
             } else {
                 palette.text_secondary
             };
@@ -256,7 +262,8 @@ pub(crate) fn show_skills_tab(
             };
             let resp = egui::Button::new(RichText::new(label).size(11.0).color(fg))
                 .fill(fill)
-                .stroke(Stroke::new(1.0_f32,
+                .stroke(Stroke::new(
+                    1.0_f32,
                     if selected {
                         with_alpha(palette.accent, 140)
                     } else {
@@ -291,23 +298,41 @@ pub(crate) fn show_skills_tab(
         });
     }
 
+    // Target agent picker for direct 1-click skill invocation
+    let member_names: Vec<String> = ctrl.team.members.iter().map(|m| m.name.clone()).collect();
+    if !member_names.is_empty() {
+        ui.add_space(6.0);
+        show_run_target_picker(
+            ui,
+            &member_names,
+            &mut ctrl.skills_ui.run_target_agent,
+            palette,
+        );
+    }
+
     ui.add_space(6.0);
 
     // Collect owned view data to avoid borrow conflicts while mutating ctrl
     let matching: Vec<(String, String, Option<String>, String, SkillScope, PathBuf)> =
-        filtered_skills(&ctrl.skills, &ctrl.skills_ui.search_query, ctrl.skills_ui.filter)
-            .into_iter()
-            .map(|s| {
-                (
-                    s.meta.name.clone(),
-                    s.meta.description.clone(),
-                    s.meta.argument_hint.clone(),
-                    s.meta.source_label.clone(),
-                    s.meta.scope,
-                    s.meta.skill_file.clone(),
-                )
-            })
-            .collect();
+        filtered_skills(
+            &ctrl.skills,
+            &ctrl.skills_ui.search_query,
+            ctrl.skills_ui.filter,
+        )
+        .into_iter()
+        .map(|s| {
+            (
+                s.meta.name.clone(),
+                s.meta.description.clone(),
+                s.meta.argument_hint.clone(),
+                s.meta.source_label.clone(),
+                s.meta.scope,
+                s.meta.skill_file.clone(),
+            )
+        })
+        .collect();
+
+    let mut skill_to_run: Option<String> = None;
 
     egui::ScrollArea::vertical()
         .id_salt("ai_team_skills_scroll")
@@ -407,17 +432,40 @@ pub(crate) fn show_skills_tab(
 
                             ui.add_space(6.0);
 
-                            // Action row: Pin/Active, Use in Chat, Preview, Open File
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                            // Action row: Run on Target, Use in Chat, Pin/Active, Preview, Open File
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                                let run_label = match &ctrl.skills_ui.run_target_agent {
+                                    Some(agent) => format!("Run @{agent}"),
+                                    None => "Run".to_string(),
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(run_label)
+                                                .strong()
+                                                .size(11.0)
+                                                .color(palette.accent_text),
+                                        )
+                                        .fill(palette.accent)
+                                        .corner_radius(CornerRadius::same(6)),
+                                    )
+                                    .on_hover_text(
+                                        "Invoke this skill immediately on the selected target agent",
+                                    )
+                                    .clicked()
+                                {
+                                    skill_to_run = Some(name.clone());
+                                }
+
                                 let pin_label = if is_pinned { "Active" } else { "Pin" };
                                 let pin_fill = if is_pinned {
-                                    palette.accent
+                                    palette.accent_soft
                                 } else {
                                     palette.pill_bg
                                 };
                                 let pin_fg = if is_pinned {
-                                    Color32::WHITE
+                                    palette.accent_fg
                                 } else {
                                     palette.text_primary
                                 };
@@ -427,9 +475,10 @@ pub(crate) fn show_skills_tab(
                                             RichText::new(pin_label).size(11.0).color(pin_fg),
                                         )
                                         .fill(pin_fill)
-                                        .stroke(Stroke::new(1.0_f32,
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
                                             if is_pinned {
-                                                palette.accent
+                                                with_alpha(palette.accent, 140)
                                             } else {
                                                 palette.border
                                             },
@@ -455,13 +504,15 @@ pub(crate) fn show_skills_tab(
                                         egui::Button::new(
                                             RichText::new("Use")
                                                 .size(11.0)
-                                                .color(palette.accent_text),
+                                                .color(palette.accent_fg),
                                         )
                                         .fill(palette.accent_soft)
                                         .stroke(Stroke::new(1.0_f32, with_alpha(palette.accent, 90)))
                                         .corner_radius(CornerRadius::same(6)),
                                     )
-                                    .on_hover_text("Insert /skill command into chat composer")
+                                    .on_hover_text(
+                                        "Insert /skill into chat composer (preserves existing @agent prefix)",
+                                    )
                                     .clicked()
                                 {
                                     ctrl.insert_skill_into_composer(&name);
@@ -483,6 +534,7 @@ pub(crate) fn show_skills_tab(
                                     .clicked()
                                 {
                                     ctrl.skills_ui.preview_skill_name = Some(name.clone());
+                                    ctrl.skills_ui.preview_run_args.clear();
                                     ctrl.overlay = AiTeamOverlay::SkillPreview;
                                 }
 
@@ -549,7 +601,93 @@ pub(crate) fn show_skills_tab(
             }
         });
 
+    if let Some(skill_name) = skill_to_run {
+        let target = ctrl.skills_ui.run_target_agent.clone();
+        ctrl.invoke_skill_on_agent(&skill_name, target.as_deref(), "", ctx);
+    }
+
     action
+}
+
+fn show_run_target_picker(
+    ui: &mut egui::Ui,
+    member_names: &[String],
+    selected_target: &mut Option<String>,
+    palette: &AiPalette,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        ui.label(
+            RichText::new("Run on:")
+                .size(10.5)
+                .strong()
+                .color(palette.text_muted),
+        );
+
+        let auto_selected = selected_target.is_none();
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Auto").size(10.5).color(if auto_selected {
+                    palette.accent_fg
+                } else {
+                    palette.text_secondary
+                }))
+                .fill(if auto_selected {
+                    palette.pill_active_bg
+                } else {
+                    palette.pill_bg
+                })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if auto_selected {
+                        with_alpha(palette.accent, 140)
+                    } else {
+                        palette.border
+                    },
+                ))
+                .corner_radius(CornerRadius::same(10)),
+            )
+            .on_hover_text("Route skill using team mode defaults")
+            .clicked()
+        {
+            *selected_target = None;
+        }
+
+        for name in member_names {
+            let is_sel = selected_target
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case(name));
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(format!("@{name}")).size(10.5).color(
+                        if is_sel {
+                            palette.accent_fg
+                        } else {
+                            palette.text_secondary
+                        },
+                    ))
+                    .fill(if is_sel {
+                        palette.pill_active_bg
+                    } else {
+                        palette.pill_bg
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if is_sel {
+                            with_alpha(palette.accent, 140)
+                        } else {
+                            palette.border
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(10)),
+                )
+                .on_hover_text(format!("Run skills directly on @{name}"))
+                .clicked()
+            {
+                *selected_target = Some(name.clone());
+            }
+        }
+    });
 }
 
 /// Renders the `SKILL.md` Markdown preview modal sheet when `overlay == AiTeamOverlay::SkillPreview`.
@@ -566,23 +704,26 @@ pub(crate) fn show_skill_preview_modal(
     };
 
     let mut action: Option<AiTeamAction> = None;
-    let mut close_requested = false;
+    let mut close_requested = show_modal_backdrop(ctx, "ai_team_skill_preview", palette);
+    let mut run_requested = false;
     let is_pinned = ctrl.skills_ui.is_pinned(&skill.meta.name);
     let rendered_body = skill.rendered_body();
+    let member_names: Vec<String> = ctrl.team.members.iter().map(|m| m.name.clone()).collect();
 
     egui::Window::new("Skill Preview")
         .id(egui::Id::new("ai_team_skill_preview_modal"))
+        .order(egui::Order::Foreground)
         .title_bar(false)
         .collapsible(false)
         .resizable(true)
-        .default_size(Vec2::new(620.0, 520.0))
+        .default_size(Vec2::new(620.0, 560.0))
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .frame(elevated_frame(palette))
         .show(ctx, |ui| {
             // Header
             ui.horizontal(|ui| {
                 let (ic_rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
-                icons::paint_skill_icon(ui.painter(), ic_rect, palette.accent);
+                icons::paint_skill_icon(ui.painter(), ic_rect, palette.accent_fg);
 
                 ui.label(
                     RichText::new(format!("/{}", skill.meta.name))
@@ -597,7 +738,7 @@ pub(crate) fn show_skill_preview_modal(
                     ui,
                     &skill.meta.source_label,
                     palette.accent_soft,
-                    palette.accent_text,
+                    palette.accent_fg,
                 );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -627,6 +768,50 @@ pub(crate) fn show_skill_preview_modal(
             );
 
             ui.add_space(8.0);
+            if !member_names.is_empty() {
+                show_run_target_picker(
+                    ui,
+                    &member_names,
+                    &mut ctrl.skills_ui.run_target_agent,
+                    palette,
+                );
+                ui.add_space(6.0);
+            }
+
+            // Optional arguments input + Run / Pin / Use / Open actions
+            ui.horizontal(|ui| {
+                let arg_hint = skill
+                    .meta
+                    .argument_hint
+                    .as_deref()
+                    .unwrap_or("Optional arguments...");
+                ui.add(
+                    egui::TextEdit::singleline(&mut ctrl.skills_ui.preview_run_args)
+                        .hint_text(arg_hint)
+                        .desired_width(230.0),
+                );
+                let run_label = match &ctrl.skills_ui.run_target_agent {
+                    Some(agent) => format!("Run on @{agent}"),
+                    None => "Run Skill".to_string(),
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(run_label)
+                                .strong()
+                                .size(11.5)
+                                .color(palette.accent_text),
+                        )
+                        .fill(palette.accent)
+                        .corner_radius(CornerRadius::same(6)),
+                    )
+                    .clicked()
+                {
+                    run_requested = true;
+                }
+            });
+
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let pin_label = if is_pinned {
                     "Pinned (Active)"
@@ -635,11 +820,13 @@ pub(crate) fn show_skill_preview_modal(
                 };
                 if ui
                     .add(
-                        egui::Button::new(RichText::new(pin_label).size(11.5).color(if is_pinned {
-                            Color32::WHITE
-                        } else {
-                            palette.text_primary
-                        }))
+                        egui::Button::new(RichText::new(pin_label).size(11.5).color(
+                            if is_pinned {
+                                palette.accent_text
+                            } else {
+                                palette.text_primary
+                            },
+                        ))
                         .fill(if is_pinned {
                             palette.accent
                         } else {
@@ -658,7 +845,7 @@ pub(crate) fn show_skill_preview_modal(
                         egui::Button::new(
                             RichText::new("Use in Chat")
                                 .size(11.5)
-                                .color(palette.accent_text),
+                                .color(palette.accent_fg),
                         )
                         .fill(palette.accent_soft)
                         .stroke(Stroke::new(1.0_f32, with_alpha(palette.accent, 110)))
@@ -695,16 +882,21 @@ pub(crate) fn show_skill_preview_modal(
 
             egui::ScrollArea::vertical()
                 .id_salt("ai_team_skill_preview_body")
-                .max_height(360.0)
+                .max_height(340.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    if let Some(md_act) =
-                        render_markdown(ui, ("skill_preview", &skill.meta.name), &rendered_body, palette)
-                    {
+                    if let Some(md_act) = render_markdown(
+                        ui,
+                        ("skill_preview", &skill.meta.name),
+                        &rendered_body,
+                        palette,
+                    ) {
                         match md_act {
                             MarkdownAction::Copy(code) => {
                                 ctx.copy_text(code);
-                                ctrl.set_status_notice("Copied code block to clipboard".to_string());
+                                ctrl.set_status_notice(
+                                    "Copied code block to clipboard".to_string(),
+                                );
                             }
                             MarkdownAction::InsertCode(code) => {
                                 action = Some(AiTeamAction::InsertCode(code));
@@ -714,6 +906,13 @@ pub(crate) fn show_skill_preview_modal(
                     }
                 });
         });
+
+    if run_requested {
+        let target = ctrl.skills_ui.run_target_agent.clone();
+        let args = std::mem::take(&mut ctrl.skills_ui.preview_run_args);
+        ctrl.invoke_skill_on_agent(&skill.meta.name, target.as_deref(), &args, ctx);
+        return action;
+    }
 
     if close_requested {
         ctrl.overlay = AiTeamOverlay::None;

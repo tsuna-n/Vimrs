@@ -37,27 +37,42 @@ pub fn paint_traffic_light(
     match kind {
         TrafficLightKind::Close => {
             painter.line_segment(
-                [Pos2::new(center.x - r, center.y - r), Pos2::new(center.x + r, center.y + r)],
+                [
+                    Pos2::new(center.x - r, center.y - r),
+                    Pos2::new(center.x + r, center.y + r),
+                ],
                 stroke,
             );
             painter.line_segment(
-                [Pos2::new(center.x + r, center.y - r), Pos2::new(center.x - r, center.y + r)],
+                [
+                    Pos2::new(center.x + r, center.y - r),
+                    Pos2::new(center.x - r, center.y + r),
+                ],
                 stroke,
             );
         }
         TrafficLightKind::Minimize => {
             painter.line_segment(
-                [Pos2::new(center.x - r * 1.15, center.y), Pos2::new(center.x + r * 1.15, center.y)],
+                [
+                    Pos2::new(center.x - r * 1.15, center.y),
+                    Pos2::new(center.x + r * 1.15, center.y),
+                ],
                 stroke,
             );
         }
         TrafficLightKind::Maximize => {
             painter.line_segment(
-                [Pos2::new(center.x - r, center.y), Pos2::new(center.x + r, center.y)],
+                [
+                    Pos2::new(center.x - r, center.y),
+                    Pos2::new(center.x + r, center.y),
+                ],
                 stroke,
             );
             painter.line_segment(
-                [Pos2::new(center.x, center.y - r), Pos2::new(center.x, center.y + r)],
+                [
+                    Pos2::new(center.x, center.y - r),
+                    Pos2::new(center.x, center.y + r),
+                ],
                 stroke,
             );
         }
@@ -82,7 +97,10 @@ pub fn paint_sidebar_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     painter.rect_stroke(icon, CornerRadius::same(2), stroke, StrokeKind::Inside);
     let divider_x = icon.min.x + 4.8;
     painter.line_segment(
-        [Pos2::new(divider_x, icon.min.y + 1.0), Pos2::new(divider_x, icon.max.y - 1.0)],
+        [
+            Pos2::new(divider_x, icon.min.y + 1.0),
+            Pos2::new(divider_x, icon.max.y - 1.0),
+        ],
         stroke,
     );
     // Tiny sidebar indicator dashes.
@@ -90,7 +108,10 @@ pub fn paint_sidebar_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     for row in 0..2 {
         let y = icon.min.y + 3.8 + row as f32 * 3.0;
         painter.line_segment(
-            [Pos2::new(icon.min.x + 2.0, y), Pos2::new(divider_x - 1.4, y)],
+            [
+                Pos2::new(icon.min.x + 2.0, y),
+                Pos2::new(divider_x - 1.4, y),
+            ],
             dash_stroke,
         );
     }
@@ -114,19 +135,36 @@ pub fn paint_split_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     painter.rect_stroke(icon, CornerRadius::same(2), stroke, StrokeKind::Inside);
     let mid_x = icon.center().x;
     painter.line_segment(
-        [Pos2::new(mid_x, icon.min.y + 1.0), Pos2::new(mid_x, icon.max.y - 1.0)],
+        [
+            Pos2::new(mid_x, icon.min.y + 1.0),
+            Pos2::new(mid_x, icon.max.y - 1.0),
+        ],
         stroke,
     );
 }
 
 /// Paints a clean save (tray + downward arrow) icon inside `rect`, with an optional dirty dot.
-pub fn paint_save_icon(painter: &egui::Painter, rect: Rect, color: Color32, accent_dot: Option<Color32>) {
+pub fn paint_save_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    color: Color32,
+    accent_dot: Option<Color32>,
+) {
     let c = rect.center();
     let stroke = Stroke::new(ICON_STROKE, color);
     // Downward arrow shaft + head.
-    painter.line_segment([Pos2::new(c.x, c.y - 5.2), Pos2::new(c.x, c.y + 1.4)], stroke);
-    painter.line_segment([Pos2::new(c.x - 2.8, c.y - 1.2), Pos2::new(c.x, c.y + 1.6)], stroke);
-    painter.line_segment([Pos2::new(c.x + 2.8, c.y - 1.2), Pos2::new(c.x, c.y + 1.6)], stroke);
+    painter.line_segment(
+        [Pos2::new(c.x, c.y - 5.2), Pos2::new(c.x, c.y + 1.4)],
+        stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(c.x - 2.8, c.y - 1.2), Pos2::new(c.x, c.y + 1.6)],
+        stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(c.x + 2.8, c.y - 1.2), Pos2::new(c.x, c.y + 1.6)],
+        stroke,
+    );
     // Tray U-shape.
     let left = c.x - 5.5;
     let right = c.x + 5.5;
@@ -142,7 +180,12 @@ pub fn paint_save_icon(painter: &egui::Painter, rect: Rect, color: Color32, acce
 }
 
 /// Paints a Sun (when currently dark, click for light) or Moon (when currently light, click for dark) icon.
-pub fn paint_theme_icon(painter: &egui::Painter, rect: Rect, color: Color32, is_currently_light: bool) {
+pub fn paint_theme_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    color: Color32,
+    is_currently_light: bool,
+) {
     let c = rect.center();
     let stroke = Stroke::new(ICON_STROKE, color);
     if is_currently_light {
@@ -157,7 +200,10 @@ pub fn paint_theme_icon(painter: &egui::Painter, rect: Rect, color: Color32, is_
         for step in 0..8 {
             let angle = (step as f32) * std::f32::consts::FRAC_PI_4;
             let dir = Vec2::new(angle.cos(), angle.sin());
-            painter.line_segment([c + dir * ray_in, c + dir * ray_out], Stroke::new(1.2_f32, color));
+            painter.line_segment(
+                [c + dir * ray_in, c + dir * ray_out],
+                Stroke::new(1.2_f32, color),
+            );
         }
     }
 }
@@ -204,20 +250,32 @@ pub fn paint_chevron_icon(painter: &egui::Painter, center: Pos2, expanded: bool,
     let stroke = Stroke::new(1.25_f32, color);
     if expanded {
         painter.line_segment(
-            [Pos2::new(center.x - 3.0, center.y - 1.5), Pos2::new(center.x, center.y + 1.8)],
+            [
+                Pos2::new(center.x - 3.0, center.y - 1.5),
+                Pos2::new(center.x, center.y + 1.8),
+            ],
             stroke,
         );
         painter.line_segment(
-            [Pos2::new(center.x, center.y + 1.8), Pos2::new(center.x + 3.0, center.y - 1.5)],
+            [
+                Pos2::new(center.x, center.y + 1.8),
+                Pos2::new(center.x + 3.0, center.y - 1.5),
+            ],
             stroke,
         );
     } else {
         painter.line_segment(
-            [Pos2::new(center.x - 1.5, center.y - 3.0), Pos2::new(center.x + 1.8, center.y)],
+            [
+                Pos2::new(center.x - 1.5, center.y - 3.0),
+                Pos2::new(center.x + 1.8, center.y),
+            ],
             stroke,
         );
         painter.line_segment(
-            [Pos2::new(center.x + 1.8, center.y), Pos2::new(center.x - 1.5, center.y + 3.0)],
+            [
+                Pos2::new(center.x + 1.8, center.y),
+                Pos2::new(center.x - 1.5, center.y + 3.0),
+            ],
             stroke,
         );
     }
@@ -240,11 +298,17 @@ pub fn paint_file_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
     // Two subtle text lines inside the document icon.
     let line_stroke = Stroke::new(0.95_f32, color);
     painter.line_segment(
-        [Pos2::new(r.min.x + 2.2, r.min.y + 4.0), Pos2::new(r.max.x - 2.2, r.min.y + 4.0)],
+        [
+            Pos2::new(r.min.x + 2.2, r.min.y + 4.0),
+            Pos2::new(r.max.x - 2.2, r.min.y + 4.0),
+        ],
         line_stroke,
     );
     painter.line_segment(
-        [Pos2::new(r.min.x + 2.2, r.min.y + 6.8), Pos2::new(r.max.x - 3.4, r.min.y + 6.8)],
+        [
+            Pos2::new(r.min.x + 2.2, r.min.y + 6.8),
+            Pos2::new(r.max.x - 3.4, r.min.y + 6.8),
+        ],
         line_stroke,
     );
 }
@@ -403,8 +467,20 @@ pub fn paint_shield_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     }
     // Small inner check mark signifying Safe Mode verified.
     let chk = Stroke::new(1.15_f32, color);
-    painter.line_segment([Pos2::new(c.x - 2.0, c.y + 0.1), Pos2::new(c.x - 0.4, c.y + 1.7)], chk);
-    painter.line_segment([Pos2::new(c.x - 0.4, c.y + 1.7), Pos2::new(c.x + 2.3, c.y - 1.4)], chk);
+    painter.line_segment(
+        [
+            Pos2::new(c.x - 2.0, c.y + 0.1),
+            Pos2::new(c.x - 0.4, c.y + 1.7),
+        ],
+        chk,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(c.x - 0.4, c.y + 1.7),
+            Pos2::new(c.x + 2.3, c.y - 1.4),
+        ],
+        chk,
+    );
 }
 
 /// Paints diagonal outward Expand arrows inside `rect` (expand drawer to full workspace).
@@ -450,8 +526,14 @@ pub fn paint_copy_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     let by = c.y - 5.0;
     painter.line_segment([Pos2::new(bx, by), Pos2::new(bx + 6.4, by)], stroke);
     painter.line_segment([Pos2::new(bx, by), Pos2::new(bx, by + 7.6)], stroke);
-    painter.line_segment([Pos2::new(bx, by + 7.6), Pos2::new(front.min.x, by + 7.6)], stroke);
-    painter.line_segment([Pos2::new(bx + 6.4, by), Pos2::new(bx + 6.4, front.min.y)], stroke);
+    painter.line_segment(
+        [Pos2::new(bx, by + 7.6), Pos2::new(front.min.x, by + 7.6)],
+        stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(bx + 6.4, by), Pos2::new(bx + 6.4, front.min.y)],
+        stroke,
+    );
 }
 
 /// Paints an Insert-into-Editor icon (arrow entering a code bracket) inside `rect`.
@@ -459,14 +541,29 @@ pub fn paint_insert_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     let c = rect.center();
     let stroke = Stroke::new(ICON_STROKE, color);
     // Arrow entering from the left.
-    painter.line_segment([Pos2::new(c.x - 5.4, c.y), Pos2::new(c.x + 1.2, c.y)], stroke);
-    painter.line_segment([Pos2::new(c.x - 1.4, c.y - 2.6), Pos2::new(c.x + 1.4, c.y)], stroke);
-    painter.line_segment([Pos2::new(c.x - 1.4, c.y + 2.6), Pos2::new(c.x + 1.4, c.y)], stroke);
+    painter.line_segment(
+        [Pos2::new(c.x - 5.4, c.y), Pos2::new(c.x + 1.2, c.y)],
+        stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(c.x - 1.4, c.y - 2.6), Pos2::new(c.x + 1.4, c.y)],
+        stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(c.x - 1.4, c.y + 2.6), Pos2::new(c.x + 1.4, c.y)],
+        stroke,
+    );
     // Right target bracket (`]`).
     let rx = c.x + 4.8;
-    painter.line_segment([Pos2::new(rx - 2.6, c.y - 4.8), Pos2::new(rx, c.y - 4.8)], stroke);
+    painter.line_segment(
+        [Pos2::new(rx - 2.6, c.y - 4.8), Pos2::new(rx, c.y - 4.8)],
+        stroke,
+    );
     painter.line_segment([Pos2::new(rx, c.y - 4.8), Pos2::new(rx, c.y + 4.8)], stroke);
-    painter.line_segment([Pos2::new(rx - 2.6, c.y + 4.8), Pos2::new(rx, c.y + 4.8)], stroke);
+    painter.line_segment(
+        [Pos2::new(rx - 2.6, c.y + 4.8), Pos2::new(rx, c.y + 4.8)],
+        stroke,
+    );
 }
 
 /// Paints a circular Refresh/Reload arc arrow inside `rect`.
@@ -495,13 +592,25 @@ pub fn paint_check_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     let c = rect.center();
     let stroke = Stroke::new(1.5_f32, color);
     painter.line_segment(
-        [Pos2::new(c.x - 4.4, c.y + 0.4), Pos2::new(c.x - 1.2, c.y + 3.6)],
+        [
+            Pos2::new(c.x - 4.4, c.y + 0.4),
+            Pos2::new(c.x - 1.2, c.y + 3.6),
+        ],
         stroke,
     );
     painter.line_segment(
-        [Pos2::new(c.x - 1.2, c.y + 3.6), Pos2::new(c.x + 4.8, c.y - 3.2)],
+        [
+            Pos2::new(c.x - 1.2, c.y + 3.6),
+            Pos2::new(c.x + 4.8, c.y - 3.2),
+        ],
         stroke,
     );
+}
+
+/// Paints a subtle vertical drag-grip pill centered inside `rect` for resizable drawer edges.
+pub fn paint_drag_grip(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let pill = Rect::from_center_size(rect.center(), Vec2::new(3.0, 28.0));
+    painter.rect_filled(pill, CornerRadius::same(2), color);
 }
 
 #[cfg(test)]
@@ -527,6 +636,7 @@ mod tests {
             paint_insert_icon(&painter, rect, color);
             paint_refresh_icon(&painter, rect, color);
             paint_check_icon(&painter, rect, color);
+            paint_drag_grip(&painter, rect, color);
         });
         assert!(!output.shapes.is_empty());
     }
