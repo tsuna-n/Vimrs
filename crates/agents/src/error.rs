@@ -72,9 +72,7 @@ pub enum ComplianceError {
     },
 
     /// Provider + auth combination is blocked in multi-agent orchestration.
-    #[error(
-        "provider '{provider}' with auth '{auth}' is blocked in orchestration: {reason}"
-    )]
+    #[error("provider '{provider}' with auth '{auth}' is blocked in orchestration: {reason}")]
     BlockedInOrchestration {
         /// Official provider.
         provider: OfficialProvider,
@@ -123,9 +121,7 @@ pub enum RateGuardBlock {
     },
 
     /// Per-provider concurrency limit is currently saturated.
-    #[error(
-        "concurrency limit reached for '{provider}' ({in_flight}/{limit} active requests)"
-    )]
+    #[error("concurrency limit reached for '{provider}' ({in_flight}/{limit} active requests)")]
     ConcurrencyLimitReached {
         /// Provider whose concurrency slot is full.
         provider: OfficialProvider,

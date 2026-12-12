@@ -217,8 +217,8 @@ impl FileSidebar {
             );
 
             let is_selected = active_file.is_some_and(|p| p == row.path);
-            let is_hovered = hover_pos
-                .is_some_and(|p| list_rect.contains(p) && row_rect.contains(p));
+            let is_hovered =
+                hover_pos.is_some_and(|p| list_rect.contains(p) && row_rect.contains(p));
 
             if is_selected {
                 list_painter.rect_filled(row_rect, CornerRadius::same(6), active_bg);
@@ -231,7 +231,12 @@ impl FileSidebar {
             let mut x = row_rect.min.x + indent;
 
             if row.is_dir {
-                paint_chevron_icon(&list_painter, Pos2::new(x + 3.0, center_y), row.expanded, muted_fg);
+                paint_chevron_icon(
+                    &list_painter,
+                    Pos2::new(x + 3.0, center_y),
+                    row.expanded,
+                    muted_fg,
+                );
                 x += 12.0;
                 paint_folder_icon(
                     &list_painter,
@@ -266,7 +271,8 @@ impl FileSidebar {
                 Pos2::new((row_rect.max.x - 6.0).max(x), row_rect.max.y),
             );
             let label_painter = list_painter.with_clip_rect(label_clip);
-            let galley = label_painter.layout_no_wrap(row.name.clone(), row_font.clone(), text_color);
+            let galley =
+                label_painter.layout_no_wrap(row.name.clone(), row_font.clone(), text_color);
             label_painter.galley(
                 Pos2::new(x, center_y - galley.size().y * 0.5),
                 galley,
@@ -341,7 +347,8 @@ mod tests {
 
     #[test]
     fn sidebar_loads_lazily_and_clears_cache_cleanly() {
-        let mut sidebar = FileSidebar::new(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let mut sidebar =
+            FileSidebar::new(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         assert!(!sidebar.loaded);
         assert!(sidebar.rows.is_empty());
 

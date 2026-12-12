@@ -745,7 +745,10 @@ pub fn scrollbar_thumb_rect(
     let thumb_y = track_top + progress * (track_h - thumb_h);
 
     let thumb = egui::Rect::from_min_size(
-        egui::Pos2::new(window_rect.max.x - SCROLLBAR_MARGIN - SCROLLBAR_WIDTH, thumb_y),
+        egui::Pos2::new(
+            window_rect.max.x - SCROLLBAR_MARGIN - SCROLLBAR_WIDTH,
+            thumb_y,
+        ),
         egui::Vec2::new(SCROLLBAR_WIDTH, thumb_h),
     );
     Some(snap_rect_to_pixels(thumb, pixels_per_point))
@@ -794,7 +797,9 @@ pub fn paint_window_and_cursor_rect(
     metrics: GridMetrics,
 ) -> Option<egui::Rect> {
     let spans = editor.highlights_for_window(window_id);
-    paint_window_with_spans(painter, rect, editor, window_id, is_active, metrics, &spans, None)
+    paint_window_with_spans(
+        painter, rect, editor, window_id, is_active, metrics, &spans, None,
+    )
 }
 
 /// Paints a single editor [`vimrs::Window`] using precomputed syntax `spans` (avoiding per-frame
@@ -1265,7 +1270,10 @@ pub fn paint_window_with_spans(
     }
 
     // 7. Calm beginner-friendly empty-scratch welcome hint (adapts to Standard vs Vim mode).
-    if is_active && buffer.path().is_none() && buffer.is_empty() && layout.text_rect.height() > 160.0
+    if is_active
+        && buffer.path().is_none()
+        && buffer.is_empty()
+        && layout.text_rect.height() > 160.0
     {
         let center = layout.text_rect.center();
         let whisper_title = default_fg.linear_multiply(0.55);
@@ -1276,7 +1284,8 @@ pub fn paint_window_with_spans(
         } else {
             "Start typing right away  ·  Ctrl+S Save  ·  Ctrl+F Find  ·  Ctrl+/ Comment"
         };
-        let extra = "F2 Files   ·   Ctrl+Shift+X VS Code Themes   ·   Ctrl+, Settings   ·   F1 Shortcuts";
+        let extra =
+            "F2 Files   ·   Ctrl+Shift+X VS Code Themes   ·   Ctrl+, Settings   ·   F1 Shortcuts";
         painter.text(
             egui::Pos2::new(center.x, center.y - 24.0),
             egui::Align2::CENTER_CENTER,
@@ -1321,7 +1330,14 @@ pub fn paint_window_with_spans(
     rendered_cursor_rect
 }
 
-/// Paints muted inline AI ghost text (e.g. GitHub Copilot) directly after `cursor_rect`.
+/// Maximum number of additional lines previewed inside the floating ghost-code card below the cursor.
+pub const MAX_GHOST_PREVIEW_LINES: usize = 6;
+
+/// Paints muted inline AI ghost text (e.g. GitHub Copilot or local CLI Assist) directly after
+/// `cursor_rect`.
+///
+/// If `first_line` contains newlines, this automatically delegates to [`paint_multiline_ghost_text`].
+/// Otherwise line 1 renders inline followed by a compact keycap hint pill (`Tab Accept · Alt+→ Word · Esc`).
 pub fn paint_inline_ghost_text(
     painter: &egui::Painter,
     clip_rect: egui::Rect,
@@ -1334,8 +1350,13 @@ pub fn paint_inline_ghost_text(
     if first_line.is_empty() && extra_lines == 0 {
         return;
     }
+    if first_line.contains('\n') {
+        let lines: Vec<&str> = first_line.split('\n').collect();
+        paint_multiline_ghost_text(painter, clip_rect, cursor_rect, &lines, font_size, theme);
+        return;
+    }
     let painter = painter.with_clip_rect(clip_rect);
-    let ghost_col = to_color32(theme.ui.gutter_fg).linear_multiply(1.05);
+    let ghost_col = to_color32(theme.ui.gutter_fg).linear_multiply(1.08);
     let font_id = egui::FontId::monospace(font_size.max(6.0));
     let center_y = cursor_rect.center().y;
     let start_x = cursor_rect.min.x + 2.0;
@@ -1351,28 +1372,224 @@ pub fn paint_inline_ghost_text(
         );
     }
 
-    let hint = if extra_lines > 0 {
+    paint_ghost_hint_pill(
+        &painter,
+        clip_rect,
+        egui::Pos2::new(next_x, center_y),
+        extra_lines,
+        ghost_col,
+        theme,
+    );
+}
+
+/// Paints single-line or multi-line muted AI ghost text anchored at `cursor_rect`.
+///
+/// - Line 1 (`preview_lines[0]`) renders inline directly after `cursor_rect`.
+/// - When only 1 line is present, a compact keycap hint pill (`Tab Accept · Alt+→ Word · Esc`)
+///   renders immediately after line 1.
+/// - When 2+ lines are present, lines `2..=N` (up to [`MAX_GHOST_PREVIEW_LINES`], with a
+///   `+M more` overflow indicator when truncated) render inside a translucent floating ghost-code
+///   card directly below the cursor line (flipping above if near the bottom edge) without shifting
+///   editor buffer rows.
+pub fn paint_multiline_ghost_text(
+    painter: &egui::Painter,
+    clip_rect: egui::Rect,
+    cursor_rect: egui::Rect,
+    preview_lines: &[&str],
+    font_size: f32,
+    theme: &vimrs::config::Theme,
+) {
+    let Some((&first_line, tail_lines)) = preview_lines.split_first() else {
+        return;
+    };
+    if first_line.is_empty() && tail_lines.is_empty() {
+        return;
+    }
+
+    let painter = painter.with_clip_rect(clip_rect);
+    let ppp = painter.pixels_per_point().max(1.0);
+    let is_light = theme.is_light();
+    let ghost_col = to_color32(theme.ui.gutter_fg).linear_multiply(1.08);
+    let accent = to_color32(theme.ui.split_border_active);
+    let border = to_color32(theme.ui.split_border);
+    let mono_size = font_size.max(6.0);
+    let font_id = egui::FontId::monospace(mono_size);
+    let center_y = cursor_rect.center().y;
+    let start_x = cursor_rect.min.x + 2.0;
+
+    // 1. Render first line inline at cursor.
+    let mut next_x = start_x;
+    if !first_line.is_empty() {
+        let galley = painter.layout_no_wrap(first_line.to_owned(), font_id.clone(), ghost_col);
+        next_x += galley.size().x + 8.0;
+        painter.galley(
+            egui::Pos2::new(start_x, center_y - galley.size().y * 0.5),
+            galley,
+            ghost_col,
+        );
+    }
+
+    if tail_lines.is_empty() {
+        paint_ghost_hint_pill(
+            &painter,
+            clip_rect,
+            egui::Pos2::new(next_x, center_y),
+            0,
+            ghost_col,
+            theme,
+        );
+        return;
+    }
+
+    // 2. Render lines 2..=N in a crisp translucent floating ghost-code card below cursor.
+    let shown_count = tail_lines.len().min(MAX_GHOST_PREVIEW_LINES);
+    let overflow_count = tail_lines.len().saturating_sub(shown_count);
+    let line_h = (mono_size * 1.38).max(16.0);
+    let footer_h = 20.0;
+    let pad_x = 10.0;
+    let pad_top = 6.0;
+    let pad_bot = 5.0;
+
+    let mut galleys = Vec::with_capacity(shown_count);
+    let mut max_line_w = 0.0_f32;
+    for &line in &tail_lines[..shown_count] {
+        let g = painter.layout_no_wrap(line.to_owned(), font_id.clone(), ghost_col);
+        max_line_w = max_line_w.max(g.size().x);
+        galleys.push(g);
+    }
+
+    let hint_text = if overflow_count > 0 {
+        format!("+{overflow_count} more · Tab Accept · Alt+→ Word · Esc")
+    } else {
+        String::from("Tab Accept · Alt+→ Word · Esc")
+    };
+    let hint_font = egui::FontId::proportional(10.0);
+    let hint_galley = painter.layout_no_wrap(hint_text, hint_font, ghost_col);
+
+    let avail_w = (clip_rect.width() - 16.0).max(180.0);
+    let card_w = (max_line_w.max(hint_galley.size().x) + pad_x * 2.0 + 4.0)
+        .clamp(210.0_f32.min(avail_w), avail_w);
+    let card_h = pad_top + shown_count as f32 * line_h + footer_h + pad_bot;
+
+    let card_x = cursor_rect.min.x.clamp(
+        clip_rect.min.x + 8.0,
+        (clip_rect.max.x - card_w - 8.0).max(clip_rect.min.x + 8.0),
+    );
+    let below_y = cursor_rect.max.y + 3.0;
+    let card_y = if below_y + card_h <= clip_rect.max.y - 4.0 {
+        below_y
+    } else {
+        (cursor_rect.min.y - card_h - 3.0).max(clip_rect.min.y + 4.0)
+    };
+    let card_rect = snap_rect_to_pixels(
+        egui::Rect::from_min_size(
+            egui::Pos2::new(card_x, card_y),
+            egui::Vec2::new(card_w, card_h),
+        ),
+        ppp,
+    );
+
+    // Soft floating drop shadow.
+    painter.rect_filled(
+        card_rect.expand(3.0).translate(egui::Vec2::new(0.0, 2.5)),
+        egui::CornerRadius::same(9),
+        egui::Color32::from_rgba_unmultiplied(0, 0, 0, if is_light { 16 } else { 42 }),
+    );
+
+    // Translucent frosted ghost surface + hairline border + subtle left accent bar.
+    let card_bg = if is_light {
+        egui::Color32::from_rgba_unmultiplied(0xFA, 0xFB, 0xFE, 0xEE)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(0x23, 0x25, 0x2E, 0xEC)
+    };
+    painter.rect_filled(card_rect, egui::CornerRadius::same(7), card_bg);
+    painter.rect_stroke(
+        card_rect,
+        egui::CornerRadius::same(7),
+        egui::Stroke::new(1.0 / ppp, border),
+        egui::StrokeKind::Inside,
+    );
+    let accent_bar = egui::Rect::from_min_size(
+        egui::Pos2::new(card_rect.min.x + 1.0, card_rect.min.y + 4.0),
+        egui::Vec2::new(2.5, (card_rect.height() - 8.0).max(2.0)),
+    );
+    painter.rect_filled(
+        accent_bar,
+        egui::CornerRadius::same(2),
+        egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 0xAA),
+    );
+
+    let inner_clip = painter.with_clip_rect(card_rect.shrink2(egui::Vec2::new(6.0, 2.0)));
+    for (idx, g) in galleys.into_iter().enumerate() {
+        let row_cy = card_rect.min.y + pad_top + (idx as f32 + 0.5) * line_h;
+        inner_clip.galley(
+            egui::Pos2::new(card_rect.min.x + pad_x + 2.0, row_cy - g.size().y * 0.5),
+            g,
+            ghost_col,
+        );
+    }
+
+    // Subtle divider + keycap footer row.
+    let footer_top = card_rect.max.y - footer_h - pad_bot + 2.0;
+    inner_clip.hline(
+        (card_rect.min.x + pad_x)..=(card_rect.max.x - pad_x),
+        footer_top,
+        egui::Stroke::new(1.0 / ppp, border.linear_multiply(0.65)),
+    );
+    let footer_cy = footer_top + footer_h * 0.52;
+    inner_clip.galley(
+        egui::Pos2::new(
+            card_rect.min.x + pad_x + 2.0,
+            footer_cy - hint_galley.size().y * 0.5,
+        ),
+        hint_galley,
+        ghost_col,
+    );
+}
+
+fn paint_ghost_hint_pill(
+    painter: &egui::Painter,
+    clip_rect: egui::Rect,
+    anchor: egui::Pos2,
+    extra_lines: usize,
+    ghost_col: egui::Color32,
+    theme: &vimrs::config::Theme,
+) {
+    let hint_font = egui::FontId::proportional(10.0);
+    let full_hint = if extra_lines > 0 {
+        format!("+{extra_lines}L · Tab Accept · Alt+→ Word · Esc")
+    } else {
+        String::from("Tab Accept · Alt+→ Word · Esc")
+    };
+    let short_hint = if extra_lines > 0 {
         format!("+{extra_lines}L · Tab")
     } else {
         String::from("Tab")
     };
-    let hint_font = egui::FontId::proportional(10.0);
-    let hint_galley = painter.layout_no_wrap(hint, hint_font, ghost_col);
+
+    let avail = clip_rect.max.x - anchor.x - 6.0;
+    let full_galley = painter.layout_no_wrap(full_hint, hint_font.clone(), ghost_col);
+    let galley = if full_galley.size().x + 10.0 <= avail {
+        full_galley
+    } else {
+        painter.layout_no_wrap(short_hint, hint_font, ghost_col)
+    };
+
     let pill = egui::Rect::from_min_size(
-        egui::Pos2::new(next_x, center_y - 7.5),
-        egui::Vec2::new(hint_galley.size().x + 8.0, 15.0),
+        egui::Pos2::new(anchor.x, anchor.y - 8.0),
+        egui::Vec2::new(galley.size().x + 10.0, 16.0),
     );
     if pill.max.x < clip_rect.max.x - 4.0 {
         let pill_bg = egui::Color32::from_rgba_unmultiplied(
             ghost_col.r(),
             ghost_col.g(),
             ghost_col.b(),
-            0x22,
+            if theme.is_light() { 0x1C } else { 0x24 },
         );
         painter.rect_filled(pill, egui::CornerRadius::same(4), pill_bg);
         painter.galley(
-            egui::Pos2::new(pill.min.x + 4.0, center_y - hint_galley.size().y * 0.5),
-            hint_galley,
+            egui::Pos2::new(pill.min.x + 5.0, anchor.y - galley.size().y * 0.5),
+            galley,
             ghost_col,
         );
     }
@@ -1713,5 +1930,57 @@ mod tests {
             assert!(m.cell_width > 0.0);
             assert!(m.cell_height >= 14.0);
         });
+    }
+
+    #[test]
+    fn inline_and_multiline_ghost_text_render_headlessly_in_dark_and_light() {
+        let ctx = egui::Context::default();
+        let clip = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(900.0, 500.0));
+        let cursor =
+            egui::Rect::from_min_size(egui::Pos2::new(120.0, 80.0), egui::Vec2::new(8.5, 19.0));
+        let bottom_cursor =
+            egui::Rect::from_min_size(egui::Pos2::new(120.0, 470.0), egui::Vec2::new(8.5, 19.0));
+        let many_lines = [
+            "fn compute(x: i32) -> i32 {",
+            "    let a = x + 1;",
+            "    let b = a * 2;",
+            "    let c = b - 3;",
+            "    let d = c + 4;",
+            "    let e = d * 5;",
+            "    let f = e - 6;",
+            "    let g = f + 7;",
+            "    g",
+            "}",
+        ];
+
+        for theme in [
+            vimrs::config::Theme::macos_dark(),
+            vimrs::config::Theme::macos_light(),
+        ] {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                paint_inline_ghost_text(&painter, clip, cursor, "let x = 42;", 0, 14.0, &theme);
+                paint_inline_ghost_text(
+                    &painter,
+                    clip,
+                    cursor,
+                    "fn a() {\n    1\n}",
+                    2,
+                    14.0,
+                    &theme,
+                );
+                paint_multiline_ghost_text(&painter, clip, cursor, &many_lines, 14.0, &theme);
+                // Near bottom edge flips card above cursor cleanly without panicking.
+                paint_multiline_ghost_text(
+                    &painter,
+                    clip,
+                    bottom_cursor,
+                    &many_lines,
+                    14.0,
+                    &theme,
+                );
+            });
+            assert!(!output.shapes.is_empty());
+        }
     }
 }

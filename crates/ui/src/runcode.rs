@@ -106,7 +106,12 @@ pub fn run_file_in_kitty(file: &Path, args: &[String]) -> Result<String, String>
         "c" => {
             let cc = find_executable(&["gcc", "clang"])
                 .ok_or_else(|| "Runcode: missing gcc / clang".to_owned())?;
-            compiler = Some(vec![cc, String::from("-Wall"), String::from("-Wextra"), file_str]);
+            compiler = Some(vec![
+                cc,
+                String::from("-Wall"),
+                String::from("-Wextra"),
+                file_str,
+            ]);
         }
         "cpp" | "cc" | "cxx" => {
             let cxx = find_executable(&["g++", "clang++"])
@@ -149,8 +154,7 @@ pub fn run_file_in_kitty(file: &Path, args: &[String]) -> Result<String, String>
             argv.extend([rb, file_str]);
         }
         "php" => {
-            let php =
-                find_executable(&["php"]).ok_or_else(|| "Runcode: missing php".to_owned())?;
+            let php = find_executable(&["php"]).ok_or_else(|| "Runcode: missing php".to_owned())?;
             argv.extend([php, file_str]);
         }
         "pl" => {

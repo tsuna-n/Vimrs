@@ -180,7 +180,8 @@ impl TeamLimits {
                 self.max_turns
             )));
         }
-        if self.max_delegation_depth == 0 || self.max_delegation_depth > MAX_ALLOWED_DELEGATION_DEPTH
+        if self.max_delegation_depth == 0
+            || self.max_delegation_depth > MAX_ALLOWED_DELEGATION_DEPTH
         {
             return Err(AgentsError::TeamConfig(format!(
                 "limits.max_delegation_depth must be within 1..={MAX_ALLOWED_DELEGATION_DEPTH}, got {}",
@@ -214,7 +215,14 @@ impl TeamLimits {
 /// Built-in bilingual (English + Thai) role synonym groups for `@mention` routing.
 const ROLE_SYNONYM_GROUPS: [&[&str]; 8] = [
     &["lead", "leader", "หัวหน้า", "หัวหน้าทีม", "ลีด"],
-    &["coder", "dev", "developer", "นักพัฒนา", "โปรแกรมเมอร์", "โค้ดเดอร์"],
+    &[
+        "coder",
+        "dev",
+        "developer",
+        "นักพัฒนา",
+        "โปรแกรมเมอร์",
+        "โค้ดเดอร์",
+    ],
     &["reviewer", "review", "ผู้ตรวจโค้ด", "ผู้ตรวจ", "รีวิวเวอร์"],
     &["tester", "qa", "ผู้ทดสอบ", "เทสเตอร์"],
     &["architect", "design", "สถาปนิก", "ผู้ออกแบบ"],
@@ -372,6 +380,36 @@ impl From<RawTeamMember> for TeamMember {
 }
 
 impl TeamMember {
+    /// Returns the explicit or command-inferred [`OfficialProvider`], if recognized.
+    #[must_use]
+    pub fn inferred_provider(&self) -> Option<OfficialProvider> {
+        self.provider.or_else(|| {
+            Path::new(&self.command)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(OfficialProvider::from_binary_name)
+        })
+    }
+
+    /// Returns the effective CLI arguments passed when launching this member.
+    ///
+    /// If `self.args` is non-empty, returns it verbatim; otherwise falls back to
+    /// [`OfficialProvider::default_acp_args`] so empty-args team TOMLs speak ACP automatically.
+    #[must_use]
+    pub fn effective_args(&self) -> Vec<String> {
+        if !self.args.is_empty() {
+            return self.args.clone();
+        }
+        self.inferred_provider()
+            .map(|p| {
+                p.default_acp_args()
+                    .iter()
+                    .map(|arg| (*arg).to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Converts this team member into a Phase 1 [`AgentSpec`] for [`crate::AgentManager`].
     #[must_use]
     pub fn to_agent_spec(&self) -> AgentSpec {
@@ -380,7 +418,7 @@ impl TeamMember {
             provider: self.provider,
             auth: self.auth,
             command: self.command.clone(),
-            args: self.args.clone(),
+            args: self.effective_args(),
             env: self.env.clone(),
             color: self.color.clone(),
         }
@@ -612,8 +650,9 @@ impl TeamConfig {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let serialized = toml::to_string_pretty(self)
-            .map_err(|err| AgentsError::TeamConfig(format!("failed to serialize team TOML: {err}")))?;
+        let serialized = toml::to_string_pretty(self).map_err(|err| {
+            AgentsError::TeamConfig(format!("failed to serialize team TOML: {err}"))
+        })?;
         std::fs::write(&path, serialized)?;
         Ok(path)
     }
@@ -921,16 +960,13 @@ members = ["codex", "opencode"]
         let saved = team
             .save_to_workspace(dir.path())
             .expect("save team to .agents/teams/web-squad.toml");
-        assert_eq!(
-            saved,
-            dir.path().join(".agents/teams/web-squad.toml")
-        );
+        assert_eq!(saved, dir.path().join(".agents/teams/web-squad.toml"));
 
         let listed = TeamConfig::list_in_workspace(dir.path()).expect("list teams");
         assert_eq!(listed, vec![saved]);
 
-        let reloaded = TeamConfig::load_from_workspace(dir.path(), "web-squad")
-            .expect("reload team");
+        let reloaded =
+            TeamConfig::load_from_workspace(dir.path(), "web-squad").expect("reload team");
         assert_eq!(reloaded.name, team.name);
         assert_eq!(reloaded.members.len(), team.members.len());
 

@@ -109,6 +109,10 @@ pub enum UiPanelRequest {
     OpenAgents,
     /// Stop all running AI agents immediately (`:AgentStop`).
     AgentStop,
+    /// Open the floating AI Code Assist palette (`:Assist`).
+    OpenCodeAssist,
+    /// Open the AI Team Local Skills browser tab (`:Skills`).
+    OpenSkills,
     /// Run the saved active source file in an external terminal (`:Runcode [args...]`).
     Runcode(Vec<String>),
 }
@@ -734,6 +738,12 @@ impl Editor {
         &self.config
     }
 
+    /// Returns a mutable reference to the active [`vimrs_config::EditorConfig`] for UI
+    /// preference synchronization prior to saving `config.toml`.
+    pub fn editor_config_mut(&mut self) -> &mut vimrs_config::EditorConfig {
+        &mut self.config.editor
+    }
+
     /// Returns the active [`Theme`].
     #[must_use]
     pub const fn theme(&self) -> &Theme {
@@ -1043,7 +1053,9 @@ impl Editor {
         let after_raw = position_after_insert(start, &item.insert_text);
         let after = Position::new(
             after_raw.line,
-            after_raw.col_grapheme.saturating_sub(item.cursor_back_chars),
+            after_raw
+                .col_grapheme
+                .saturating_sub(item.cursor_back_chars),
         );
         self.standard_selection = None;
         let tx = Transaction::single(
@@ -1062,6 +1074,80 @@ impl Editor {
         }
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         self.replace_selection_or_insert(&normalized);
+    }
+
+    /// Returns the active selected text and its half-open buffer [`Range`], supporting both
+    /// Vim Visual selections and Standard/mouse selections.
+    #[must_use]
+    pub fn selected_text_and_range(&self) -> Option<(String, Range)> {
+        let sel = self.visual_selection()?;
+        let buf = self.active_buffer();
+        let range = selection_to_half_open_range(buf, sel);
+        let start_byte = buf.pos_to_byte(range.start);
+        let end_byte = buf.pos_to_byte(range.end);
+        let text = buf.rope().byte_slice(start_byte..end_byte).to_string();
+        Some((text, range))
+    }
+
+    /// Replaces `range` in the active buffer with `text` as a single atomic [`Transaction`],
+    /// so a single `u` / `Ctrl+Z` cleanly undoes the entire AI code replacement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EditorError::Core`] if `range` is out of bounds for the active buffer.
+    pub fn replace_range(&mut self, range: Range, text: &str) -> Result<Position, EditorError> {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let buf_idx = self.active_buffer_index();
+        let win_idx = self.active_window_index();
+        let cursor_before = self.windows[win_idx].cursor.pos;
+        let cursor_after = position_after_insert(range.start, &normalized);
+
+        self.standard_selection = None;
+        if matches!(self.modal.mode(), Mode::Visual(_)) {
+            self.modal.set_mode(if self.config.editor.vim_mode {
+                Mode::Normal
+            } else {
+                Mode::Insert
+            });
+        }
+
+        let tx = Transaction::single(
+            Edit::replace(range, normalized),
+            cursor_before,
+            cursor_after,
+        );
+        let applied_pos = self.buffers[buf_idx].apply(tx)?;
+        let allow_eol = !self.config.editor.vim_mode || matches!(self.modal.mode(), Mode::Insert);
+        let ts = self.config.editor.tabstop.max(1);
+        let clamped = self.buffers[buf_idx].clamp_position(applied_pos, allow_eol);
+        self.windows[win_idx].cursor.pos = clamped;
+        self.windows[win_idx].cursor.desired_col = self.buffers[buf_idx].visual_col(clamped, ts);
+        let buf_id = self.buffers[buf_idx].id();
+        let active_id = self.active_window;
+        let version = self.buffers[buf_idx].version();
+        self.clamp_windows_for_buffer(buf_id, Some(active_id));
+        self.ensure_active_cursor_visible();
+        self.emit_event(&EditorEvent::BufferChanged {
+            buffer_id: buf_id,
+            version,
+        });
+        Ok(clamped)
+    }
+
+    /// Inserts `text` on a new line directly below 0-based `line` as a single atomic
+    /// [`Transaction`], so a single `u` / `Ctrl+Z` cleanly undoes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EditorError::Core`] if the underlying buffer edit fails.
+    pub fn insert_below_line(&mut self, line: usize, text: &str) -> Result<Position, EditorError> {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let buf_idx = self.active_buffer_index();
+        let target_line = line.min(self.buffers[buf_idx].len_lines().saturating_sub(1));
+        let end_col = self.buffers[buf_idx].line_grapheme_len(target_line);
+        let insert_pos = Position::new(target_line, end_col);
+        let payload = format!("\n{normalized}");
+        self.replace_range(Range::new(insert_pos, insert_pos), &payload)
     }
 
     /// Clears any active mouse / Standard-mode selection.
@@ -1185,6 +1271,15 @@ impl Editor {
         self.cmdline.cursor_col = 2;
     }
 
+    /// Copies arbitrary `text` to the configured clipboard backend and updates the status notice.
+    pub fn copy_text_to_clipboard(&mut self, text: &str) {
+        if let Err(err) = self.clipboard.set_text(text) {
+            self.set_error(format!("Copy failed: {err}"));
+        } else {
+            self.set_info("Copied to clipboard".to_owned());
+        }
+    }
+
     /// Copies the active selection (or current line if nothing is selected) to the system clipboard.
     pub fn copy_selection(&mut self) {
         let buf_idx = self.active_buffer_index();
@@ -1192,10 +1287,7 @@ impl Editor {
             let range = selection_to_half_open_range(&self.buffers[buf_idx], sel);
             let s = self.buffers[buf_idx].pos_to_byte(range.start);
             let e = self.buffers[buf_idx].pos_to_byte(range.end);
-            self.buffers[buf_idx]
-                .rope()
-                .byte_slice(s..e)
-                .to_string()
+            self.buffers[buf_idx].rope().byte_slice(s..e).to_string()
         } else {
             let line = self.active_window().cursor.pos.line;
             let mut s = self.buffers[buf_idx].line_text(line).unwrap_or_default();
@@ -1227,7 +1319,10 @@ impl Editor {
             } else if line > 0 {
                 let prev_len = self.buffers[buf_idx].line_grapheme_len(line - 1);
                 let cur_len = self.buffers[buf_idx].line_grapheme_len(line);
-                Range::new(Position::new(line - 1, prev_len), Position::new(line, cur_len))
+                Range::new(
+                    Position::new(line - 1, prev_len),
+                    Position::new(line, cur_len),
+                )
             } else {
                 let cur_len = self.buffers[buf_idx].line_grapheme_len(0);
                 Range::new(Position::new(0, 0), Position::new(0, cur_len))
@@ -1900,12 +1995,8 @@ impl Editor {
         };
 
         let pat = self.effective_search_pattern(&self.cmdline.text);
-        let preview_match = SearchEngine::incremental_preview(
-            self.active_buffer(),
-            &pat,
-            dir,
-            orig_cursor.pos,
-        );
+        let preview_match =
+            SearchEngine::incremental_preview(self.active_buffer(), &pat, dir, orig_cursor.pos);
         if let Some(matched) = preview_match {
             self.move_active_cursor(matched.range.start);
             self.ensure_active_cursor_visible();
@@ -2171,7 +2262,10 @@ impl Editor {
             if let Ok(mut reloaded) = Config::load_from_path(&dest) {
                 reloaded.theme = reloaded.resolved_theme();
                 self.config = reloaded;
-                self.set_info(format!("\"{}\" {lines}L written & reloaded", dest.display()));
+                self.set_info(format!(
+                    "\"{}\" {lines}L written & reloaded",
+                    dest.display()
+                ));
                 return true;
             }
         }
@@ -2341,6 +2435,12 @@ impl Editor {
             ExCommand::AgentStop => {
                 self.pending_ui_request = UiPanelRequest::AgentStop;
                 self.set_info("หยุดการทำงานของทีม AI ทั้งหมดแล้ว (Stop All)".to_string());
+            }
+            ExCommand::OpenCodeAssist => {
+                self.pending_ui_request = UiPanelRequest::OpenCodeAssist;
+            }
+            ExCommand::OpenSkills => {
+                self.pending_ui_request = UiPanelRequest::OpenSkills;
             }
             ExCommand::Split { vertical, path } => {
                 let dir = if vertical {
@@ -2603,14 +2703,12 @@ impl Editor {
                         )
                         .min(line_text.len());
                         if byte_idx > name_start && old_tag.len() > 1 {
-                            if let Some((close_line, close_s, close_e)) =
-                                find_matching_closing_tag(
-                                    &self.buffers[buf_idx],
-                                    cursor.line,
-                                    name_end,
-                                    &old_tag,
-                                )
-                            {
+                            if let Some((close_line, close_s, close_e)) = find_matching_closing_tag(
+                                &self.buffers[buf_idx],
+                                cursor.line,
+                                name_end,
+                                &old_tag,
+                            ) {
                                 let del_open = Edit::delete(Range::new(
                                     Position::new(cursor.line, cursor.col_grapheme - 1),
                                     cursor,
@@ -2863,12 +2961,14 @@ impl Editor {
                     let cur = self.active_window().cursor.pos;
                     if cur.col_grapheme > 0 {
                         let start = Position::new(cur.line, cur.col_grapheme - 1);
-                        let tx = Transaction::single(Edit::delete(Range::new(start, cur)), cur, start);
+                        let tx =
+                            Transaction::single(Edit::delete(Range::new(start, cur)), cur, start);
                         self.apply_coding_transaction(tx);
                     } else if cur.line > 0 {
                         let prev_len = self.buffers[buf_idx].line_grapheme_len(cur.line - 1);
                         let start = Position::new(cur.line - 1, prev_len);
-                        let tx = Transaction::single(Edit::delete(Range::new(start, cur)), cur, start);
+                        let tx =
+                            Transaction::single(Edit::delete(Range::new(start, cur)), cur, start);
                         self.apply_coding_transaction(tx);
                     }
                 }
@@ -2921,7 +3021,10 @@ impl Editor {
         let win_idx = self.active_window_index();
         let cur = self.windows[win_idx].cursor.pos;
         let total_lines = self.buffers[buf_idx].len_lines().max(1);
-        let page = self.windows[win_idx].viewport_lines.saturating_sub(2).max(1);
+        let page = self.windows[win_idx]
+            .viewport_lines
+            .saturating_sub(2)
+            .max(1);
         let ts = self.config.editor.tabstop.max(1);
 
         let anchor = if key.modifiers.shift {
@@ -3005,7 +3108,10 @@ fn selection_to_half_open_range(buffer: &Buffer, sel: Selection) -> Range {
         SelectionKind::Line => {
             let last_line = norm.end.line.min(buffer.len_lines().saturating_sub(1));
             let end_col = buffer.line_grapheme_len(last_line);
-            Range::new(Position::new(norm.start.line, 0), Position::new(last_line, end_col))
+            Range::new(
+                Position::new(norm.start.line, 0),
+                Position::new(last_line, end_col),
+            )
         }
         SelectionKind::Char | SelectionKind::Block => {
             let end_line = norm.end.line.min(buffer.len_lines().saturating_sub(1));
@@ -3327,17 +3433,20 @@ mod tests {
         ed.handle_key(KeyEvent::char('v')).expect("leader sv");
         assert_eq!(ed.windows().len(), 2);
         let right_win = ed.active_window_id();
-        ed.handle_key(KeyEvent::ctrl('h')).expect("ctrl-h focus left");
+        ed.handle_key(KeyEvent::ctrl('h'))
+            .expect("ctrl-h focus left");
         assert_ne!(ed.active_window_id(), right_win);
 
         // Smartcase: lowercase `/alpha` matches both `alpha` and `Alpha`; `<CR>` jumps to next match!
         ed.handle_keys("gg/alpha<CR>").expect("search alpha");
         assert_eq!(ed.active_window().cursor.pos.line, 2);
-        ed.handle_key(KeyEvent::enter()).expect("enter = next match");
+        ed.handle_key(KeyEvent::enter())
+            .expect("enter = next match");
         assert_eq!(ed.active_window().cursor.pos.line, 0);
 
         // `<C-a>` selects all lines in Visual Line mode.
-        ed.handle_key(KeyEvent::ctrl('a')).expect("ctrl-a select all");
+        ed.handle_key(KeyEvent::ctrl('a'))
+            .expect("ctrl-a select all");
         assert!(ed.visual_selection().is_some());
     }
 
@@ -3414,5 +3523,65 @@ mod tests {
         ed.handle_key(KeyEvent::char('x')).expect("rename tag");
         assert_eq!(ed.active_buffer().line_text(0).unwrap(), "<divx>");
         assert_eq!(ed.active_buffer().line_text(2).unwrap(), "</divx>");
+    }
+
+    #[test]
+    fn selected_text_replace_range_and_insert_below_line_are_atomic_and_undoable() {
+        let mut ed = Editor::with_text("fn add(a: i32, b: i32) -> i32 {\n    a - b\n}");
+        assert!(ed.selected_text_and_range().is_none());
+
+        // Select line 1 (`    a - b`) in Vim Visual Line mode (`jV`).
+        ed.handle_keys("jV").expect("visual line select");
+        let (selected, range) = ed
+            .selected_text_and_range()
+            .expect("visual selection returned");
+        assert_eq!(selected, "    a - b");
+
+        // Replace selected range atomically and verify single `undo_active` restores original.
+        ed.replace_range(range, "    a + b").expect("replace range");
+        assert_eq!(
+            ed.active_buffer().text(),
+            "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}"
+        );
+        assert_eq!(ed.mode(), Mode::Normal);
+
+        ed.undo_active();
+        assert_eq!(
+            ed.active_buffer().text(),
+            "fn add(a: i32, b: i32) -> i32 {\n    a - b\n}"
+        );
+
+        // Insert a test block below the final line and undo cleanly in one step.
+        ed.insert_below_line(2, "// inserted by AI\nfn test_add() {}")
+            .expect("insert below line");
+        assert_eq!(
+            ed.active_buffer().text(),
+            "fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n// inserted by AI\nfn test_add() {}"
+        );
+        ed.undo_active();
+        assert_eq!(
+            ed.active_buffer().text(),
+            "fn add(a: i32, b: i32) -> i32 {\n    a - b\n}"
+        );
+    }
+
+    #[test]
+    fn ex_assist_and_skills_emit_ui_panel_requests() {
+        let mut ed = Editor::with_text("let x = 1;\n");
+        ed.handle_keys(":Assist<CR>").expect("run :Assist");
+        assert_eq!(ed.take_ui_request(), UiPanelRequest::OpenCodeAssist);
+        assert_eq!(ed.take_ui_request(), UiPanelRequest::None);
+
+        ed.handle_keys(":Skills<CR>").expect("run :Skills");
+        assert_eq!(ed.take_ui_request(), UiPanelRequest::OpenSkills);
+        assert_eq!(ed.take_ui_request(), UiPanelRequest::None);
+    }
+
+    #[test]
+    fn copy_text_to_clipboard_round_trips_through_clipboard() {
+        let mut ed = Editor::with_text("");
+        ed.copy_text_to_clipboard("fn hello() {}");
+        ed.paste_clipboard();
+        assert_eq!(ed.active_buffer().text(), "fn hello() {}");
     }
 }

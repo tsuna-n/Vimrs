@@ -197,9 +197,47 @@ pub struct PromptTurnResult {
 enum SessionCommand {
     Prompt {
         text: String,
+        chunk_tx: Option<mpsc::Sender<String>>,
         reply_tx: oneshot::Sender<Result<PromptTurnResult, AgentsError>>,
     },
     Shutdown,
+}
+
+/// Configuration options for establishing an [`AcpSession`] over async byte streams.
+#[derive(Clone, Debug)]
+pub struct AcpSessionOptions {
+    /// Working directory passed to ACP `session/new` or `session/load`.
+    pub cwd: PathBuf,
+    /// Optional MCP server descriptors injected into the ACP session.
+    pub mcp_servers: Vec<McpServer>,
+    /// Optional previous ACP session ID to resume via `session/load` (falling back to `session/new`).
+    pub resume_session_id: Option<String>,
+}
+
+impl AcpSessionOptions {
+    /// Creates default [`AcpSessionOptions`] for `cwd` with no MCP servers or resumed session.
+    #[must_use]
+    pub const fn new(cwd: PathBuf) -> Self {
+        Self {
+            cwd,
+            mcp_servers: Vec::new(),
+            resume_session_id: None,
+        }
+    }
+
+    /// Attaches MCP server descriptors to inject into the ACP session.
+    #[must_use]
+    pub fn with_mcp_servers(mut self, mcp_servers: Vec<McpServer>) -> Self {
+        self.mcp_servers = mcp_servers;
+        self
+    }
+
+    /// Sets an optional previous session ID to resume via ACP `session/load`.
+    #[must_use]
+    pub fn with_resume_session_id(mut self, resume_session_id: Option<String>) -> Self {
+        self.resume_session_id = resume_session_id;
+        self
+    }
 }
 
 /// Active ACP v1 client session running over async byte streams.
@@ -278,34 +316,29 @@ impl AcpSession {
         W: AsyncWrite + Send + 'static,
         R: AsyncRead + Send + 'static,
     {
-        Self::connect_streams_resuming(
+        Self::connect_streams_with_options(
             agent_name,
             writer,
             reader,
-            cwd,
-            mcp_servers,
-            None,
+            AcpSessionOptions::new(cwd).with_mcp_servers(mcp_servers),
             event_tx,
             permission_tx,
         )
         .await
     }
 
-    /// Connects an ACP v1 client over `writer` and `reader`, injecting `mcp_servers` and
-    /// attempting ACP `session/load` when `resume_session_id` is `Some` and the agent
-    /// advertises `load_session`, falling back gracefully to `session/new`.
+    /// Connects an ACP v1 client over `writer` and `reader` using [`AcpSessionOptions`]
+    /// (working directory, optional `mcp_servers`, and optional `resume_session_id` via ACP
+    /// `session/load` when supported by the agent, falling back gracefully to `session/new`).
     ///
     /// # Errors
     ///
     /// Returns [`AgentsError`] if the ACP `initialize` or session setup fails or times out.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn connect_streams_resuming<W, R>(
+    pub async fn connect_streams_with_options<W, R>(
         agent_name: impl Into<String>,
         writer: W,
         reader: R,
-        cwd: PathBuf,
-        mcp_servers: Vec<McpServer>,
-        resume_session_id: Option<String>,
+        options: AcpSessionOptions,
         event_tx: mpsc::Sender<AgentEvent>,
         permission_tx: mpsc::Sender<PermissionRequestEvent>,
     ) -> Result<Self, AgentsError>
@@ -313,6 +346,11 @@ impl AcpSession {
         W: AsyncWrite + Send + 'static,
         R: AsyncRead + Send + 'static,
     {
+        let AcpSessionOptions {
+            cwd,
+            mcp_servers,
+            resume_session_id,
+        } = options;
         let agent_name = agent_name.into();
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(32);
         let (cancel_tx, mut cancel_rx) = mpsc::channel::<()>(8);
@@ -320,6 +358,9 @@ impl AcpSession {
         let active_turn_text: Arc<std::sync::Mutex<Option<String>>> =
             Arc::new(std::sync::Mutex::new(None));
         let notif_turn_text = Arc::clone(&active_turn_text);
+        let active_chunk_tx: Arc<std::sync::Mutex<Option<mpsc::Sender<String>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let notif_chunk_tx = Arc::clone(&active_chunk_tx);
 
         let task_agent_name = agent_name.clone();
         let exit_agent_name = agent_name.clone();
@@ -340,11 +381,22 @@ impl AcpSession {
                     async move |notification: SessionNotification, _cx| {
                         if let SessionUpdate::AgentMessageChunk(chunk) = &notification.update {
                             if let ContentBlock::Text(text) = &chunk.content {
-                                let mut buf = notif_turn_text
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                if let Some(acc) = buf.as_mut() {
-                                    acc.push_str(&text.text);
+                                {
+                                    let mut buf = notif_turn_text
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if let Some(acc) = buf.as_mut() {
+                                        acc.push_str(&text.text);
+                                    }
+                                }
+                                if !text.text.is_empty() {
+                                    let chunk_sender = notif_chunk_tx
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .clone();
+                                    if let Some(tx) = chunk_sender {
+                                        let _ = tx.send(text.text.clone()).await;
+                                    }
                                 }
                             }
                         }
@@ -439,25 +491,21 @@ impl AcpSession {
                             .await;
                         (loaded_id, true)
                     } else {
-                        let new_session_req =
-                            NewSessionRequest::new(cwd).mcp_servers(mcp_servers);
-                        let session_resp = match connection
-                            .send_request(new_session_req)
-                            .block_task()
-                            .await
-                        {
-                            Ok(resp) => resp,
-                            Err(err) => {
-                                if let Some(tx) = ready_tx_inner
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .take()
-                                {
-                                    let _ = tx.send(Err(AgentsError::from(err.clone())));
+                        let new_session_req = NewSessionRequest::new(cwd).mcp_servers(mcp_servers);
+                        let session_resp =
+                            match connection.send_request(new_session_req).block_task().await {
+                                Ok(resp) => resp,
+                                Err(err) => {
+                                    if let Some(tx) = ready_tx_inner
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .take()
+                                    {
+                                        let _ = tx.send(Err(AgentsError::from(err.clone())));
+                                    }
+                                    return Err(err);
                                 }
-                                return Err(err);
-                            }
-                        };
+                            };
                         let _ = event_tx
                             .send(AgentEvent::SessionCreated {
                                 agent_name: task_agent_name.clone(),
@@ -477,15 +525,22 @@ impl AcpSession {
                         let _ = tx.send(Ok((session_id_str.clone(), was_resumed)));
                     }
 
-                    // Forward out-of-band `session/cancel` notifications even while a prompt is active.
+                    // Forward out-of-band `session/cancel` notifications even while a prompt is active,
+                    // and immediately release any active streaming chunk sender so callers never hang.
                     let cancel_cx = connection.clone();
                     let cancel_session_id = session_id.clone();
+                    let cancel_chunk_tx = Arc::clone(&active_chunk_tx);
                     let _ = connection.spawn(async move {
                         while cancel_rx.recv().await.is_some() {
-                            let _ = cancel_cx
-                                .send_notification(CancelNotification::new(
-                                    cancel_session_id.clone(),
-                                ));
+                            {
+                                let mut sink = cancel_chunk_tx
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                *sink = None;
+                            }
+                            let _ = cancel_cx.send_notification(CancelNotification::new(
+                                cancel_session_id.clone(),
+                            ));
                         }
                         Ok(())
                     });
@@ -493,18 +548,35 @@ impl AcpSession {
                     // 3. Idle-zero-CPU command loop for session/prompt & shutdown.
                     while let Some(cmd) = cmd_rx.recv().await {
                         match cmd {
-                            SessionCommand::Prompt { text, reply_tx } => {
+                            SessionCommand::Prompt {
+                                text,
+                                chunk_tx,
+                                reply_tx,
+                            } => {
                                 {
                                     let mut buf = active_turn_text
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     *buf = Some(String::new());
                                 }
+                                {
+                                    let mut sink = active_chunk_tx
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    *sink = chunk_tx;
+                                }
                                 let prompt_req = PromptRequest::new(
                                     session_id.clone(),
                                     vec![ContentBlock::Text(TextContent::new(text))],
                                 );
-                                let outcome = connection.send_request(prompt_req).block_task().await;
+                                let outcome =
+                                    connection.send_request(prompt_req).block_task().await;
+                                {
+                                    let mut sink = active_chunk_tx
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    *sink = None;
+                                }
                                 let collected_text = active_turn_text
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -622,10 +694,26 @@ impl AcpSession {
         &self,
         prompt: impl Into<String>,
     ) -> Result<PromptTurnResult, AgentsError> {
+        self.send_prompt_streaming(prompt, None).await
+    }
+
+    /// Sends an ACP `session/prompt` turn, forwarding incremental `AgentMessageChunk` text
+    /// deltas into `chunk_tx` in real time while also returning the full [`PromptTurnResult`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentsError::SessionClosed`] if the agent has exited, or
+    /// [`AgentsError::Protocol`] if the agent returned a JSON-RPC error.
+    pub async fn send_prompt_streaming(
+        &self,
+        prompt: impl Into<String>,
+        chunk_tx: Option<mpsc::Sender<String>>,
+    ) -> Result<PromptTurnResult, AgentsError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .send(SessionCommand::Prompt {
                 text: prompt.into(),
+                chunk_tx,
                 reply_tx,
             })
             .await
@@ -742,11 +830,26 @@ impl ManagedAgent {
         &self,
         prompt: impl Into<String>,
     ) -> Result<PromptTurnResult, AgentsError> {
+        self.send_prompt_streaming(prompt, None).await
+    }
+
+    /// Sends a prompt guarded by the mandatory [`RateGuard`], streaming live text chunks into
+    /// `chunk_tx` and returning both [`StopReason`] and the concatenated response text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentsError::RateLimited`] if Safe Mode Rate Guard blocks dispatch, or
+    /// [`AgentsError::Protocol`] / [`AgentsError::SessionClosed`] on ACP failures.
+    pub async fn send_prompt_streaming(
+        &self,
+        prompt: impl Into<String>,
+        chunk_tx: Option<mpsc::Sender<String>>,
+    ) -> Result<PromptTurnResult, AgentsError> {
         let provider = self.approved.binary.provider;
         let limits = &self.approved.rate_limits;
         let _permit = self.rate_guard.try_acquire(provider, limits)?;
 
-        match self.session.send_prompt_with_text(prompt).await {
+        match self.session.send_prompt_streaming(prompt, chunk_tx).await {
             Ok(result) => {
                 self.rate_guard.record_success(provider);
                 Ok(result)
@@ -877,9 +980,10 @@ impl AgentManager {
     ) -> Result<ManagedAgent, AgentsError> {
         spec.validate_syntax()?;
         let approved = self.compliance.authorize_launch(spec).await?;
+        let effective_args = spec.effective_args();
 
         let mut cmd = Command::new(&approved.binary.resolved_path);
-        cmd.args(&spec.args)
+        cmd.args(&effective_args)
             .envs(&spec.env)
             .current_dir(&cwd)
             .stdin(Stdio::piped())
@@ -912,13 +1016,14 @@ impl AgentManager {
             })
         });
 
-        let session = match AcpSession::connect_streams_resuming(
+        let session_options = AcpSessionOptions::new(cwd)
+            .with_mcp_servers(mcp_servers)
+            .with_resume_session_id(resume_session_id);
+        let session = match AcpSession::connect_streams_with_options(
             spec.name.clone(),
             stdin.compat_write(),
             stdout.compat(),
-            cwd,
-            mcp_servers,
-            resume_session_id,
+            session_options,
             event_tx.clone(),
             permission_tx,
         )
@@ -968,7 +1073,11 @@ mod tests {
                     "Allow always",
                     PermissionOptionKind::AllowAlways,
                 ),
-                PermissionOption::new("reject-once", "Reject once", PermissionOptionKind::RejectOnce),
+                PermissionOption::new(
+                    "reject-once",
+                    "Reject once",
+                    PermissionOptionKind::RejectOnce,
+                ),
             ],
         )
     }

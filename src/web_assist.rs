@@ -229,7 +229,10 @@ pub fn smart_html_tag_enter(
 /// `(tag_name, closing_tag_byte_range_in_buffer)` when a paired `</tagName>` exists within ±40 lines
 /// so Auto-Rename Tag can keep opening and closing tags in sync.
 #[must_use]
-pub fn extract_opening_tag_at_cursor(line: &str, col_grapheme: usize) -> Option<(String, usize, usize)> {
+pub fn extract_opening_tag_at_cursor(
+    line: &str,
+    col_grapheme: usize,
+) -> Option<(String, usize, usize)> {
     let byte_idx = grapheme_to_byte_offset(line, col_grapheme).min(line.len());
     let before = &line[..byte_idx];
     let lt = before.rfind('<')?;
@@ -344,7 +347,11 @@ pub fn try_emmet_expand(
         if classes.is_empty() {
             return None;
         }
-        let attr = if lang == LanguageId::Html { "class" } else { "className" };
+        let attr = if lang == LanguageId::Html {
+            "class"
+        } else {
+            "className"
+        };
         let open = format!("<div {attr}=\"{}\">", classes.join(" "));
         let cursor_col = replace_start_col + grapheme_count(&open);
         return Some((replace_start_col, format!("{open}</div>"), 0, cursor_col));
@@ -387,7 +394,11 @@ pub fn try_emmet_expand(
         }
     }
 
-    let attr_name = if lang == LanguageId::Html { "class" } else { "className" };
+    let attr_name = if lang == LanguageId::Html {
+        "class"
+    } else {
+        "className"
+    };
     let mut open = format!("<{tag}");
     if let Some(id) = id_val {
         open.push_str(&format!(" id=\"{id}\""));
@@ -467,7 +478,10 @@ fn extract_tailwind_prefix(before: &str) -> Option<(String, usize)> {
         let after = &before[apply_idx + 7..];
         if !after.contains(';') {
             let word_start = apply_idx + 7 + after.rfind(char::is_whitespace).map_or(0, |i| i + 1);
-            return Some((before[word_start..].to_owned(), grapheme_count(&before[..word_start])));
+            return Some((
+                before[word_start..].to_owned(),
+                grapheme_count(&before[..word_start]),
+            ));
         }
     }
 
@@ -479,7 +493,10 @@ fn extract_tailwind_prefix(before: &str) -> Option<(String, usize)> {
             if !content.contains(quote) {
                 let word_offset = content.rfind(char::is_whitespace).map_or(0, |i| i + 1);
                 let abs_start = idx + attr.len() + word_offset;
-                return Some((before[abs_start..].to_owned(), grapheme_count(&before[..abs_start])));
+                return Some((
+                    before[abs_start..].to_owned(),
+                    grapheme_count(&before[..abs_start]),
+                ));
             }
         }
     }
@@ -504,7 +521,9 @@ fn suggest_tailwind(raw_prefix: &str, start_col: usize) -> Vec<CompletionItem> {
             for &(cname, shades) in TAILWIND_COLORS {
                 for &(shade, hex_r, hex_g, hex_b) in shades {
                     let full_core = format!("{prop_prefix}{cname}-{shade}");
-                    if full_core.starts_with(&needle_low) || (!rest.is_empty() && full_core.contains(&needle_low)) {
+                    if full_core.starts_with(&needle_low)
+                        || (!rest.is_empty() && full_core.contains(&needle_low))
+                    {
                         let label = format!("{variant_prefix}{full_core}");
                         results.push(CompletionItem {
                             label: label.clone(),
@@ -745,7 +764,12 @@ const HTML_TAGS: &[(&str, &str)] = &[
 
 const HTML_ATTRS: &[(&str, &str, usize, &str)] = &[
     ("class", "class=\"\"", 1, "CSS / Tailwind classes"),
-    ("className", "className=\"\"", 1, "JSX / React Tailwind classes"),
+    (
+        "className",
+        "className=\"\"",
+        1,
+        "JSX / React Tailwind classes",
+    ),
     ("id", "id=\"\"", 1, "Unique element identifier"),
     ("href", "href=\"\"", 1, "Link destination URL"),
     ("src", "src=\"\"", 1, "Image or script source URL"),
@@ -806,13 +830,45 @@ const CSS_PROPERTIES: &[(&str, &str)] = &[
 ];
 
 const CSS_VALUES: &[(&str, &[&str])] = &[
-    ("display", &["flex", "grid", "block", "inline-flex", "inline-block", "none"]),
-    ("flex-direction", &["row", "column", "row-reverse", "column-reverse"]),
-    ("justify-content", &["center", "space-between", "space-around", "space-evenly", "flex-start", "flex-end"]),
-    ("align-items", &["center", "flex-start", "flex-end", "stretch", "baseline"]),
-    ("position", &["relative", "absolute", "fixed", "sticky", "static"]),
+    (
+        "display",
+        &[
+            "flex",
+            "grid",
+            "block",
+            "inline-flex",
+            "inline-block",
+            "none",
+        ],
+    ),
+    (
+        "flex-direction",
+        &["row", "column", "row-reverse", "column-reverse"],
+    ),
+    (
+        "justify-content",
+        &[
+            "center",
+            "space-between",
+            "space-around",
+            "space-evenly",
+            "flex-start",
+            "flex-end",
+        ],
+    ),
+    (
+        "align-items",
+        &["center", "flex-start", "flex-end", "stretch", "baseline"],
+    ),
+    (
+        "position",
+        &["relative", "absolute", "fixed", "sticky", "static"],
+    ),
     ("overflow", &["hidden", "auto", "scroll", "visible"]),
-    ("cursor", &["pointer", "default", "text", "not-allowed", "grab"]),
+    (
+        "cursor",
+        &["pointer", "default", "text", "not-allowed", "grab"],
+    ),
     ("text-align", &["left", "center", "right", "justify"]),
 ];
 
@@ -840,22 +896,123 @@ const TAILWIND_COLOR_PREFIXES: &[(&str, &str)] = &[
 
 #[allow(clippy::type_complexity)]
 const TAILWIND_COLORS: &[(&str, &[(&str, u8, u8, u8)])] = &[
-    ("slate", &[("100", 0xf1, 0xf5, 0xf9), ("300", 0xcb, 0xd5, 0xe1), ("500", 0x64, 0x74, 0x8b), ("700", 0x33, 0x41, 0x55), ("800", 0x1e, 0x29, 0x3b), ("900", 0x0f, 0x17, 0x2a), ("950", 0x02, 0x06, 0x17)]),
-    ("gray", &[("100", 0xf3, 0xf4, 0xf6), ("300", 0xd1, 0xd5, 0xdb), ("500", 0x6b, 0x72, 0x80), ("700", 0x37, 0x41, 0x51), ("900", 0x11, 0x18, 0x27)]),
-    ("zinc", &[("100", 0xf4, 0xf4, 0xf5), ("400", 0xa1, 0xa1, 0xaa), ("700", 0x3f, 0x3f, 0x46), ("800", 0x27, 0x27, 0x2a), ("900", 0x18, 0x18, 0x1b)]),
-    ("blue", &[("400", 0x60, 0xa5, 0xfa), ("500", 0x3b, 0x82, 0xf6), ("600", 0x25, 0x63, 0xeb), ("700", 0x1d, 0x4e, 0xd8)]),
-    ("sky", &[("400", 0x38, 0xbd, 0xf8), ("500", 0x0e, 0xa5, 0xe9), ("600", 0x02, 0x84, 0xc7)]),
-    ("indigo", &[("400", 0x81, 0x8c, 0xf8), ("500", 0x63, 0x66, 0xf1), ("600", 0x4f, 0x46, 0xe5)]),
-    ("violet", &[("400", 0xa7, 0x8b, 0xfa), ("500", 0x8b, 0x5c, 0xf6), ("600", 0x7c, 0x3a, 0xed)]),
-    ("purple", &[("400", 0xc0, 0x84, 0xfc), ("500", 0xa8, 0x55, 0xf7), ("600", 0x93, 0x33, 0xea)]),
-    ("emerald", &[("400", 0x34, 0xd3, 0x99), ("500", 0x10, 0xb9, 0x81), ("600", 0x05, 0x96, 0x69)]),
-    ("green", &[("400", 0x4a, 0xde, 0x80), ("500", 0x22, 0xc5, 0x5e), ("600", 0x16, 0xa3, 0x4a)]),
-    ("teal", &[("400", 0x2d, 0xd4, 0xbf), ("500", 0x14, 0xb8, 0xa6)]),
-    ("amber", &[("400", 0xfb, 0xbf, 0x24), ("500", 0xf5, 0x9e, 0x0b)]),
-    ("orange", &[("400", 0xfb, 0x92, 0x3c), ("500", 0xf9, 0x73, 0x16)]),
-    ("red", &[("400", 0xf8, 0x71, 0x71), ("500", 0xef, 0x44, 0x44), ("600", 0xdc, 0x26, 0x26)]),
-    ("rose", &[("400", 0xfb, 0x71, 0x85), ("500", 0xf4, 0x3f, 0x5e)]),
-    ("pink", &[("400", 0xf4, 0x72, 0xb6), ("500", 0xec, 0x48, 0x99)]),
+    (
+        "slate",
+        &[
+            ("100", 0xf1, 0xf5, 0xf9),
+            ("300", 0xcb, 0xd5, 0xe1),
+            ("500", 0x64, 0x74, 0x8b),
+            ("700", 0x33, 0x41, 0x55),
+            ("800", 0x1e, 0x29, 0x3b),
+            ("900", 0x0f, 0x17, 0x2a),
+            ("950", 0x02, 0x06, 0x17),
+        ],
+    ),
+    (
+        "gray",
+        &[
+            ("100", 0xf3, 0xf4, 0xf6),
+            ("300", 0xd1, 0xd5, 0xdb),
+            ("500", 0x6b, 0x72, 0x80),
+            ("700", 0x37, 0x41, 0x51),
+            ("900", 0x11, 0x18, 0x27),
+        ],
+    ),
+    (
+        "zinc",
+        &[
+            ("100", 0xf4, 0xf4, 0xf5),
+            ("400", 0xa1, 0xa1, 0xaa),
+            ("700", 0x3f, 0x3f, 0x46),
+            ("800", 0x27, 0x27, 0x2a),
+            ("900", 0x18, 0x18, 0x1b),
+        ],
+    ),
+    (
+        "blue",
+        &[
+            ("400", 0x60, 0xa5, 0xfa),
+            ("500", 0x3b, 0x82, 0xf6),
+            ("600", 0x25, 0x63, 0xeb),
+            ("700", 0x1d, 0x4e, 0xd8),
+        ],
+    ),
+    (
+        "sky",
+        &[
+            ("400", 0x38, 0xbd, 0xf8),
+            ("500", 0x0e, 0xa5, 0xe9),
+            ("600", 0x02, 0x84, 0xc7),
+        ],
+    ),
+    (
+        "indigo",
+        &[
+            ("400", 0x81, 0x8c, 0xf8),
+            ("500", 0x63, 0x66, 0xf1),
+            ("600", 0x4f, 0x46, 0xe5),
+        ],
+    ),
+    (
+        "violet",
+        &[
+            ("400", 0xa7, 0x8b, 0xfa),
+            ("500", 0x8b, 0x5c, 0xf6),
+            ("600", 0x7c, 0x3a, 0xed),
+        ],
+    ),
+    (
+        "purple",
+        &[
+            ("400", 0xc0, 0x84, 0xfc),
+            ("500", 0xa8, 0x55, 0xf7),
+            ("600", 0x93, 0x33, 0xea),
+        ],
+    ),
+    (
+        "emerald",
+        &[
+            ("400", 0x34, 0xd3, 0x99),
+            ("500", 0x10, 0xb9, 0x81),
+            ("600", 0x05, 0x96, 0x69),
+        ],
+    ),
+    (
+        "green",
+        &[
+            ("400", 0x4a, 0xde, 0x80),
+            ("500", 0x22, 0xc5, 0x5e),
+            ("600", 0x16, 0xa3, 0x4a),
+        ],
+    ),
+    (
+        "teal",
+        &[("400", 0x2d, 0xd4, 0xbf), ("500", 0x14, 0xb8, 0xa6)],
+    ),
+    (
+        "amber",
+        &[("400", 0xfb, 0xbf, 0x24), ("500", 0xf5, 0x9e, 0x0b)],
+    ),
+    (
+        "orange",
+        &[("400", 0xfb, 0x92, 0x3c), ("500", 0xf9, 0x73, 0x16)],
+    ),
+    (
+        "red",
+        &[
+            ("400", 0xf8, 0x71, 0x71),
+            ("500", 0xef, 0x44, 0x44),
+            ("600", 0xdc, 0x26, 0x26),
+        ],
+    ),
+    (
+        "rose",
+        &[("400", 0xfb, 0x71, 0x85), ("500", 0xf4, 0x3f, 0x5e)],
+    ),
+    (
+        "pink",
+        &[("400", 0xf4, 0x72, 0xb6), ("500", 0xec, 0x48, 0x99)],
+    ),
 ];
 
 const TAILWIND_UTILITIES: &[(&str, &str)] = &[
@@ -874,10 +1031,22 @@ const TAILWIND_UTILITIES: &[(&str, &str)] = &[
     ("justify-around", "justify-content: space-around;"),
     ("justify-end", "justify-content: flex-end;"),
     ("grid", "display: grid;"),
-    ("grid-cols-1", "grid-template-columns: repeat(1, minmax(0, 1fr));"),
-    ("grid-cols-2", "grid-template-columns: repeat(2, minmax(0, 1fr));"),
-    ("grid-cols-3", "grid-template-columns: repeat(3, minmax(0, 1fr));"),
-    ("grid-cols-4", "grid-template-columns: repeat(4, minmax(0, 1fr));"),
+    (
+        "grid-cols-1",
+        "grid-template-columns: repeat(1, minmax(0, 1fr));",
+    ),
+    (
+        "grid-cols-2",
+        "grid-template-columns: repeat(2, minmax(0, 1fr));",
+    ),
+    (
+        "grid-cols-3",
+        "grid-template-columns: repeat(3, minmax(0, 1fr));",
+    ),
+    (
+        "grid-cols-4",
+        "grid-template-columns: repeat(4, minmax(0, 1fr));",
+    ),
     ("block", "display: block;"),
     ("inline-block", "display: inline-block;"),
     ("hidden", "display: none;"),
@@ -979,7 +1148,10 @@ const TAILWIND_UTILITIES: &[(&str, &str)] = &[
     ("overflow-auto", "overflow: auto;"),
     ("cursor-pointer", "cursor: pointer;"),
     ("select-none", "user-select: none;"),
-    ("transition", "transition-property: color, bg, border, opacity, transform;"),
+    (
+        "transition",
+        "transition-property: color, bg, border, opacity, transform;",
+    ),
     ("duration-200", "transition-duration: 200ms;"),
     ("scale-105", "transform: scale(1.05);"),
 ];
@@ -991,8 +1163,14 @@ mod tests {
 
     #[test]
     fn auto_close_tag_detects_opening_tags_and_skips_void_elements() {
-        assert_eq!(detect_auto_close_tag("<div class=\"p-4\"", 16), Some(String::from("div")));
-        assert_eq!(detect_auto_close_tag("<Button", 7), Some(String::from("Button")));
+        assert_eq!(
+            detect_auto_close_tag("<div class=\"p-4\"", 16),
+            Some(String::from("div"))
+        );
+        assert_eq!(
+            detect_auto_close_tag("<Button", 7),
+            Some(String::from("Button"))
+        );
         assert_eq!(detect_auto_close_tag("<br", 3), None);
         assert_eq!(detect_auto_close_tag("<img src=\"a.png\"", 16), None);
         assert_eq!(detect_auto_close_tag("<div /", 6), None);
@@ -1017,7 +1195,9 @@ mod tests {
     fn tailwind_autocomplete_returns_utilities_and_rgb_swatches() {
         let buf = Buffer::from_text(BufferId(1), "<div class=\"hover:bg-blue-5\">");
         let items = compute_web_completions(&buf, Position::new(0, 27), LanguageId::Html);
-        assert!(items.iter().any(|i| i.label == "hover:bg-blue-500" && i.color_swatch.is_some()));
+        assert!(items
+            .iter()
+            .any(|i| i.label == "hover:bg-blue-500" && i.color_swatch.is_some()));
     }
 
     #[test]

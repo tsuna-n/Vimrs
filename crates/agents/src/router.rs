@@ -10,11 +10,13 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use agent_client_protocol::v1::schema::{ContentBlock, SessionUpdate};
 use futures::future::BoxFuture;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
-use crate::acp::{AcpSession, ManagedAgent};
+use crate::acp::{AcpSession, AgentEvent, ManagedAgent};
+use crate::assist::CodeContext;
 use crate::compliance::{
     validate_no_credential_access_or_spoofing, verify_command_name, ComplianceGuard,
 };
@@ -58,7 +60,10 @@ pub fn resolve_mentions(text: &str, channel_members: &[&TeamMember]) -> MentionR
     let mut broadcast_all = false;
     let mut targets: Vec<String> = Vec::new();
     let mut push_target = |name: &str| {
-        if !targets.iter().any(|existing| eq_mention_token(existing, name)) {
+        if !targets
+            .iter()
+            .any(|existing| eq_mention_token(existing, name))
+        {
             targets.push(name.to_string());
         }
     };
@@ -505,6 +510,31 @@ impl ChannelContext {
     }
 }
 
+/// Parameters for dispatching a user message into a [`TeamRoom`] channel via
+/// [`TeamRoom::send_user_message_with_extras`].
+#[derive(Clone, Debug)]
+pub struct UserMessageRequest<'a> {
+    /// Target channel name (with or without leading `#`).
+    pub channel: &'a str,
+    /// Display label for the human sender (e.g. `"You"`).
+    pub sender_label: &'a str,
+    /// User message content (including any leading `@mentions`).
+    pub content: &'a str,
+    /// Optional per-run collaboration mode override.
+    pub mode_override: Option<TeamMode>,
+    /// Optional skill prompt blocks and active editor context.
+    pub extras: &'a PromptExtras,
+}
+
+/// Optional skill prompt blocks and active editor context injected into routed agent turns.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PromptExtras {
+    /// Rendered `<skill ...>` prompt injection blocks (e.g. from [`crate::render_skill_injection`]).
+    pub skill_blocks: Vec<String>,
+    /// Optional active editor file/selection context attached to the prompt.
+    pub editor_context: Option<CodeContext>,
+}
+
 /// Real-time orchestration events emitted by [`TeamRoom`] over a bounded `mpsc` channel.
 #[derive(Clone, Debug)]
 pub enum RoomEvent {
@@ -525,6 +555,24 @@ pub enum RoomEvent {
         depth: u32,
         /// Debate round (if in `debate` mode).
         round: Option<u32>,
+    },
+    /// Live incremental response text chunk streamed from an active agent turn.
+    TurnChunk {
+        /// Target channel name.
+        channel: String,
+        /// Agent handle streaming this delta.
+        agent: String,
+        /// Incremental text delta.
+        text_delta: String,
+    },
+    /// One or more local skills were invoked for the resolved target agents.
+    SkillInvoked {
+        /// Target channel name.
+        channel: String,
+        /// Invoked skill name.
+        skill_name: String,
+        /// Target agent handles receiving the skill instructions.
+        targets: Vec<String>,
     },
     /// An agent turn completed and produced a response.
     TurnCompleted {
@@ -616,6 +664,32 @@ pub struct RunSummary {
     pub outcome: RunOutcome,
 }
 
+/// Converts a live ACP [`AgentEvent`] text chunk (`SessionUpdate::AgentMessageChunk`) into a
+/// [`RoomEvent::TurnChunk`] for `channel`, returning `None` for non-text or empty updates.
+#[must_use]
+pub fn agent_event_to_turn_chunk(channel: &str, event: &AgentEvent) -> Option<RoomEvent> {
+    let AgentEvent::Update {
+        agent_name, update, ..
+    } = event
+    else {
+        return None;
+    };
+    let SessionUpdate::AgentMessageChunk(chunk) = update.as_ref() else {
+        return None;
+    };
+    let ContentBlock::Text(text) = &chunk.content else {
+        return None;
+    };
+    if text.text.is_empty() {
+        return None;
+    }
+    Some(RoomEvent::TurnChunk {
+        channel: channel.to_string(),
+        agent: agent_name.clone(),
+        text_delta: text.text.clone(),
+    })
+}
+
 /// Execution backend trait for dispatching a prompt to a named agent.
 ///
 /// Production code uses [`ManagedAgentPool`] (every agent verified by [`ComplianceGuard`]
@@ -628,6 +702,19 @@ pub trait TurnExecutor: Send + Sync {
         agent_name: &'a str,
         prompt: &'a str,
     ) -> BoxFuture<'a, Result<String, AgentsError>>;
+
+    /// Runs a single prompt turn on `agent_name`, optionally streaming incremental text deltas
+    /// into `chunk_tx` while returning the full response text.
+    ///
+    /// Defaults to [`Self::execute_turn`] for full backward compatibility with mock executors.
+    fn execute_turn_streaming<'a>(
+        &'a self,
+        agent_name: &'a str,
+        prompt: &'a str,
+        _chunk_tx: Option<mpsc::Sender<String>>,
+    ) -> BoxFuture<'a, Result<String, AgentsError>> {
+        self.execute_turn(agent_name, prompt)
+    }
 
     /// Best-effort out-of-band cancellation (e.g. ACP `session/cancel`) called on Stop All
     /// or per-agent timeout.
@@ -649,8 +736,7 @@ impl ManagedAgentPool {
 
     /// Registers a compliance-verified [`ManagedAgent`] by its configured name.
     pub fn insert(&mut self, agent: Arc<ManagedAgent>) {
-        self.agents
-            .insert(agent.agent_name().to_lowercase(), agent);
+        self.agents.insert(agent.agent_name().to_lowercase(), agent);
     }
 
     /// Sends ACP `session/cancel` to every agent currently in the pool.
@@ -667,6 +753,15 @@ impl TurnExecutor for ManagedAgentPool {
         agent_name: &'a str,
         prompt: &'a str,
     ) -> BoxFuture<'a, Result<String, AgentsError>> {
+        self.execute_turn_streaming(agent_name, prompt, None)
+    }
+
+    fn execute_turn_streaming<'a>(
+        &'a self,
+        agent_name: &'a str,
+        prompt: &'a str,
+        chunk_tx: Option<mpsc::Sender<String>>,
+    ) -> BoxFuture<'a, Result<String, AgentsError>> {
         let key = agent_name.to_lowercase();
         let agent = self.agents.get(&key).cloned();
         let prompt_owned = prompt.to_string();
@@ -677,7 +772,7 @@ impl TurnExecutor for ManagedAgentPool {
                     "agent '{name_owned}' is not connected"
                 )));
             };
-            let result = agent.send_prompt_with_text(prompt_owned).await?;
+            let result = agent.send_prompt_streaming(prompt_owned, chunk_tx).await?;
             Ok(result.text)
         })
     }
@@ -716,6 +811,15 @@ impl TurnExecutor for AcpSessionPool {
         agent_name: &'a str,
         prompt: &'a str,
     ) -> BoxFuture<'a, Result<String, AgentsError>> {
+        self.execute_turn_streaming(agent_name, prompt, None)
+    }
+
+    fn execute_turn_streaming<'a>(
+        &'a self,
+        agent_name: &'a str,
+        prompt: &'a str,
+        chunk_tx: Option<mpsc::Sender<String>>,
+    ) -> BoxFuture<'a, Result<String, AgentsError>> {
         let key = agent_name.to_lowercase();
         let session = self.sessions.get(&key).cloned();
         let prompt_owned = prompt.to_string();
@@ -726,7 +830,9 @@ impl TurnExecutor for AcpSessionPool {
                     "session '{name_owned}' is not connected"
                 )));
             };
-            let result = session.send_prompt_with_text(prompt_owned).await?;
+            let result = session
+                .send_prompt_streaming(prompt_owned, chunk_tx)
+                .await?;
             Ok(result.text)
         })
     }
@@ -797,6 +903,35 @@ impl TeamRoom {
         self.channels.get(&norm)
     }
 
+    /// Replaces or hydrates the bounded [`ChannelContext`] for `channel` (for example, after
+    /// restoring persisted JSONL history from [`crate::SessionStore::restore_channel_context`])
+    /// so subsequent turns preserve multi-turn conversation memory.
+    pub fn hydrate_channel(&mut self, channel: &str, ctx: ChannelContext) {
+        let norm = channel.trim().trim_start_matches('#').to_lowercase();
+        self.channels.insert(norm, ctx);
+    }
+
+    /// Updates the collaboration [`TeamMode`] for either a specific channel (`Some(name)`) or
+    /// the team-wide default (`None`), e.g. from `/mode <chat|lead|debate|parallel>`.
+    pub fn set_mode(&mut self, channel: Option<&str>, mode: TeamMode) {
+        match channel {
+            Some(ch_name) => {
+                let norm = ch_name.trim().trim_start_matches('#');
+                if let Some(ch) = self
+                    .team
+                    .channels
+                    .iter_mut()
+                    .find(|c| eq_mention_token(c.normalized_name(), norm))
+                {
+                    ch.mode = Some(mode);
+                }
+            }
+            None => {
+                self.team.mode = mode;
+            }
+        }
+    }
+
     /// Routes a user message inside `channel_name` according to the active [`TeamMode`]
     /// (`chat`, `lead`, `debate`, or `parallel`), enforcing:
     /// - Per-channel isolated context (bounded to `max_messages_in_ram`, default 500)
@@ -817,12 +952,51 @@ impl TeamRoom {
         executor: &dyn TurnExecutor,
         event_tx: Option<&mpsc::Sender<RoomEvent>>,
     ) -> Result<RunSummary, AgentsError> {
-        let channel_cfg = self.team.find_channel(channel_name).cloned().ok_or_else(|| {
-            AgentsError::TeamConfig(format!(
-                "channel '{channel_name}' not found in team '{}'",
-                self.team.name
-            ))
-        })?;
+        let extras = PromptExtras::default();
+        self.send_user_message_with_extras(
+            UserMessageRequest {
+                channel: channel_name,
+                sender_label,
+                content,
+                mode_override,
+                extras: &extras,
+            },
+            executor,
+            event_tx,
+        )
+        .await
+    }
+
+    /// Routes a user message inside `request.channel` with optional [`PromptExtras`] (local
+    /// `SKILL.md` prompt blocks and active editor context), streaming live [`RoomEvent::TurnChunk`]
+    /// and [`RoomEvent::SkillInvoked`] updates when `event_tx` is provided.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentsError::TeamConfig`] if `request.channel` does not exist in the team.
+    pub async fn send_user_message_with_extras(
+        &mut self,
+        request: UserMessageRequest<'_>,
+        executor: &dyn TurnExecutor,
+        event_tx: Option<&mpsc::Sender<RoomEvent>>,
+    ) -> Result<RunSummary, AgentsError> {
+        let UserMessageRequest {
+            channel: channel_name,
+            sender_label,
+            content,
+            mode_override,
+            extras,
+        } = request;
+        let channel_cfg = self
+            .team
+            .find_channel(channel_name)
+            .cloned()
+            .ok_or_else(|| {
+                AgentsError::TeamConfig(format!(
+                    "channel '{channel_name}' not found in team '{}'",
+                    self.team.name
+                ))
+            })?;
         let canonical_channel = channel_cfg.normalized_name().to_string();
         let mode = mode_override.or(channel_cfg.mode).unwrap_or(self.team.mode);
 
@@ -849,52 +1023,21 @@ impl TeamRoom {
 
         let mut guard = LoopGuard::from_limits(self.team.limits);
         let mut replies: Vec<(String, String)> = Vec::new();
+        let mut run_ctx = ModeRunContext {
+            channel: &canonical_channel,
+            user_content: content,
+            extras,
+            guard: &mut guard,
+            replies: &mut replies,
+            executor,
+            event_tx,
+        };
 
         let outcome = match mode {
-            TeamMode::Chat => {
-                self.run_chat_mode(
-                    &canonical_channel,
-                    content,
-                    &mut guard,
-                    &mut replies,
-                    executor,
-                    event_tx,
-                )
-                .await
-            }
-            TeamMode::Lead => {
-                self.run_lead_mode(
-                    &canonical_channel,
-                    content,
-                    &mut guard,
-                    &mut replies,
-                    executor,
-                    event_tx,
-                )
-                .await
-            }
-            TeamMode::Debate => {
-                self.run_debate_mode(
-                    &canonical_channel,
-                    content,
-                    &mut guard,
-                    &mut replies,
-                    executor,
-                    event_tx,
-                )
-                .await
-            }
-            TeamMode::Parallel => {
-                self.run_parallel_mode(
-                    &canonical_channel,
-                    content,
-                    &mut guard,
-                    &mut replies,
-                    executor,
-                    event_tx,
-                )
-                .await
-            }
+            TeamMode::Chat => self.run_chat_mode(&mut run_ctx).await,
+            TeamMode::Lead => self.run_lead_mode(&mut run_ctx).await,
+            TeamMode::Debate => self.run_debate_mode(&mut run_ctx).await,
+            TeamMode::Parallel => self.run_parallel_mode(&mut run_ctx).await,
         };
 
         let summary = RunSummary {
@@ -919,47 +1062,40 @@ impl TeamRoom {
         Ok(summary)
     }
 
-    async fn run_chat_mode(
-        &mut self,
-        channel: &str,
-        user_content: &str,
-        guard: &mut LoopGuard,
-        replies: &mut Vec<(String, String)>,
-        executor: &dyn TurnExecutor,
-        event_tx: Option<&mpsc::Sender<RoomEvent>>,
-    ) -> RunOutcome {
+    async fn run_chat_mode(&mut self, ctx: &mut ModeRunContext<'_>) -> RunOutcome {
         let resolved = {
-            let members = self.team.members_in_channel(channel);
-            resolve_mentions(user_content, &members)
+            let members = self.team.members_in_channel(ctx.channel);
+            resolve_mentions(ctx.user_content, &members)
         };
         if resolved.targets.is_empty() {
             return RunOutcome::NoMentionTarget;
         }
 
         let eligible = self
-            .filter_compliant_targets(channel, &resolved.targets, event_tx)
+            .filter_compliant_targets(ctx.channel, &resolved.targets, ctx.event_tx)
             .await;
         if eligible.is_empty() {
             return RunOutcome::AllTargetsBlockedByCompliance;
         }
+        emit_invoked_skills(ctx.channel, ctx.extras, &eligible, ctx.event_tx).await;
 
         for target in eligible {
             if self.stop.is_stopped() {
                 emit(
-                    event_tx,
+                    ctx.event_tx,
                     RoomEvent::StoppedAll {
-                        channel: channel.to_string(),
+                        channel: ctx.channel.to_string(),
                     },
                 )
                 .await;
                 return RunOutcome::StoppedAll;
             }
 
-            if let Err(violation) = guard.reserve_turn(None, &target, 0, user_content) {
+            if let Err(violation) = ctx.guard.reserve_turn(None, &target, 0, ctx.user_content) {
                 emit(
-                    event_tx,
+                    ctx.event_tx,
                     RoomEvent::GuardBlocked {
-                        channel: channel.to_string(),
+                        channel: ctx.channel.to_string(),
                         agent: target,
                         reason: violation.to_string(),
                     },
@@ -968,12 +1104,22 @@ impl TeamRoom {
                 return RunOutcome::StoppedByLoopGuard(violation);
             }
 
-            let prompt = self.build_prompt(channel, &target, user_content, 0, None);
+            let prompt =
+                self.build_prompt(ctx.channel, &target, ctx.user_content, 0, None, ctx.extras);
             match self
-                .execute_single_turn(channel, &target, &prompt, 0, None, guard.per_agent_timeout(), executor, event_tx)
+                .execute_single_turn(SingleTurnParams {
+                    channel: ctx.channel,
+                    agent: &target,
+                    prompt: &prompt,
+                    depth: 0,
+                    round: None,
+                    timeout: ctx.guard.per_agent_timeout(),
+                    executor: ctx.executor,
+                    event_tx: ctx.event_tx,
+                })
                 .await
             {
-                TurnOutcome::Replied(text) => replies.push((target, text)),
+                TurnOutcome::Replied(text) => ctx.replies.push((target, text)),
                 TurnOutcome::StoppedAll => return RunOutcome::StoppedAll,
                 TurnOutcome::TimedOut(timeout) => {
                     return RunOutcome::StoppedByLoopGuard(LoopGuardViolation::AgentTimedOut {
@@ -988,21 +1134,13 @@ impl TeamRoom {
         RunOutcome::Completed
     }
 
-    async fn run_lead_mode(
-        &mut self,
-        channel: &str,
-        user_content: &str,
-        guard: &mut LoopGuard,
-        replies: &mut Vec<(String, String)>,
-        executor: &dyn TurnExecutor,
-        event_tx: Option<&mpsc::Sender<RoomEvent>>,
-    ) -> RunOutcome {
+    async fn run_lead_mode(&mut self, ctx: &mut ModeRunContext<'_>) -> RunOutcome {
         let initial_targets = {
-            let members = self.team.members_in_channel(channel);
-            let resolved = resolve_mentions(user_content, &members);
+            let members = self.team.members_in_channel(ctx.channel);
+            let resolved = resolve_mentions(ctx.user_content, &members);
             if !resolved.targets.is_empty() {
                 resolved.targets
-            } else if let Some(lead) = self.team.lead_in_channel(channel) {
+            } else if let Some(lead) = self.team.lead_in_channel(ctx.channel) {
                 vec![lead.name.clone()]
             } else {
                 Vec::new()
@@ -1010,16 +1148,17 @@ impl TeamRoom {
         };
 
         let eligible_initial = self
-            .filter_compliant_targets(channel, &initial_targets, event_tx)
+            .filter_compliant_targets(ctx.channel, &initial_targets, ctx.event_tx)
             .await;
         if eligible_initial.is_empty() {
             return RunOutcome::AllTargetsBlockedByCompliance;
         }
+        emit_invoked_skills(ctx.channel, ctx.extras, &eligible_initial, ctx.event_tx).await;
 
         // Queue entries: (delegated_from, target_agent, task_text, depth)
         let mut queue: VecDeque<(Option<String>, String, String, u32)> = VecDeque::new();
         for target in eligible_initial {
-            queue.push_back((None, target, user_content.to_string(), 0));
+            queue.push_back((None, target, ctx.user_content.to_string(), 0));
         }
 
         let mut loop_guard_hit: Option<LoopGuardViolation> = None;
@@ -1027,21 +1166,23 @@ impl TeamRoom {
         while let Some((from, target, task_text, depth)) = queue.pop_front() {
             if self.stop.is_stopped() {
                 emit(
-                    event_tx,
+                    ctx.event_tx,
                     RoomEvent::StoppedAll {
-                        channel: channel.to_string(),
+                        channel: ctx.channel.to_string(),
                     },
                 )
                 .await;
                 return RunOutcome::StoppedAll;
             }
 
-            if let Err(violation) = guard.reserve_turn(from.as_deref(), &target, depth, &task_text)
+            if let Err(violation) =
+                ctx.guard
+                    .reserve_turn(from.as_deref(), &target, depth, &task_text)
             {
                 emit(
-                    event_tx,
+                    ctx.event_tx,
                     RoomEvent::GuardBlocked {
-                        channel: channel.to_string(),
+                        channel: ctx.channel.to_string(),
                         agent: target,
                         reason: violation.to_string(),
                     },
@@ -1055,22 +1196,23 @@ impl TeamRoom {
                 continue;
             }
 
-            let prompt = self.build_prompt(channel, &target, &task_text, depth, None);
+            let prompt =
+                self.build_prompt(ctx.channel, &target, &task_text, depth, None, ctx.extras);
             let response_text = match self
-                .execute_single_turn(
-                    channel,
-                    &target,
-                    &prompt,
+                .execute_single_turn(SingleTurnParams {
+                    channel: ctx.channel,
+                    agent: &target,
+                    prompt: &prompt,
                     depth,
-                    None,
-                    guard.per_agent_timeout(),
-                    executor,
-                    event_tx,
-                )
+                    round: None,
+                    timeout: ctx.guard.per_agent_timeout(),
+                    executor: ctx.executor,
+                    event_tx: ctx.event_tx,
+                })
                 .await
             {
                 TurnOutcome::Replied(text) => {
-                    replies.push((target.clone(), text.clone()));
+                    ctx.replies.push((target.clone(), text.clone()));
                     text
                 }
                 TurnOutcome::StoppedAll => return RunOutcome::StoppedAll,
@@ -1085,11 +1227,11 @@ impl TeamRoom {
 
             // Inspect the agent's reply for @mention delegations to workers!
             let delegated_raw = {
-                let members = self.team.members_in_channel(channel);
+                let members = self.team.members_in_channel(ctx.channel);
                 resolve_mentions(&response_text, &members).targets
             };
             let delegated_compliant = self
-                .filter_compliant_targets(channel, &delegated_raw, event_tx)
+                .filter_compliant_targets(ctx.channel, &delegated_raw, ctx.event_tx)
                 .await;
 
             for next_agent in delegated_compliant {
@@ -1099,9 +1241,9 @@ impl TeamRoom {
                         agent: next_agent.clone(),
                     };
                     emit(
-                        event_tx,
+                        ctx.event_tx,
                         RoomEvent::GuardBlocked {
-                            channel: channel.to_string(),
+                            channel: ctx.channel.to_string(),
                             agent: next_agent,
                             reason: violation.to_string(),
                         },
@@ -1112,15 +1254,15 @@ impl TeamRoom {
                 }
 
                 let next_depth = depth.saturating_add(1);
-                if next_depth > guard.max_delegation_depth() {
+                if next_depth > ctx.guard.max_delegation_depth() {
                     let violation = LoopGuardViolation::MaxDelegationDepthExceeded {
                         depth: next_depth,
-                        max: guard.max_delegation_depth(),
+                        max: ctx.guard.max_delegation_depth(),
                     };
                     emit(
-                        event_tx,
+                        ctx.event_tx,
                         RoomEvent::GuardBlocked {
-                            channel: channel.to_string(),
+                            channel: ctx.channel.to_string(),
                             agent: next_agent,
                             reason: violation.to_string(),
                         },
@@ -1131,9 +1273,9 @@ impl TeamRoom {
                 }
 
                 emit(
-                    event_tx,
+                    ctx.event_tx,
                     RoomEvent::Delegated {
-                        channel: channel.to_string(),
+                        channel: ctx.channel.to_string(),
                         from: target.clone(),
                         to: next_agent.clone(),
                         depth: next_depth,
@@ -1156,18 +1298,10 @@ impl TeamRoom {
         }
     }
 
-    async fn run_debate_mode(
-        &mut self,
-        channel: &str,
-        user_content: &str,
-        guard: &mut LoopGuard,
-        replies: &mut Vec<(String, String)>,
-        executor: &dyn TurnExecutor,
-        event_tx: Option<&mpsc::Sender<RoomEvent>>,
-    ) -> RunOutcome {
+    async fn run_debate_mode(&mut self, ctx: &mut ModeRunContext<'_>) -> RunOutcome {
         let participants_raw = {
-            let members = self.team.members_in_channel(channel);
-            let resolved = resolve_mentions(user_content, &members);
+            let members = self.team.members_in_channel(ctx.channel);
+            let resolved = resolve_mentions(ctx.user_content, &members);
             if !resolved.targets.is_empty() {
                 resolved.targets
             } else {
@@ -1176,32 +1310,33 @@ impl TeamRoom {
         };
 
         let participants = self
-            .filter_compliant_targets(channel, &participants_raw, event_tx)
+            .filter_compliant_targets(ctx.channel, &participants_raw, ctx.event_tx)
             .await;
         if participants.is_empty() {
             return RunOutcome::AllTargetsBlockedByCompliance;
         }
+        emit_invoked_skills(ctx.channel, ctx.extras, &participants, ctx.event_tx).await;
 
         let total_rounds = self.team.limits.debate_rounds;
         for round in 1..=total_rounds {
             for participant in &participants {
                 if self.stop.is_stopped() {
                     emit(
-                        event_tx,
+                        ctx.event_tx,
                         RoomEvent::StoppedAll {
-                            channel: channel.to_string(),
+                            channel: ctx.channel.to_string(),
                         },
                     )
                     .await;
                     return RunOutcome::StoppedAll;
                 }
 
-                let fingerprint = format!("debate-r{round}:{user_content}");
-                if let Err(violation) = guard.reserve_turn(None, participant, 0, &fingerprint) {
+                let fingerprint = format!("debate-r{round}:{}", ctx.user_content);
+                if let Err(violation) = ctx.guard.reserve_turn(None, participant, 0, &fingerprint) {
                     emit(
-                        event_tx,
+                        ctx.event_tx,
                         RoomEvent::GuardBlocked {
-                            channel: channel.to_string(),
+                            channel: ctx.channel.to_string(),
                             agent: participant.clone(),
                             reason: violation.to_string(),
                         },
@@ -1211,24 +1346,26 @@ impl TeamRoom {
                 }
 
                 let task = format!(
-                    "[Debate Round {round}/{total_rounds}] Respond constructively to the topic and previous team points: {user_content}"
+                    "[Debate Round {round}/{total_rounds}] Respond constructively to the topic and previous team points: {}",
+                    ctx.user_content
                 );
-                let prompt = self.build_prompt(channel, participant, &task, 0, Some(round));
+                let prompt =
+                    self.build_prompt(ctx.channel, participant, &task, 0, Some(round), ctx.extras);
 
                 match self
-                    .execute_single_turn(
-                        channel,
-                        participant,
-                        &prompt,
-                        0,
-                        Some(round),
-                        guard.per_agent_timeout(),
-                        executor,
-                        event_tx,
-                    )
+                    .execute_single_turn(SingleTurnParams {
+                        channel: ctx.channel,
+                        agent: participant,
+                        prompt: &prompt,
+                        depth: 0,
+                        round: Some(round),
+                        timeout: ctx.guard.per_agent_timeout(),
+                        executor: ctx.executor,
+                        event_tx: ctx.event_tx,
+                    })
                     .await
                 {
-                    TurnOutcome::Replied(text) => replies.push((participant.clone(), text)),
+                    TurnOutcome::Replied(text) => ctx.replies.push((participant.clone(), text)),
                     TurnOutcome::StoppedAll => return RunOutcome::StoppedAll,
                     TurnOutcome::TimedOut(timeout) => {
                         return RunOutcome::StoppedByLoopGuard(LoopGuardViolation::AgentTimedOut {
@@ -1244,18 +1381,10 @@ impl TeamRoom {
         RunOutcome::Completed
     }
 
-    async fn run_parallel_mode(
-        &mut self,
-        channel: &str,
-        user_content: &str,
-        guard: &mut LoopGuard,
-        replies: &mut Vec<(String, String)>,
-        executor: &dyn TurnExecutor,
-        event_tx: Option<&mpsc::Sender<RoomEvent>>,
-    ) -> RunOutcome {
+    async fn run_parallel_mode(&mut self, ctx: &mut ModeRunContext<'_>) -> RunOutcome {
         let targets_raw = {
-            let members = self.team.members_in_channel(channel);
-            let resolved = resolve_mentions(user_content, &members);
+            let members = self.team.members_in_channel(ctx.channel);
+            let resolved = resolve_mentions(ctx.user_content, &members);
             if !resolved.targets.is_empty() {
                 resolved.targets
             } else {
@@ -1264,27 +1393,35 @@ impl TeamRoom {
         };
 
         let eligible = self
-            .filter_compliant_targets(channel, &targets_raw, event_tx)
+            .filter_compliant_targets(ctx.channel, &targets_raw, ctx.event_tx)
             .await;
         if eligible.is_empty() {
             return RunOutcome::AllTargetsBlockedByCompliance;
         }
+        emit_invoked_skills(ctx.channel, ctx.extras, &eligible, ctx.event_tx).await;
 
         // Reserve LoopGuard turns up front so parallel fan-out NEVER exceeds `max_turns`.
         let mut scheduled: Vec<(String, String)> = Vec::new();
         let mut loop_guard_hit: Option<LoopGuardViolation> = None;
 
         for target in eligible {
-            match guard.reserve_turn(None, &target, 0, user_content) {
+            match ctx.guard.reserve_turn(None, &target, 0, ctx.user_content) {
                 Ok(_) => {
-                    let prompt = self.build_prompt(channel, &target, user_content, 0, None);
+                    let prompt = self.build_prompt(
+                        ctx.channel,
+                        &target,
+                        ctx.user_content,
+                        0,
+                        None,
+                        ctx.extras,
+                    );
                     scheduled.push((target, prompt));
                 }
                 Err(violation) => {
                     emit(
-                        event_tx,
+                        ctx.event_tx,
                         RoomEvent::GuardBlocked {
-                            channel: channel.to_string(),
+                            channel: ctx.channel.to_string(),
                             agent: target,
                             reason: violation.to_string(),
                         },
@@ -1298,9 +1435,9 @@ impl TeamRoom {
 
         for (agent, _) in &scheduled {
             emit(
-                event_tx,
+                ctx.event_tx,
                 RoomEvent::TurnStarted {
-                    channel: channel.to_string(),
+                    channel: ctx.channel.to_string(),
                     agent: agent.clone(),
                     depth: 0,
                     round: None,
@@ -1309,25 +1446,47 @@ impl TeamRoom {
             .await;
         }
 
-        let timeout = guard.per_agent_timeout();
+        let timeout = ctx.guard.per_agent_timeout();
         let active_names: Vec<String> = scheduled.iter().map(|(name, _)| name.clone()).collect();
+        let event_tx_owned = ctx.event_tx.cloned();
+        let executor = ctx.executor;
 
         // Execute all scheduled targets concurrently without spawning `'static` clones of `&dyn TurnExecutor`.
         let futures_list = scheduled.into_iter().map(|(agent, prompt)| {
             let mut stop_sig = self.stop.signal();
+            let ch_owned = ctx.channel.to_string();
+            let tx_clone = event_tx_owned.clone();
             async move {
+                let (chunk_tx, fwd_handle) =
+                    spawn_chunk_forwarder(&ch_owned, &agent, tx_clone.as_ref());
                 let outcome = tokio::select! {
                     biased;
                     () = stop_sig.cancelled() => {
                         executor.cancel_agent(&agent);
+                        if let Some(h) = fwd_handle {
+                            h.abort();
+                        }
                         ParallelTaskResult::StoppedAll
                     }
-                    res = tokio::time::timeout(timeout, executor.execute_turn(&agent, &prompt)) => {
+                    res = tokio::time::timeout(timeout, executor.execute_turn_streaming(&agent, &prompt, chunk_tx)) => {
                         match res {
-                            Ok(Ok(text)) => ParallelTaskResult::Replied(text),
-                            Ok(Err(err)) => ParallelTaskResult::Error(err.to_string()),
+                            Ok(Ok(text)) => {
+                                if let Some(h) = fwd_handle {
+                                    let _ = h.await;
+                                }
+                                ParallelTaskResult::Replied(text)
+                            }
+                            Ok(Err(err)) => {
+                                if let Some(h) = fwd_handle {
+                                    let _ = h.await;
+                                }
+                                ParallelTaskResult::Error(err.to_string())
+                            }
                             Err(_) => {
                                 executor.cancel_agent(&agent);
+                                if let Some(h) = fwd_handle {
+                                    h.abort();
+                                }
                                 ParallelTaskResult::TimedOut
                             }
                         }
@@ -1351,7 +1510,7 @@ impl TeamRoom {
                         .map(|m| m.role.clone())
                         .unwrap_or_default();
                     let msg = self.push_channel_message(
-                        channel,
+                        ctx.channel,
                         MessageAuthor::Agent {
                             name: agent.clone(),
                             role,
@@ -1361,17 +1520,17 @@ impl TeamRoom {
                         None,
                     );
                     emit(
-                        event_tx,
+                        ctx.event_tx,
                         RoomEvent::MessagePosted {
-                            channel: channel.to_string(),
+                            channel: ctx.channel.to_string(),
                             message: msg,
                         },
                     )
                     .await;
                     emit(
-                        event_tx,
+                        ctx.event_tx,
                         RoomEvent::TurnCompleted {
-                            channel: channel.to_string(),
+                            channel: ctx.channel.to_string(),
                             agent: agent.clone(),
                             depth: 0,
                             round: None,
@@ -1379,7 +1538,7 @@ impl TeamRoom {
                         },
                     )
                     .await;
-                    replies.push((agent, text));
+                    ctx.replies.push((agent, text));
                 }
                 ParallelTaskResult::StoppedAll => {
                     saw_stop = true;
@@ -1389,9 +1548,9 @@ impl TeamRoom {
                         first_timeout = Some(agent.clone());
                     }
                     emit(
-                        event_tx,
+                        ctx.event_tx,
                         RoomEvent::AgentTimedOut {
-                            channel: channel.to_string(),
+                            channel: ctx.channel.to_string(),
                             agent,
                             timeout,
                         },
@@ -1400,9 +1559,9 @@ impl TeamRoom {
                 }
                 ParallelTaskResult::Error(reason) => {
                     emit(
-                        event_tx,
+                        ctx.event_tx,
                         RoomEvent::GuardBlocked {
-                            channel: channel.to_string(),
+                            channel: ctx.channel.to_string(),
                             agent,
                             reason,
                         },
@@ -1414,12 +1573,12 @@ impl TeamRoom {
 
         if saw_stop {
             for name in active_names {
-                executor.cancel_agent(&name);
+                ctx.executor.cancel_agent(&name);
             }
             emit(
-                event_tx,
+                ctx.event_tx,
                 RoomEvent::StoppedAll {
-                    channel: channel.to_string(),
+                    channel: ctx.channel.to_string(),
                 },
             )
             .await;
@@ -1438,18 +1597,17 @@ impl TeamRoom {
     }
 
     /// Executes a single turn raced against both `per_agent_timeout` and `StopController`.
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_single_turn(
-        &mut self,
-        channel: &str,
-        agent: &str,
-        prompt: &str,
-        depth: u32,
-        round: Option<u32>,
-        timeout: Duration,
-        executor: &dyn TurnExecutor,
-        event_tx: Option<&mpsc::Sender<RoomEvent>>,
-    ) -> TurnOutcome {
+    async fn execute_single_turn(&mut self, params: SingleTurnParams<'_>) -> TurnOutcome {
+        let SingleTurnParams {
+            channel,
+            agent,
+            prompt,
+            depth,
+            round,
+            timeout,
+            executor,
+            event_tx,
+        } = params;
         emit(
             event_tx,
             RoomEvent::TurnStarted {
@@ -1461,11 +1619,15 @@ impl TeamRoom {
         )
         .await;
 
+        let (chunk_tx, fwd_handle) = spawn_chunk_forwarder(channel, agent, event_tx);
         let mut stop_sig = self.stop.signal();
         let outcome = tokio::select! {
             biased;
             () = stop_sig.cancelled() => {
                 executor.cancel_agent(agent);
+                if let Some(h) = fwd_handle {
+                    h.abort();
+                }
                 emit(
                     event_tx,
                     RoomEvent::StoppedAll {
@@ -1475,11 +1637,14 @@ impl TeamRoom {
                 .await;
                 return TurnOutcome::StoppedAll;
             }
-            res = tokio::time::timeout(timeout, executor.execute_turn(agent, prompt)) => res,
+            res = tokio::time::timeout(timeout, executor.execute_turn_streaming(agent, prompt, chunk_tx)) => res,
         };
 
         match outcome {
             Ok(Ok(text)) => {
+                if let Some(h) = fwd_handle {
+                    let _ = h.await;
+                }
                 let role = self
                     .team
                     .find_member(agent)
@@ -1517,6 +1682,9 @@ impl TeamRoom {
                 TurnOutcome::Replied(text)
             }
             Ok(Err(err)) => {
+                if let Some(h) = fwd_handle {
+                    let _ = h.await;
+                }
                 emit(
                     event_tx,
                     RoomEvent::GuardBlocked {
@@ -1530,6 +1698,9 @@ impl TeamRoom {
             }
             Err(_) => {
                 executor.cancel_agent(agent);
+                if let Some(h) = fwd_handle {
+                    h.abort();
+                }
                 emit(
                     event_tx,
                     RoomEvent::AgentTimedOut {
@@ -1577,8 +1748,8 @@ impl TeamRoom {
     }
 
     fn check_member_compliance(&self, member: &TeamMember) -> Result<(), String> {
-        let provider = verify_command_name(&member.command, member.provider)
-            .map_err(|err| err.to_string())?;
+        let provider =
+            verify_command_name(&member.command, member.provider).map_err(|err| err.to_string())?;
         validate_no_credential_access_or_spoofing(member.auth, &member.args, &member.env)
             .map_err(|err| err.to_string())?;
         let decision = self.compliance.evaluate_policy(provider, member.auth);
@@ -1598,6 +1769,7 @@ impl TeamRoom {
         task_text: &str,
         depth: u32,
         round: Option<u32>,
+        extras: &PromptExtras,
     ) -> String {
         let member = self.team.find_member(agent_name);
         let role_header = member.map_or_else(
@@ -1622,7 +1794,18 @@ impl TeamRoom {
             None => format!("Channel: #{channel} | Delegation Depth: {depth}"),
         };
 
-        format!("{role_header}\n{meta}\n\nRecent channel context:\n{transcript}\n\nCurrent instruction:\n{task_text}")
+        let mut sections = vec![format!("{role_header}\n{meta}")];
+        for block in &extras.skill_blocks {
+            if !block.trim().is_empty() {
+                sections.push(format!("Active Skills:\n{}", block.trim()));
+            }
+        }
+        if let Some(editor_ctx) = &extras.editor_context {
+            sections.push(editor_ctx.render_summary_block());
+        }
+        sections.push(format!("Recent channel context:\n{transcript}"));
+        sections.push(format!("Current instruction:\n{task_text}"));
+        sections.join("\n\n")
     }
 
     fn push_channel_message(
@@ -1643,6 +1826,27 @@ impl TeamRoom {
     }
 }
 
+struct ModeRunContext<'a> {
+    channel: &'a str,
+    user_content: &'a str,
+    extras: &'a PromptExtras,
+    guard: &'a mut LoopGuard,
+    replies: &'a mut Vec<(String, String)>,
+    executor: &'a dyn TurnExecutor,
+    event_tx: Option<&'a mpsc::Sender<RoomEvent>>,
+}
+
+struct SingleTurnParams<'a> {
+    channel: &'a str,
+    agent: &'a str,
+    prompt: &'a str,
+    depth: u32,
+    round: Option<u32>,
+    timeout: Duration,
+    executor: &'a dyn TurnExecutor,
+    event_tx: Option<&'a mpsc::Sender<RoomEvent>>,
+}
+
 enum TurnOutcome {
     Replied(String),
     StoppedAll,
@@ -1661,6 +1865,79 @@ async fn emit(event_tx: Option<&mpsc::Sender<RoomEvent>>, event: RoomEvent) {
     if let Some(tx) = event_tx {
         let _ = tx.send(event).await;
     }
+}
+
+fn spawn_chunk_forwarder(
+    channel: &str,
+    agent: &str,
+    event_tx: Option<&mpsc::Sender<RoomEvent>>,
+) -> (
+    Option<mpsc::Sender<String>>,
+    Option<tokio::task::JoinHandle<()>>,
+) {
+    let Some(out_tx) = event_tx.cloned() else {
+        return (None, None);
+    };
+    let (chunk_tx, mut chunk_rx) = mpsc::channel::<String>(64);
+    let ch = channel.to_string();
+    let ag = agent.to_string();
+    let handle = tokio::spawn(async move {
+        while let Some(delta) = chunk_rx.recv().await {
+            if !delta.is_empty() {
+                let _ = out_tx
+                    .send(RoomEvent::TurnChunk {
+                        channel: ch.clone(),
+                        agent: ag.clone(),
+                        text_delta: delta,
+                    })
+                    .await;
+            }
+        }
+    });
+    (Some(chunk_tx), Some(handle))
+}
+
+async fn emit_invoked_skills(
+    channel: &str,
+    extras: &PromptExtras,
+    targets: &[String],
+    event_tx: Option<&mpsc::Sender<RoomEvent>>,
+) {
+    if extras.skill_blocks.is_empty() || event_tx.is_none() {
+        return;
+    }
+    for skill_name in extract_skill_names_from_blocks(&extras.skill_blocks) {
+        emit(
+            event_tx,
+            RoomEvent::SkillInvoked {
+                channel: channel.to_string(),
+                skill_name,
+                targets: targets.to_vec(),
+            },
+        )
+        .await;
+    }
+}
+
+fn extract_skill_names_from_blocks(blocks: &[String]) -> Vec<String> {
+    let mut names = Vec::new();
+    const NEEDLE: &str = "<skill name=\"";
+    for block in blocks {
+        let mut rest = block.as_str();
+        while let Some(idx) = rest.find(NEEDLE) {
+            let after = &rest[idx + NEEDLE.len()..];
+            if let Some(end_quote) = after.find('"') {
+                let name = &after[..end_quote];
+                if !name.is_empty() && !names.iter().any(|existing: &String| existing == name) {
+                    names.push(name.to_string());
+                }
+                rest = &after[end_quote + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+    names
 }
 
 /// Helper to spawn and stop a background task set cleanly when shutting down rooms.
@@ -1805,7 +2082,10 @@ members = ["codex", "opencode"]
         assert_eq!(r2.targets, vec!["opencode", "agy"]);
 
         // Thai role names WITH and WITHOUT trailing spaces
-        let r3 = resolve_mentions("@หัวหน้าช่วยวางแผน และ @นักพัฒนาช่วยเขียนโค้ด กับ @ผู้ตรวจโค้ด: รีวิวด้วย", &general);
+        let r3 = resolve_mentions(
+            "@หัวหน้าช่วยวางแผน และ @นักพัฒนาช่วยเขียนโค้ด กับ @ผู้ตรวจโค้ด: รีวิวด้วย",
+            &general,
+        );
         assert_eq!(r3.targets, vec!["codex", "agy", "opencode"]);
 
         // @all and Thai @ทุกคน
@@ -1825,7 +2105,14 @@ members = ["codex", "opencode"]
 
         // No mention in chat mode -> NoMentionTarget (0 turns).
         let none = room
-            .send_user_message("general", "tsuna", "just thinking aloud", Some(TeamMode::Chat), &exec, None)
+            .send_user_message(
+                "general",
+                "tsuna",
+                "just thinking aloud",
+                Some(TeamMode::Chat),
+                &exec,
+                None,
+            )
             .await
             .expect("chat run");
         assert_eq!(none.outcome, RunOutcome::NoMentionTarget);
@@ -1846,7 +2133,10 @@ members = ["codex", "opencode"]
             .expect("chat run");
         assert_eq!(res.outcome, RunOutcome::Completed);
         assert_eq!(res.turns_used, 1);
-        assert_eq!(res.replies, vec![("agy".to_string(), "reply from agy".to_string())]);
+        assert_eq!(
+            res.replies,
+            vec![("agy".to_string(), "reply from agy".to_string())]
+        );
 
         // Verify GuardBlocked event was emitted for claude-sub.
         let mut saw_compliance_block = false;
@@ -1857,7 +2147,10 @@ members = ["codex", "opencode"]
                 }
             }
         }
-        assert!(saw_compliance_block, "claude-sub must be blocked by Compliance Guard");
+        assert!(
+            saw_compliance_block,
+            "claude-sub must be blocked by Compliance Guard"
+        );
 
         // Per-channel context isolation: message in #backend must NOT see #general history!
         let _ = room
@@ -2095,7 +2388,12 @@ members = ["codex", "opencode"]
     fn channel_context_bounds_ram_to_500_messages() {
         let mut ctx = ChannelContext::new("general", MAX_MESSAGES_IN_RAM);
         for i in 0..650 {
-            ctx.push(MessageAuthor::User("u".to_string()), format!("msg-{i}"), 0, None);
+            ctx.push(
+                MessageAuthor::User("u".to_string()),
+                format!("msg-{i}"),
+                0,
+                None,
+            );
         }
         assert_eq!(ctx.messages().len(), 500);
         assert_eq!(ctx.evicted_count(), 150);
@@ -2107,5 +2405,463 @@ members = ["codex", "opencode"]
             ctx.messages().back().map(|m| m.content.as_str()),
             Some("msg-649")
         );
+    }
+
+    struct StreamingMockExecutor {
+        captured_prompts: Mutex<Vec<String>>,
+    }
+
+    impl TurnExecutor for StreamingMockExecutor {
+        fn execute_turn<'a>(
+            &'a self,
+            agent_name: &'a str,
+            prompt: &'a str,
+        ) -> BoxFuture<'a, Result<String, AgentsError>> {
+            self.execute_turn_streaming(agent_name, prompt, None)
+        }
+
+        fn execute_turn_streaming<'a>(
+            &'a self,
+            agent_name: &'a str,
+            prompt: &'a str,
+            chunk_tx: Option<mpsc::Sender<String>>,
+        ) -> BoxFuture<'a, Result<String, AgentsError>> {
+            self.captured_prompts
+                .lock()
+                .expect("lock prompts")
+                .push(prompt.to_string());
+            let name = agent_name.to_string();
+            Box::pin(async move {
+                if let Some(tx) = chunk_tx {
+                    let _ = tx.send(format!("chunk1:{name} ")).await;
+                    let _ = tx.send("chunk2".to_string()).await;
+                }
+                Ok(format!("chunk1:{name} chunk2"))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn hydrate_channel_set_mode_prompt_extras_and_streaming_chunks_work() {
+        let mut room = TeamRoom::new(test_team(), default_compliance());
+
+        // Hydrate prior history so multi-turn context survives across room instances.
+        let mut prior = ChannelContext::new("general", MAX_MESSAGES_IN_RAM);
+        prior.push(
+            MessageAuthor::User("tsuna".to_string()),
+            "earlier context note",
+            0,
+            None,
+        );
+        room.hydrate_channel("general", prior);
+
+        // Switch `#general` to Lead mode via `set_mode` (so no `@mention` is needed).
+        room.set_mode(Some("general"), TeamMode::Lead);
+
+        let extras = PromptExtras {
+            skill_blocks: vec![
+                "<skill name=\"at-review\" source=\"~/.agents/skills\" dir=\"/skills/at-review\">\nReview carefully.\n</skill>"
+                    .to_string(),
+            ],
+            editor_context: Some(CodeContext {
+                file_path: Some(std::path::PathBuf::from("src/lib.rs")),
+                language: "rust".to_string(),
+                cursor_line: 10,
+                cursor_col: 0,
+                selection_range: Some((8, 12)),
+                selected_text: Some("fn demo() {}".to_string()),
+                prefix_context: String::new(),
+                suffix_context: String::new(),
+            }),
+        };
+
+        let exec = StreamingMockExecutor {
+            captured_prompts: Mutex::new(Vec::new()),
+        };
+        let (evt_tx, mut evt_rx) = mpsc::channel(64);
+
+        let summary = room
+            .send_user_message_with_extras(
+                UserMessageRequest {
+                    channel: "general",
+                    sender_label: "tsuna",
+                    content: "Please inspect this function",
+                    mode_override: None,
+                    extras: &extras,
+                },
+                &exec,
+                Some(&evt_tx),
+            )
+            .await
+            .expect("send with extras");
+        assert_eq!(summary.mode, TeamMode::Lead);
+        assert_eq!(summary.outcome, RunOutcome::Completed);
+
+        {
+            let prompts = exec.captured_prompts.lock().expect("lock prompts");
+            assert_eq!(prompts.len(), 1);
+            assert!(prompts[0].contains("earlier context note"));
+            assert!(prompts[0].contains("<skill name=\"at-review\""));
+            assert!(prompts[0].contains("src/lib.rs"));
+            assert!(prompts[0].contains("fn demo() {}"));
+        }
+
+        drop(evt_tx);
+        let mut saw_skill = false;
+        let mut streamed = String::new();
+        while let Some(evt) = evt_rx.recv().await {
+            match evt {
+                RoomEvent::SkillInvoked {
+                    skill_name,
+                    targets,
+                    ..
+                } => {
+                    assert_eq!(skill_name, "at-review");
+                    assert_eq!(targets, vec!["codex"]);
+                    saw_skill = true;
+                }
+                RoomEvent::TurnChunk { text_delta, .. } => {
+                    streamed.push_str(&text_delta);
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_skill);
+        assert_eq!(streamed, "chunk1:codex chunk2");
+
+        // Verify `agent_event_to_turn_chunk` converts ACP text chunks cleanly.
+        let acp_evt = AgentEvent::Update {
+            agent_name: "agy".to_string(),
+            session_id: "s1".to_string(),
+            update: Box::new(SessionUpdate::AgentMessageChunk(
+                agent_client_protocol::v1::schema::ContentChunk::new(ContentBlock::Text(
+                    agent_client_protocol::v1::schema::TextContent::new("hello"),
+                )),
+            )),
+        };
+        assert!(matches!(
+            agent_event_to_turn_chunk("general", &acp_evt),
+            Some(RoomEvent::TurnChunk { ref channel, ref agent, ref text_delta })
+                if channel == "general" && agent == "agy" && text_delta == "hello"
+        ));
+    }
+
+    struct HungStreamingExecutor {
+        held_senders: Mutex<Vec<mpsc::Sender<String>>>,
+        cancelled_agents: Mutex<Vec<String>>,
+    }
+
+    impl TurnExecutor for HungStreamingExecutor {
+        fn execute_turn<'a>(
+            &'a self,
+            agent_name: &'a str,
+            prompt: &'a str,
+        ) -> BoxFuture<'a, Result<String, AgentsError>> {
+            self.execute_turn_streaming(agent_name, prompt, None)
+        }
+
+        fn execute_turn_streaming<'a>(
+            &'a self,
+            _agent_name: &'a str,
+            _prompt: &'a str,
+            chunk_tx: Option<mpsc::Sender<String>>,
+        ) -> BoxFuture<'a, Result<String, AgentsError>> {
+            // Retain `chunk_tx` past timeout to simulate an ACP session whose driver task
+            // still owns a clone of `chunk_tx` when `per_agent_timeout` fires.
+            if let Some(tx) = chunk_tx {
+                self.held_senders.lock().expect("lock senders").push(tx);
+            }
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok("never".to_string())
+            })
+        }
+
+        fn cancel_agent(&self, agent_name: &str) {
+            self.cancelled_agents
+                .lock()
+                .expect("lock cancelled")
+                .push(agent_name.to_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_timeout_aborts_forwarder_without_deadlocking_in_single_and_parallel_modes() {
+        let mut team = test_team();
+        team.limits.per_agent_timeout_secs = 1;
+
+        // 1. Single-turn path (`Chat` mode -> `execute_single_turn`).
+        let mut room_chat = TeamRoom::new(team.clone(), default_compliance());
+        let exec_chat = HungStreamingExecutor {
+            held_senders: Mutex::new(Vec::new()),
+            cancelled_agents: Mutex::new(Vec::new()),
+        };
+        let (tx1, _rx1) = mpsc::channel(16);
+        let started = tokio::time::Instant::now();
+        let res1 = tokio::time::timeout(
+            Duration::from_secs(3),
+            room_chat.send_user_message(
+                "general",
+                "tsuna",
+                "@codex hang",
+                Some(TeamMode::Chat),
+                &exec_chat,
+                Some(&tx1),
+            ),
+        )
+        .await
+        .expect("single-turn timeout must not deadlock waiting on held chunk_tx")
+        .expect("run finishes");
+        assert!(matches!(
+            res1.outcome,
+            RunOutcome::StoppedByLoopGuard(LoopGuardViolation::AgentTimedOut { ref agent, .. })
+                if agent == "codex"
+        ));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(exec_chat
+            .cancelled_agents
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|a| a == "codex"));
+
+        // 2. Parallel fan-out path (`Parallel` mode -> `run_parallel_mode`).
+        let mut room_par = TeamRoom::new(team, default_compliance());
+        let exec_par = HungStreamingExecutor {
+            held_senders: Mutex::new(Vec::new()),
+            cancelled_agents: Mutex::new(Vec::new()),
+        };
+        let (tx2, _rx2) = mpsc::channel(16);
+        let started_par = tokio::time::Instant::now();
+        let res2 = tokio::time::timeout(
+            Duration::from_secs(3),
+            room_par.send_user_message(
+                "general",
+                "tsuna",
+                "@codex @agy hang",
+                Some(TeamMode::Parallel),
+                &exec_par,
+                Some(&tx2),
+            ),
+        )
+        .await
+        .expect("parallel timeout must not deadlock waiting on held chunk_tx")
+        .expect("run finishes");
+        assert!(matches!(
+            res2.outcome,
+            RunOutcome::StoppedByLoopGuard(LoopGuardViolation::AgentTimedOut { .. })
+        ));
+        assert!(started_par.elapsed() < Duration::from_secs(3));
+        assert!(exec_par.cancelled_agents.lock().expect("lock").len() >= 2);
+    }
+
+    #[tokio::test]
+    async fn targeted_embedded_skill_routing_preserves_mentions_without_broadcasting() {
+        use crate::skills::{
+            parse_embedded_skill_invocation, parse_skill_markdown, parse_slash_command,
+            render_skill_injection, SkillDiscoveryReport, SkillRegistry, SkillScope, SlashCommand,
+        };
+        use std::path::PathBuf;
+
+        let review_skill = parse_skill_markdown(
+            "---\nname: at-review\ndescription: Code review\n---\nInspect diff carefully.",
+            "at-review",
+            SkillScope::User,
+            "~/.agents/skills".to_string(),
+            PathBuf::from("/skills/at-review/SKILL.md"),
+        )
+        .expect("review skill");
+        let simplify_skill = parse_skill_markdown(
+            "---\nname: at-simplify\ndescription: Simplify\n---\nReduce duplication cleanly.",
+            "at-simplify",
+            SkillScope::User,
+            "~/.agents/skills".to_string(),
+            PathBuf::from("/skills/at-simplify/SKILL.md"),
+        )
+        .expect("simplify skill");
+        let registry = SkillRegistry::from_report(SkillDiscoveryReport {
+            skills: vec![review_skill, simplify_skill],
+            scanned_roots: Vec::new(),
+            warnings: Vec::new(),
+        });
+
+        // 1. Single-target `@agy /at-review check this diff` in Lead mode MUST go ONLY to `agy`
+        //    (not fall back to lead `codex` and not broadcast to `opencode`).
+        let inv = parse_embedded_skill_invocation("@agy /at-review check this diff", &registry)
+            .expect("parse embedded skill");
+        let block = inv.render_injection(&registry).expect("render block");
+        let extras = PromptExtras {
+            skill_blocks: vec![block],
+            editor_context: None,
+        };
+        let mut room_lead = TeamRoom::new(test_team(), default_compliance());
+        let exec_lead = ScriptedExecutor::new(|agent, _| format!("reviewed by {agent}"));
+        let (tx1, mut rx1) = mpsc::channel(32);
+
+        let summary_lead = room_lead
+            .send_user_message_with_extras(
+                UserMessageRequest {
+                    channel: "general",
+                    sender_label: "tsuna",
+                    content: &inv.dispatch_text(),
+                    mode_override: Some(TeamMode::Lead),
+                    extras: &extras,
+                },
+                &exec_lead,
+                Some(&tx1),
+            )
+            .await
+            .expect("lead targeted skill run");
+        assert_eq!(summary_lead.outcome, RunOutcome::Completed);
+        assert_eq!(summary_lead.turns_used, 1);
+        assert_eq!(
+            summary_lead.replies,
+            vec![("agy".to_string(), "reviewed by agy".to_string())]
+        );
+
+        {
+            let prompts = exec_lead
+                .seen_prompts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(prompts.len(), 1);
+            assert_eq!(prompts[0].0, "agy");
+            assert!(prompts[0].1.contains("<skill name=\"at-review\""));
+            assert!(prompts[0].1.contains("check this diff"));
+        }
+
+        drop(tx1);
+        let mut saw_skill_event = false;
+        while let Some(evt) = rx1.recv().await {
+            if let RoomEvent::SkillInvoked {
+                skill_name,
+                targets,
+                ..
+            } = evt
+            {
+                assert_eq!(skill_name, "at-review");
+                assert_eq!(targets, vec!["agy"]);
+                saw_skill_event = true;
+            }
+        }
+        assert!(saw_skill_event, "SkillInvoked must target only agy");
+
+        // 2. Multi-target `@codex @opencode /at-simplify` in Parallel mode MUST route strictly
+        //    to `codex` and `opencode` (skipping `agy`).
+        let multi = parse_embedded_skill_invocation("@codex @opencode /at-simplify", &registry)
+            .expect("parse multi targeted skill");
+        let multi_extras = PromptExtras {
+            skill_blocks: vec![multi.render_injection(&registry).expect("render simplify")],
+            editor_context: None,
+        };
+        let mut room_par = TeamRoom::new(test_team(), default_compliance());
+        let exec_par = ScriptedExecutor::new(|agent, _| format!("simplified by {agent}"));
+        let (tx2, mut rx2) = mpsc::channel(32);
+
+        let summary_par = room_par
+            .send_user_message_with_extras(
+                UserMessageRequest {
+                    channel: "general",
+                    sender_label: "tsuna",
+                    content: &multi.dispatch_text(),
+                    mode_override: Some(TeamMode::Parallel),
+                    extras: &multi_extras,
+                },
+                &exec_par,
+                Some(&tx2),
+            )
+            .await
+            .expect("parallel multi-target skill run");
+        assert_eq!(summary_par.outcome, RunOutcome::Completed);
+        assert_eq!(summary_par.turns_used, 2);
+        let replied_agents: Vec<&str> = summary_par
+            .replies
+            .iter()
+            .map(|(a, _)| a.as_str())
+            .collect();
+        assert_eq!(replied_agents, vec!["codex", "opencode"]);
+        assert!(!replied_agents.contains(&"agy"));
+
+        drop(tx2);
+        let mut saw_multi_skill = false;
+        while let Some(evt) = rx2.recv().await {
+            if let RoomEvent::SkillInvoked {
+                skill_name,
+                targets,
+                ..
+            } = evt
+            {
+                assert_eq!(skill_name, "at-simplify");
+                assert_eq!(targets, vec!["codex", "opencode"]);
+                saw_multi_skill = true;
+            }
+        }
+        assert!(saw_multi_skill);
+
+        // 3. Backwards-compatible `parse_slash_command` path with Thai role mention in Chat mode:
+        //    `@ผู้ตรวจโค้ด /at-review ตรวจความปลอดภัย` resolves to `opencode` ONLY.
+        let parsed = parse_slash_command("@ผู้ตรวจโค้ด /at-review ตรวจความปลอดภัย", &registry)
+            .expect("slash command parsed");
+        let SlashCommand::InvokeSkill { name, args } = parsed else {
+            panic!("expected InvokeSkill");
+        };
+        assert_eq!(name, "at-review");
+        let skill = registry.get(&name).expect("skill");
+        let compat_extras = PromptExtras {
+            skill_blocks: vec![render_skill_injection(&[skill], &args)],
+            editor_context: None,
+        };
+        let mut room_chat = TeamRoom::new(test_team(), default_compliance());
+        let exec_chat = ScriptedExecutor::new(|agent, _| format!("ok:{agent}"));
+        let summary_chat = room_chat
+            .send_user_message_with_extras(
+                UserMessageRequest {
+                    channel: "general",
+                    sender_label: "tsuna",
+                    content: &args,
+                    mode_override: Some(TeamMode::Chat),
+                    extras: &compat_extras,
+                },
+                &exec_chat,
+                None,
+            )
+            .await
+            .expect("chat compat run");
+        assert_eq!(summary_chat.outcome, RunOutcome::Completed);
+        assert_eq!(summary_chat.turns_used, 1);
+        assert_eq!(
+            summary_chat.replies,
+            vec![("opencode".to_string(), "ok:opencode".to_string())]
+        );
+
+        // 4. Debate mode with `@reviewer /at-review check security` narrows debate to `opencode` ONLY.
+        let mut debate_team = test_team();
+        debate_team.limits.debate_rounds = 2;
+        let mut room_debate = TeamRoom::new(debate_team, default_compliance());
+        let exec_debate = ScriptedExecutor::new(|agent, _| format!("debate:{agent}"));
+        let debate_inv =
+            parse_embedded_skill_invocation("@reviewer /at-review check security", &registry)
+                .expect("debate targeted skill");
+        let debate_extras = PromptExtras {
+            skill_blocks: vec![debate_inv.render_injection(&registry).expect("block")],
+            editor_context: None,
+        };
+        let summary_debate = room_debate
+            .send_user_message_with_extras(
+                UserMessageRequest {
+                    channel: "general",
+                    sender_label: "tsuna",
+                    content: &debate_inv.dispatch_text(),
+                    mode_override: Some(TeamMode::Debate),
+                    extras: &debate_extras,
+                },
+                &exec_debate,
+                None,
+            )
+            .await
+            .expect("debate targeted skill run");
+        assert_eq!(summary_debate.outcome, RunOutcome::Completed);
+        assert_eq!(summary_debate.turns_used, 2);
+        assert!(summary_debate.replies.iter().all(|(a, _)| a == "opencode"));
     }
 }

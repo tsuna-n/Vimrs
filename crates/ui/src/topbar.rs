@@ -2,17 +2,19 @@
 //!
 //! Painted directly via `egui::Painter` for zero layout-widget overhead and minimal RAM usage.
 
-use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
+use egui::{CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use vimrs::config::Theme;
 use vimrs::core::BufferId;
 
 use crate::grid::{snap_rect_to_pixels, snap_to_pixel, to_color32};
 use crate::icons::{
-    paint_close_icon, paint_extensions_icon, paint_help_icon, paint_play_icon, paint_plus_icon,
-    paint_save_icon, paint_search_icon, paint_settings_icon, paint_sidebar_icon, paint_split_icon,
+    paint_ai_team_icon, paint_chevron_icon, paint_close_icon, paint_extensions_icon,
+    paint_help_icon, paint_play_icon, paint_plus_icon, paint_save_icon, paint_search_icon,
+    paint_settings_icon, paint_sidebar_icon, paint_sparkle_icon, paint_split_icon,
     paint_theme_icon, paint_traffic_light, TrafficLightKind, TRAFFIC_CLOSE, TRAFFIC_MAXIMIZE,
     TRAFFIC_MINIMIZE,
 };
+use crate::ui_theme::{with_alpha, AiPalette};
 
 /// Height of the unified macOS titlebar / tab bar in logical pixels.
 pub const TOPBAR_HEIGHT: f32 = 38.0;
@@ -76,7 +78,11 @@ pub enum TopBarAction {
     ToggleSettings,
     /// Toggle the floating shortcuts cheat-sheet HUD.
     ToggleHelp,
-    /// Open or toggle the Thai `"🤖 ทีม AI"` dropdown menu in the top bar.
+    /// Open or toggle the floating AI Code Assist palette (`Ctrl+K`).
+    OpenCodeAssist,
+    /// Toggle the docked AI Team right drawer directly (`Ctrl+Shift+A` / `:Agents`).
+    ToggleAiTeamDrawer,
+    /// Open or toggle the AI Team overflow dropdown menu.
     ToggleAiTeamMenu,
 }
 
@@ -87,6 +93,8 @@ pub struct TopBarInput {
     pub hover_pos: Option<Pos2>,
     /// Primary click position on this frame, if pressed.
     pub primary_click: Option<Pos2>,
+    /// Secondary (right-click) pointer position on this frame, if pressed.
+    pub secondary_click: Option<Pos2>,
     /// Middle-click position on this frame, if pressed.
     pub middle_click: Option<Pos2>,
     /// Double-click position on this frame, if triggered.
@@ -105,9 +113,13 @@ pub struct TopBarInput {
     pub extensions_open: bool,
     /// Whether the Settings panel is currently open.
     pub settings_open: bool,
+    /// Whether the floating AI Code Assist palette (`Ctrl+K`) is currently open.
+    pub code_assist_open: bool,
     /// Whether the AI Team workspace or menu is currently open.
     pub ai_team_open: bool,
-    /// Number of pending AI permission requests awaiting `[อนุญาต]` / `[ไม่อนุญาต]`.
+    /// Whether any AI Team agent is currently running/streaming a turn.
+    pub ai_team_running: bool,
+    /// Number of pending AI permission requests awaiting approval.
     pub pending_permissions: usize,
 }
 
@@ -120,7 +132,7 @@ pub struct TopBarResponse {
     pub hovering_clickable: bool,
     /// Optional short tooltip string for the currently hovered control.
     pub tooltip: Option<&'static str>,
-    /// Screen rectangle of the `"🤖 ทีม AI"` menu button (used to anchor its dropdown).
+    /// Screen rectangle of the `AI Team` split pill button (used to anchor its dropdown menu).
     pub ai_team_btn_rect: Rect,
 }
 
@@ -136,28 +148,17 @@ pub fn paint_topbar(
     let painter = painter.with_clip_rect(rect);
     let ppp = painter.pixels_per_point().max(1.0);
     let is_light = theme.is_light();
+    let palette = AiPalette::from_theme(theme);
 
     let bar_bg = to_color32(theme.ui.statusline_bg);
-    let border_col = to_color32(theme.ui.split_border);
-    let fg = to_color32(theme.ui.foreground);
-    let muted_fg = to_color32(theme.ui.gutter_fg);
-    let accent = to_color32(theme.ui.split_border_active);
-
-    let hover_pill = if is_light {
-        Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x12)
-    } else {
-        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 0x14)
-    };
-    let active_tab_bg = if is_light {
-        Color32::from_rgb(0xFF, 0xFF, 0xFF)
-    } else {
-        Color32::from_rgb(0x32, 0x33, 0x3B)
-    };
-    let active_pill_bg = if is_light {
-        Color32::from_rgba_unmultiplied(0x00, 0x7A, 0xFF, 0x1E)
-    } else {
-        Color32::from_rgba_unmultiplied(0x0A, 0x84, 0xFF, 0x28)
-    };
+    let border_col = palette.border;
+    let fg = palette.text_primary;
+    let muted_fg = palette.text_muted;
+    let accent = palette.accent;
+    let accent_fg = palette.accent_fg;
+    let hover_pill = palette.hover_bg;
+    let active_tab_bg = palette.elevated_bg;
+    let active_pill_bg = palette.pill_active_bg;
 
     // 1. Background + crisp bottom 1px hairline separator.
     painter.rect_filled(rect, CornerRadius::ZERO, bar_bg);
@@ -172,7 +173,10 @@ pub fn paint_topbar(
     // 2. macOS Traffic Lights (Close, Minimize, Maximize).
     let traffic_x0 = rect.min.x + 18.0;
     let traffic_group_rect = Rect::from_min_max(
-        Pos2::new(traffic_x0 - TRAFFIC_RADIUS - 2.0, center_y - TRAFFIC_RADIUS - 3.0),
+        Pos2::new(
+            traffic_x0 - TRAFFIC_RADIUS - 2.0,
+            center_y - TRAFFIC_RADIUS - 3.0,
+        ),
         Pos2::new(
             traffic_x0 + TRAFFIC_STEP * 2.0 + TRAFFIC_RADIUS + 2.0,
             center_y + TRAFFIC_RADIUS + 3.0,
@@ -182,19 +186,16 @@ pub fn paint_topbar(
         .hover_pos
         .is_some_and(|p| traffic_group_rect.contains(p));
 
-    let unfocused_dot = if is_light {
-        Color32::from_rgb(0xD1, 0xD1, 0xD6)
-    } else {
-        Color32::from_rgb(0x48, 0x48, 0x4E)
-    };
-    let dot_border = if is_light {
-        Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x22)
-    } else {
-        Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x40)
-    };
+    let unfocused_dot = palette.border_strong;
+    let dot_border = with_alpha(palette.shadow_color, if is_light { 0x22 } else { 0x40 });
 
     let lights = [
-        (TrafficLightKind::Close, TRAFFIC_CLOSE, TopBarAction::CloseWindow, "Close Window"),
+        (
+            TrafficLightKind::Close,
+            TRAFFIC_CLOSE,
+            TopBarAction::CloseWindow,
+            "Close Window",
+        ),
         (
             TrafficLightKind::Minimize,
             TRAFFIC_MINIMIZE,
@@ -245,7 +246,9 @@ pub fn paint_topbar(
         ),
         ppp,
     );
-    let sidebar_hovered = input.hover_pos.is_some_and(|p| sidebar_btn_rect.contains(p));
+    let sidebar_hovered = input
+        .hover_pos
+        .is_some_and(|p| sidebar_btn_rect.contains(p));
     if input.sidebar_open {
         painter.rect_filled(sidebar_btn_rect, CornerRadius::same(6), active_pill_bg);
     } else if sidebar_hovered {
@@ -254,20 +257,27 @@ pub fn paint_topbar(
     paint_sidebar_icon(
         &painter,
         sidebar_btn_rect,
-        if input.sidebar_open { accent } else { fg },
+        if input.sidebar_open { accent_fg } else { fg },
     );
     if sidebar_hovered {
         hovering_clickable = true;
         tooltip = Some("Toggle Sidebar (F2)");
     }
-    if input.primary_click.is_some_and(|p| sidebar_btn_rect.contains(p)) {
+    if input
+        .primary_click
+        .is_some_and(|p| sidebar_btn_rect.contains(p))
+    {
         action = TopBarAction::ToggleSidebar;
     }
 
     // 4. Right toolbar cluster (laid out right-to-left).
     let right_buttons: [(&'static str, TopBarAction, bool); 8] = [
         ("Shortcuts (F1)", TopBarAction::ToggleHelp, input.help_open),
-        ("Settings (Ctrl+,)", TopBarAction::ToggleSettings, input.settings_open),
+        (
+            "Settings (Ctrl+,)",
+            TopBarAction::ToggleSettings,
+            input.settings_open,
+        ),
         (
             "Extensions — VS Code / Open VSX (Ctrl+Shift+X)",
             TopBarAction::ToggleExtensions,
@@ -283,8 +293,16 @@ pub fn paint_topbar(
             false,
         ),
         ("Save File (Ctrl+S / Space+w)", TopBarAction::Save, false),
-        ("Split Vertical (Space+sv)", TopBarAction::SplitVertical, false),
-        ("Find in File (Space+df / /)", TopBarAction::OpenSearch, false),
+        (
+            "Split Vertical (Space+sv)",
+            TopBarAction::SplitVertical,
+            false,
+        ),
+        (
+            "Find in File (Space+df / /)",
+            TopBarAction::OpenSearch,
+            false,
+        ),
         ("Run File in Kitty (:Runcode)", TopBarAction::Runcode, false),
     ];
 
@@ -305,20 +323,28 @@ pub fn paint_topbar(
             painter.rect_filled(btn_rect, CornerRadius::same(6), hover_pill);
         }
 
-        let icon_color = if is_toggled { accent } else { fg };
+        let icon_color = if is_toggled { accent_fg } else { fg };
         match btn_action {
             TopBarAction::ToggleHelp => paint_help_icon(&painter, btn_rect, icon_color),
             TopBarAction::ToggleSettings => paint_settings_icon(&painter, btn_rect, icon_color),
             TopBarAction::ToggleExtensions => paint_extensions_icon(&painter, btn_rect, icon_color),
             TopBarAction::ToggleTheme => paint_theme_icon(&painter, btn_rect, icon_color, is_light),
             TopBarAction::Save => {
-                let dot = if input.active_dirty { Some(accent) } else { None };
+                let dot = if input.active_dirty {
+                    Some(accent)
+                } else {
+                    None
+                };
                 paint_save_icon(&painter, btn_rect, icon_color, dot);
             }
             TopBarAction::SplitVertical => paint_split_icon(&painter, btn_rect, icon_color),
             TopBarAction::OpenSearch => paint_search_icon(&painter, btn_rect, icon_color),
             TopBarAction::Runcode => {
-                paint_play_icon(&painter, btn_rect, to_color32(theme.ui.statusline_mode_insert));
+                paint_play_icon(
+                    &painter,
+                    btn_rect,
+                    to_color32(theme.ui.statusline_mode_insert),
+                );
             }
             _ => {}
         }
@@ -333,19 +359,73 @@ pub fn paint_topbar(
         right_x -= ICON_BTN_GAP;
     }
 
-    // 4b. Prominent Thai "🤖 ทีม AI" menu pill button placed immediately left of the icon cluster.
-    let ai_label = if input.pending_permissions > 0 {
-        format!("🤖 ทีม AI ({})", input.pending_permissions)
-    } else {
-        String::from("🤖 ทีม AI")
-    };
-    let ai_font = FontId::proportional(12.5);
-    let ai_galley = painter.layout_no_wrap(
-        ai_label,
-        ai_font,
-        if input.ai_team_open { accent } else { fg },
+    // 4b. Dedicated Code Assist (`Ctrl+K`) sparkle icon button.
+    right_x -= ICON_BTN_SIZE;
+    let assist_btn_rect = snap_rect_to_pixels(
+        Rect::from_min_size(
+            Pos2::new(right_x, center_y - ICON_BTN_SIZE * 0.5),
+            Vec2::splat(ICON_BTN_SIZE),
+        ),
+        ppp,
     );
-    let ai_btn_w = (ai_galley.size().x + 20.0).clamp(84.0, 148.0);
+    let assist_hovered = input.hover_pos.is_some_and(|p| assist_btn_rect.contains(p));
+    if input.code_assist_open {
+        painter.rect_filled(assist_btn_rect, CornerRadius::same(6), active_pill_bg);
+        painter.rect_stroke(
+            assist_btn_rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0 / ppp, accent),
+            StrokeKind::Inside,
+        );
+    } else if assist_hovered {
+        painter.rect_filled(assist_btn_rect, CornerRadius::same(6), hover_pill);
+    }
+    paint_sparkle_icon(
+        &painter,
+        assist_btn_rect,
+        if input.code_assist_open || assist_hovered {
+            accent_fg
+        } else {
+            fg
+        },
+    );
+    if assist_hovered {
+        hovering_clickable = true;
+        tooltip = Some("AI Code Assist (Ctrl+K / :Assist)");
+    }
+    if input
+        .primary_click
+        .is_some_and(|p| assist_btn_rect.contains(p))
+    {
+        action = TopBarAction::OpenCodeAssist;
+    }
+    right_x -= ICON_BTN_GAP;
+
+    // 4c. Split `AI Team` pill button (vector icon + label toggles drawer; chevron or right-click
+    //     opens the AI Team overflow menu; pending permissions & running status badges included).
+    let ai_font = FontId::proportional(12.0);
+    let ai_fg = if input.ai_team_open { accent_fg } else { fg };
+    let ai_galley = painter.layout_no_wrap(String::from("AI Team"), ai_font, ai_fg);
+    let badge_galley = if input.pending_permissions > 0 {
+        Some(painter.layout_no_wrap(
+            input.pending_permissions.to_string(),
+            FontId::monospace(10.0),
+            palette.accent_text,
+        ))
+    } else {
+        None
+    };
+    let badge_w = badge_galley
+        .as_ref()
+        .map_or(0.0, |g| (g.size().x + 9.0).max(16.0) + 4.0);
+    let running_dot_w = if input.ai_team_running && badge_galley.is_none() {
+        10.0
+    } else {
+        0.0
+    };
+    let chevron_seg_w = 18.0;
+    let main_seg_w = 22.0 + ai_galley.size().x + badge_w + running_dot_w + 8.0;
+    let ai_btn_w = (main_seg_w + chevron_seg_w).clamp(96.0, 168.0);
     right_x -= ai_btn_w + 4.0;
     let ai_team_btn_rect = snap_rect_to_pixels(
         Rect::from_min_size(
@@ -354,9 +434,18 @@ pub fn paint_topbar(
         ),
         ppp,
     );
-    let ai_hovered = input
-        .hover_pos
-        .is_some_and(|p| ai_team_btn_rect.contains(p));
+    let split_x = snap_to_pixel(ai_team_btn_rect.max.x - chevron_seg_w, ppp);
+    let ai_main_rect = Rect::from_min_max(
+        ai_team_btn_rect.min,
+        Pos2::new(split_x, ai_team_btn_rect.max.y),
+    );
+    let ai_chevron_rect = Rect::from_min_max(
+        Pos2::new(split_x, ai_team_btn_rect.min.y),
+        ai_team_btn_rect.max,
+    );
+    let ai_main_hovered = input.hover_pos.is_some_and(|p| ai_main_rect.contains(p));
+    let ai_chev_hovered = input.hover_pos.is_some_and(|p| ai_chevron_rect.contains(p));
+
     if input.ai_team_open {
         painter.rect_filled(ai_team_btn_rect, CornerRadius::same(7), active_pill_bg);
         painter.rect_stroke(
@@ -365,9 +454,12 @@ pub fn paint_topbar(
             Stroke::new(1.0 / ppp, accent),
             StrokeKind::Inside,
         );
-    } else if ai_hovered {
-        painter.rect_filled(ai_team_btn_rect, CornerRadius::same(7), hover_pill);
     } else {
+        if ai_main_hovered {
+            painter.rect_filled(ai_main_rect, CornerRadius::same(7), hover_pill);
+        } else if ai_chev_hovered {
+            painter.rect_filled(ai_chevron_rect, CornerRadius::same(7), hover_pill);
+        }
         painter.rect_stroke(
             ai_team_btn_rect,
             CornerRadius::same(7),
@@ -375,31 +467,91 @@ pub fn paint_topbar(
             StrokeKind::Inside,
         );
     }
-    let ai_text_pos = Pos2::new(
-        ai_team_btn_rect.center().x - ai_galley.size().x * 0.5,
-        center_y - ai_galley.size().y * 0.5,
+    painter.vline(
+        split_x,
+        (ai_team_btn_rect.min.y + 4.0)..=(ai_team_btn_rect.max.y - 4.0),
+        Stroke::new(
+            1.0 / ppp,
+            if input.ai_team_open {
+                with_alpha(accent, 0x60)
+            } else {
+                border_col
+            },
+        ),
     );
+
+    let ai_icon_rect = Rect::from_center_size(
+        Pos2::new(ai_main_rect.min.x + 13.0, center_y),
+        Vec2::splat(16.0),
+    );
+    paint_ai_team_icon(&painter, ai_icon_rect, ai_fg);
+
+    let label_x = ai_icon_rect.max.x + 3.0;
+    let label_w = ai_galley.size().x;
     painter.galley(
-        ai_text_pos,
+        Pos2::new(label_x, center_y - ai_galley.size().y * 0.5),
         ai_galley,
-        if input.ai_team_open { accent } else { fg },
+        ai_fg,
     );
-    if input.pending_permissions > 0 {
+
+    if let Some(bg_galley) = badge_galley {
+        let pill_w = (bg_galley.size().x + 8.0).max(16.0);
+        let pill_rect = snap_rect_to_pixels(
+            Rect::from_center_size(
+                Pos2::new(label_x + label_w + 4.0 + pill_w * 0.5, center_y),
+                Vec2::new(pill_w, 15.0),
+            ),
+            ppp,
+        );
+        painter.rect_filled(pill_rect, CornerRadius::same(7), palette.warning);
+        painter.galley(
+            Pos2::new(
+                pill_rect.center().x - bg_galley.size().x * 0.5,
+                center_y - bg_galley.size().y * 0.5,
+            ),
+            bg_galley,
+            palette.accent_text,
+        );
+    } else if input.ai_team_running {
         painter.circle_filled(
-            Pos2::new(ai_team_btn_rect.max.x - 5.0, ai_team_btn_rect.min.y + 5.0),
-            3.5,
-            Color32::from_rgb(0xF5, 0x9E, 0x0B),
+            Pos2::new(label_x + label_w + 7.0, center_y),
+            3.2,
+            palette.success,
         );
     }
-    if ai_hovered {
+
+    paint_chevron_icon(
+        &painter,
+        ai_chevron_rect.center(),
+        true,
+        if ai_chev_hovered || input.ai_team_open {
+            accent_fg
+        } else {
+            muted_fg
+        },
+    );
+
+    if ai_main_hovered {
         hovering_clickable = true;
-        tooltip = Some("ทีม AI — สร้างทีม เปิดทีม และ Safe Mode (:Agents)");
+        tooltip = Some("AI Team Drawer (Ctrl+Shift+A · Right-click for menu)");
+    } else if ai_chev_hovered {
+        hovering_clickable = true;
+        tooltip = Some("AI Team Menu (Presets, Skills, Safe Mode)");
     }
+
     if input
-        .primary_click
+        .secondary_click
         .is_some_and(|p| ai_team_btn_rect.contains(p))
+        || input
+            .primary_click
+            .is_some_and(|p| ai_chevron_rect.contains(p))
     {
         action = TopBarAction::ToggleAiTeamMenu;
+    } else if input
+        .primary_click
+        .is_some_and(|p| ai_main_rect.contains(p))
+    {
+        action = TopBarAction::ToggleAiTeamDrawer;
     }
     right_x -= ICON_BTN_GAP;
 
@@ -471,7 +623,10 @@ pub fn paint_topbar(
             // Clipped tab title text.
             let label_clip = Rect::from_min_max(
                 Pos2::new(tab_rect.min.x + 10.0, tab_rect.min.y),
-                Pos2::new((close_rect.min.x - 4.0).max(tab_rect.min.x + 10.0), tab_rect.max.y),
+                Pos2::new(
+                    (close_rect.min.x - 4.0).max(tab_rect.min.x + 10.0),
+                    tab_rect.max.y,
+                ),
             );
             let label_color = if tab.is_active { fg } else { muted_fg };
             let label_painter = painter.with_clip_rect(label_clip);
@@ -517,7 +672,11 @@ pub fn paint_topbar(
             hovering_clickable = true;
             tooltip = Some("New File");
         }
-        paint_plus_icon(&painter, plus_rect, if plus_hovered { fg } else { muted_fg });
+        paint_plus_icon(
+            &painter,
+            plus_rect,
+            if plus_hovered { fg } else { muted_fg },
+        );
         if input.primary_click.is_some_and(|p| plus_rect.contains(p)) {
             action = TopBarAction::NewBuffer;
         }
@@ -587,5 +746,116 @@ mod tests {
         });
         assert_eq!(resp.action, TopBarAction::CloseWindow);
         assert!(resp.hovering_clickable);
+    }
+
+    #[test]
+    fn topbar_ai_team_split_pill_and_code_assist_button_work_in_dark_and_light() {
+        let tabs = vec![TabItem {
+            id: BufferId(1),
+            title: String::from("main.rs"),
+            is_active: true,
+            is_dirty: false,
+        }];
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, TOPBAR_HEIGHT));
+
+        for theme in [Theme::macos_dark(), Theme::macos_light()] {
+            let ctx = egui::Context::default();
+            let mut pill_rect = Rect::NOTHING;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                let resp = paint_topbar(
+                    &painter,
+                    rect,
+                    &tabs,
+                    &theme,
+                    TopBarInput {
+                        window_focused: true,
+                        ai_team_running: true,
+                        pending_permissions: 2,
+                        ..Default::default()
+                    },
+                );
+                pill_rect = resp.ai_team_btn_rect;
+            });
+            assert!(pill_rect.width() >= 96.0);
+
+            // Primary click on left main body toggles drawer directly.
+            let mut drawer_act = TopBarAction::None;
+            let main_pt = Pos2::new(pill_rect.min.x + 28.0, pill_rect.center().y);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                drawer_act = paint_topbar(
+                    &painter,
+                    rect,
+                    &tabs,
+                    &theme,
+                    TopBarInput {
+                        hover_pos: Some(main_pt),
+                        primary_click: Some(main_pt),
+                        ..Default::default()
+                    },
+                )
+                .action;
+            });
+            assert_eq!(drawer_act, TopBarAction::ToggleAiTeamDrawer);
+
+            // Primary click on right chevron segment opens AI Team dropdown menu.
+            let mut chev_act = TopBarAction::None;
+            let chev_pt = Pos2::new(pill_rect.max.x - 6.0, pill_rect.center().y);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                chev_act = paint_topbar(
+                    &painter,
+                    rect,
+                    &tabs,
+                    &theme,
+                    TopBarInput {
+                        hover_pos: Some(chev_pt),
+                        primary_click: Some(chev_pt),
+                        ..Default::default()
+                    },
+                )
+                .action;
+            });
+            assert_eq!(chev_act, TopBarAction::ToggleAiTeamMenu);
+
+            // Secondary (right) click anywhere on AI Team pill opens menu.
+            let mut rclick_act = TopBarAction::None;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                rclick_act = paint_topbar(
+                    &painter,
+                    rect,
+                    &tabs,
+                    &theme,
+                    TopBarInput {
+                        secondary_click: Some(main_pt),
+                        ..Default::default()
+                    },
+                )
+                .action;
+            });
+            assert_eq!(rclick_act, TopBarAction::ToggleAiTeamMenu);
+
+            // Primary click on Code Assist sparkle icon button immediately right of AI Team pill.
+            let mut assist_act = TopBarAction::None;
+            let assist_pt = Pos2::new(pill_rect.max.x + 17.0, pill_rect.center().y);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                assist_act = paint_topbar(
+                    &painter,
+                    rect,
+                    &tabs,
+                    &theme,
+                    TopBarInput {
+                        hover_pos: Some(assist_pt),
+                        primary_click: Some(assist_pt),
+                        ..Default::default()
+                    },
+                )
+                .action;
+            });
+            assert_eq!(assist_act, TopBarAction::OpenCodeAssist);
+        }
     }
 }

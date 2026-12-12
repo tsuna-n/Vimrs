@@ -87,6 +87,30 @@ impl OfficialProvider {
         }
     }
 
+    /// Default CLI subcommand/flags needed to start this official binary as an ACP stdio server.
+    ///
+    /// Used automatically when an [`AgentSpec`] or [`crate::TeamMember`] leaves `args` empty.
+    #[must_use]
+    pub const fn default_acp_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Agy => &["acp"],
+            Self::OpenCode => &["acp"],
+            Self::Codex => &["--acp"],
+            Self::Claude => &["acp"],
+        }
+    }
+
+    /// Default Safe Mode compliant authentication mode for automated ACP orchestration.
+    #[must_use]
+    pub const fn default_safe_auth(self) -> AuthMode {
+        match self {
+            Self::Codex => AuthMode::ChatGpt,
+            Self::Agy => AuthMode::Google,
+            Self::Claude => AuthMode::ApiKey,
+            Self::OpenCode => AuthMode::Other,
+        }
+    }
+
     /// Matches an executable filename against the strict official binary allowlist.
     ///
     /// On Windows, an optional `.exe` suffix is accepted; on all platforms, any
@@ -363,15 +387,19 @@ impl PolicyDecision {
     /// Returns `true` if orchestration via ACP is allowed.
     #[must_use]
     pub const fn is_allowed(&self) -> bool {
-        matches!(self, Self::Allowed { .. } | Self::AllowedWithRateLimit { .. })
+        matches!(
+            self,
+            Self::Allowed { .. } | Self::AllowedWithRateLimit { .. }
+        )
     }
 
     /// Returns the effective [`ProviderRateConfig`] if orchestration is allowed.
     #[must_use]
     pub const fn rate_limits(&self) -> Option<&ProviderRateConfig> {
         match self {
-            Self::Allowed { rate_limits, .. }
-            | Self::AllowedWithRateLimit { rate_limits, .. } => Some(rate_limits),
+            Self::Allowed { rate_limits, .. } | Self::AllowedWithRateLimit { rate_limits, .. } => {
+                Some(rate_limits)
+            }
             Self::BlockedInOrchestration { .. } | Self::Blocked { .. } => None,
         }
     }
@@ -685,6 +713,13 @@ pub fn verify_command_name(
     Ok(detected)
 }
 
+/// Fast, synchronous `PATH` probe checking whether `provider`'s official binary exists and
+/// is executable on disk (does not spawn any subprocess).
+#[must_use]
+pub fn probe_binary_on_path(provider: OfficialProvider) -> Option<PathBuf> {
+    resolve_executable_path(provider.binary_name()).ok()
+}
+
 /// Resolves an already allowlist-checked command to an executable path on disk.
 fn resolve_executable_path(command: &str) -> Result<PathBuf, ComplianceError> {
     let path = Path::new(command);
@@ -855,14 +890,7 @@ fn looks_like_secret_token(token: &str) -> bool {
 
     // Known API key / OAuth token / JWT prefixes.
     const SECRET_PREFIXES: [&str; 8] = [
-        "sk-ant-",
-        "sk-proj-",
-        "sk-live-",
-        "sk-or-",
-        "gho_",
-        "ghp_",
-        "ya29.",
-        "eyj",
+        "sk-ant-", "sk-proj-", "sk-live-", "sk-or-", "gho_", "ghp_", "ya29.", "eyj",
     ];
     if SECRET_PREFIXES
         .iter()
@@ -1219,10 +1247,8 @@ impl RateGuard {
     ) -> Result<RatePermit, RateGuardBlock> {
         let now_ms = self.clock.monotonic_ms();
         let today = self.clock.utc_day();
-        let idle_limit_ms =
-            u64::try_from(limits.idle_auto_pause.as_millis()).unwrap_or(u64::MAX);
-        let min_interval_ms =
-            u64::try_from(limits.min_interval.as_millis()).unwrap_or(u64::MAX);
+        let idle_limit_ms = u64::try_from(limits.idle_auto_pause.as_millis()).unwrap_or(u64::MAX);
+        let min_interval_ms = u64::try_from(limits.min_interval.as_millis()).unwrap_or(u64::MAX);
 
         let mut guard = self
             .inner
@@ -1254,12 +1280,13 @@ impl RateGuard {
             });
         }
 
-        let state = guard.providers.entry(provider).or_insert_with(|| {
-            ProviderRateState {
+        let state = guard
+            .providers
+            .entry(provider)
+            .or_insert_with(|| ProviderRateState {
                 daily_day: today,
                 ..ProviderRateState::default()
-            }
-        });
+            });
 
         // 3. Roll over daily round counter on UTC day change.
         if state.daily_day != today {
@@ -1344,12 +1371,13 @@ impl RateGuard {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = guard.providers.entry(provider).or_insert_with(|| {
-            ProviderRateState {
+        let state = guard
+            .providers
+            .entry(provider)
+            .or_insert_with(|| ProviderRateState {
                 daily_day: today,
                 ..ProviderRateState::default()
-            }
-        });
+            });
 
         state.consecutive_429s = state.consecutive_429s.saturating_add(1);
         let exponent = state.consecutive_429s.saturating_sub(1).min(20);
@@ -1432,8 +1460,7 @@ impl RateGuard {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let idle_ms = now_ms.saturating_sub(guard.last_user_interaction_ms);
-        let idle_limit_ms =
-            u64::try_from(limits.idle_auto_pause.as_millis()).unwrap_or(u64::MAX);
+        let idle_limit_ms = u64::try_from(limits.idle_auto_pause.as_millis()).unwrap_or(u64::MAX);
         let effective_paused = guard.paused || idle_ms >= idle_limit_ms;
         let effective_reason = if guard.paused {
             guard.pause_reason
@@ -1443,8 +1470,16 @@ impl RateGuard {
             None
         };
 
-        let (in_flight, daily_rounds_used, rounds_since_checkpoint, consecutive_429s, backoff_remaining) =
-            guard.providers.get(&provider).map_or((0, 0, 0, 0, None), |state| {
+        let (
+            in_flight,
+            daily_rounds_used,
+            rounds_since_checkpoint,
+            consecutive_429s,
+            backoff_remaining,
+        ) = guard
+            .providers
+            .get(&provider)
+            .map_or((0, 0, 0, 0, None), |state| {
                 let daily_used = if state.daily_day == today {
                     state.daily_rounds_used
                 } else {
@@ -1707,7 +1742,10 @@ mod tests {
                 if self.should_succeed {
                     Ok(VerifiedBinary {
                         provider,
-                        resolved_path: PathBuf::from(format!("/usr/local/bin/{}", provider.binary_name())),
+                        resolved_path: PathBuf::from(format!(
+                            "/usr/local/bin/{}",
+                            provider.binary_name()
+                        )),
                         version_output: format!("{} 1.0.0", provider.binary_name()),
                     })
                 } else {
@@ -1757,7 +1795,9 @@ mod tests {
                 assert!(alternatives.contains(&AuthMode::ApiKey));
                 assert!(alternatives.contains(&AuthMode::TerminalOnly));
             }
-            other => panic!("expected BlockedInOrchestration for claude+subscription, got {other:?}"),
+            other => {
+                panic!("expected BlockedInOrchestration for claude+subscription, got {other:?}")
+            }
         }
 
         // claude + api_key = allowed
@@ -1811,7 +1851,10 @@ human_checkpoint_every = 0
 
     #[test]
     fn official_binary_allowlist_accepts_only_official_names() {
-        assert_eq!(verify_command_name("agy", None).ok(), Some(OfficialProvider::Agy));
+        assert_eq!(
+            verify_command_name("agy", None).ok(),
+            Some(OfficialProvider::Agy)
+        );
         assert_eq!(
             verify_command_name("/usr/local/bin/codex", Some(OfficialProvider::Codex)).ok(),
             Some(OfficialProvider::Codex)
@@ -1836,19 +1879,16 @@ human_checkpoint_every = 0
             "claude-wrapper",
         ] {
             assert!(
-                matches!(verify_command_name(bad, None), Err(ComplianceError::UnofficialBinary { .. })),
+                matches!(
+                    verify_command_name(bad, None),
+                    Err(ComplianceError::UnofficialBinary { .. })
+                ),
                 "expected UnofficialBinary for '{bad}'"
             );
         }
 
         // Shell injection & path traversal must be rejected.
-        for unsafe_cmd in [
-            "codex; rm -rf /",
-            "codex --flag",
-            "../codex",
-            " ",
-            "",
-        ] {
+        for unsafe_cmd in ["codex; rm -rf /", "codex --flag", "../codex", " ", ""] {
             assert!(
                 matches!(
                     verify_command_name(unsafe_cmd, None),
@@ -1882,7 +1922,10 @@ human_checkpoint_every = 0
 
             let verifier = OsBinaryVerifier;
             let verified = verifier
-                .verify(good_path.to_str().expect("utf8 path"), OfficialProvider::Codex)
+                .verify(
+                    good_path.to_str().expect("utf8 path"),
+                    OfficialProvider::Codex,
+                )
                 .await
                 .expect("valid --version binary should pass");
             assert_eq!(verified.provider, OfficialProvider::Codex);
@@ -1924,7 +1967,10 @@ human_checkpoint_every = 0
 
         // Credential file path reference in env or args rejected.
         let mut env = BTreeMap::new();
-        env.insert("CONFIG_PATH".to_string(), "/home/user/.codex/auth.json".to_string());
+        env.insert(
+            "CONFIG_PATH".to_string(),
+            "/home/user/.codex/auth.json".to_string(),
+        );
         assert!(matches!(
             validate_no_credential_access_or_spoofing(AuthMode::ChatGpt, &[], &env),
             Err(ComplianceError::ForbiddenCredentialAccess { .. })
@@ -1932,7 +1978,11 @@ human_checkpoint_every = 0
 
         let bad_args = vec!["--cookie".to_string(), "session=abc".to_string()];
         assert!(matches!(
-            validate_no_credential_access_or_spoofing(AuthMode::ChatGpt, &bad_args, &BTreeMap::new()),
+            validate_no_credential_access_or_spoofing(
+                AuthMode::ChatGpt,
+                &bad_args,
+                &BTreeMap::new()
+            ),
             Err(ComplianceError::ForbiddenCredentialAccess { .. })
         ));
 
@@ -1948,7 +1998,11 @@ human_checkpoint_every = 0
             let args = vec![flag.to_string()];
             assert!(
                 matches!(
-                    validate_no_credential_access_or_spoofing(AuthMode::Other, &args, &BTreeMap::new()),
+                    validate_no_credential_access_or_spoofing(
+                        AuthMode::Other,
+                        &args,
+                        &BTreeMap::new()
+                    ),
                     Err(ComplianceError::HeaderSpoofingForbidden { .. })
                 ),
                 "expected HeaderSpoofingForbidden for {flag}"
@@ -1957,7 +2011,10 @@ human_checkpoint_every = 0
 
         // API key env allowed ONLY under api_key / other, rejected under subscription/chatgpt.
         let mut api_env = BTreeMap::new();
-        api_env.insert("ANTHROPIC_API_KEY".to_string(), "sk-placeholder".to_string());
+        api_env.insert(
+            "ANTHROPIC_API_KEY".to_string(),
+            "sk-placeholder".to_string(),
+        );
         assert!(validate_no_credential_access_or_spoofing(AuthMode::ApiKey, &[], &api_env).is_ok());
         assert!(matches!(
             validate_no_credential_access_or_spoofing(AuthMode::ChatGpt, &[], &api_env),
@@ -1969,19 +2026,27 @@ human_checkpoint_every = 0
     fn connect_account_returns_official_cli_login_commands_only() {
         let guard = ComplianceGuard::new(PolicyTable::bundled_default().expect("policies"));
         assert_eq!(
-            guard.connect_account_command(OfficialProvider::Codex).command_line(),
+            guard
+                .connect_account_command(OfficialProvider::Codex)
+                .command_line(),
             "codex login"
         );
         assert_eq!(
-            guard.connect_account_command(OfficialProvider::Agy).command_line(),
+            guard
+                .connect_account_command(OfficialProvider::Agy)
+                .command_line(),
             "agy login"
         );
         assert_eq!(
-            guard.connect_account_command(OfficialProvider::Claude).command_line(),
+            guard
+                .connect_account_command(OfficialProvider::Claude)
+                .command_line(),
             "claude login"
         );
         assert_eq!(
-            guard.connect_account_command(OfficialProvider::OpenCode).command_line(),
+            guard
+                .connect_account_command(OfficialProvider::OpenCode)
+                .command_line(),
             "opencode auth login"
         );
     }
@@ -1989,10 +2054,16 @@ human_checkpoint_every = 0
     #[test]
     fn redaction_never_leaks_tokens_or_api_keys() {
         let mut env = BTreeMap::new();
-        env.insert("ANTHROPIC_API_KEY".to_string(), "sk-ant-secret1234567890".to_string());
+        env.insert(
+            "ANTHROPIC_API_KEY".to_string(),
+            "sk-ant-secret1234567890".to_string(),
+        );
         env.insert("RUST_LOG".to_string(), "info".to_string());
         let redacted = redacted_env_map(&env);
-        assert_eq!(redacted.get("ANTHROPIC_API_KEY").map(String::as_str), Some("[REDACTED]"));
+        assert_eq!(
+            redacted.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("[REDACTED]")
+        );
         assert_eq!(redacted.get("RUST_LOG").map(String::as_str), Some("info"));
 
         let text = "error: Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret.sig failed with sk-ant-api03-abcdefghijklmnop";
@@ -2007,20 +2078,30 @@ human_checkpoint_every = 0
         let policies = PolicyTable::bundled_default().expect("policies");
         let guard = ComplianceGuard::with_components(
             policies.clone(),
-            Arc::new(StubVerifier { should_succeed: true }),
+            Arc::new(StubVerifier {
+                should_succeed: true,
+            }),
             Arc::new(RateGuard::new()),
         );
 
         // Allowed: codex + chatgpt
         let ok = guard
-            .authorize_launch(&sample_spec("codex", Some(OfficialProvider::Codex), AuthMode::ChatGpt))
+            .authorize_launch(&sample_spec(
+                "codex",
+                Some(OfficialProvider::Codex),
+                AuthMode::ChatGpt,
+            ))
             .await
             .expect("codex+chatgpt should be authorized");
         assert_eq!(ok.binary.provider, OfficialProvider::Codex);
 
         // Blocked in orchestration: claude + subscription
         let blocked = guard
-            .authorize_launch(&sample_spec("claude", Some(OfficialProvider::Claude), AuthMode::Subscription))
+            .authorize_launch(&sample_spec(
+                "claude",
+                Some(OfficialProvider::Claude),
+                AuthMode::Subscription,
+            ))
             .await
             .expect_err("claude+subscription must be blocked");
         assert!(matches!(
@@ -2044,14 +2125,23 @@ human_checkpoint_every = 0
         // Version check failure blocks even allowed provider+auth.
         let failing_guard = ComplianceGuard::with_components(
             policies,
-            Arc::new(StubVerifier { should_succeed: false }),
+            Arc::new(StubVerifier {
+                should_succeed: false,
+            }),
             Arc::new(RateGuard::new()),
         );
         let version_err = failing_guard
-            .authorize_launch(&sample_spec("codex", Some(OfficialProvider::Codex), AuthMode::ChatGpt))
+            .authorize_launch(&sample_spec(
+                "codex",
+                Some(OfficialProvider::Codex),
+                AuthMode::ChatGpt,
+            ))
             .await
             .expect_err("version check failure must block launch");
-        assert!(matches!(version_err, ComplianceError::VersionCheckFailed { .. }));
+        assert!(matches!(
+            version_err,
+            ComplianceError::VersionCheckFailed { .. }
+        ));
     }
 
     #[test]
@@ -2076,7 +2166,11 @@ human_checkpoint_every = 0
         // Second concurrent request is blocked by concurrency cap (default 1).
         assert!(matches!(
             rg.try_acquire(OfficialProvider::Codex, &limits),
-            Err(RateGuardBlock::ConcurrencyLimitReached { in_flight: 1, limit: 1, .. })
+            Err(RateGuardBlock::ConcurrencyLimitReached {
+                in_flight: 1,
+                limit: 1,
+                ..
+            })
         ));
 
         // Another provider has an independent concurrency slot.
@@ -2121,7 +2215,10 @@ human_checkpoint_every = 0
         );
         assert!(matches!(
             rg.try_acquire(OfficialProvider::Agy, &limits),
-            Err(RateGuardBlock::BackoffActive { consecutive_429s: 1, .. })
+            Err(RateGuardBlock::BackoffActive {
+                consecutive_429s: 1,
+                ..
+            })
         ));
 
         assert_eq!(
@@ -2141,7 +2238,10 @@ human_checkpoint_every = 0
         clock.advance_ms(9_999);
         assert!(matches!(
             rg.try_acquire(OfficialProvider::Agy, &limits),
-            Err(RateGuardBlock::BackoffActive { consecutive_429s: 4, .. })
+            Err(RateGuardBlock::BackoffActive {
+                consecutive_429s: 4,
+                ..
+            })
         ));
 
         // Allowed once backoff window expires, and success resets streak to 0.
@@ -2171,8 +2271,14 @@ human_checkpoint_every = 0
         };
 
         // Rounds 1 and 2 succeed.
-        drop(rg.try_acquire(OfficialProvider::OpenCode, &limits).expect("round 1"));
-        drop(rg.try_acquire(OfficialProvider::OpenCode, &limits).expect("round 2"));
+        drop(
+            rg.try_acquire(OfficialProvider::OpenCode, &limits)
+                .expect("round 1"),
+        );
+        drop(
+            rg.try_acquire(OfficialProvider::OpenCode, &limits)
+                .expect("round 2"),
+        );
 
         // Round 3 blocked by human checkpoint (every 2 rounds).
         assert!(matches!(
@@ -2186,12 +2292,19 @@ human_checkpoint_every = 0
 
         // Human approves checkpoint -> round 3 succeeds.
         rg.approve_checkpoint(OfficialProvider::OpenCode);
-        drop(rg.try_acquire(OfficialProvider::OpenCode, &limits).expect("round 3"));
+        drop(
+            rg.try_acquire(OfficialProvider::OpenCode, &limits)
+                .expect("round 3"),
+        );
 
         // Round 4 blocked by daily round budget (3/3).
         assert!(matches!(
             rg.try_acquire(OfficialProvider::OpenCode, &limits),
-            Err(RateGuardBlock::DailyBudgetExhausted { used: 3, limit: 3, .. })
+            Err(RateGuardBlock::DailyBudgetExhausted {
+                used: 3,
+                limit: 3,
+                ..
+            })
         ));
 
         // Next UTC day resets daily round budget!
@@ -2219,12 +2332,18 @@ human_checkpoint_every = 0
 
         // 29m59s idle is still active.
         clock.advance_ms(1_799_000);
-        drop(rg.try_acquire(OfficialProvider::Codex, &limits).expect("still under 30m"));
+        drop(
+            rg.try_acquire(OfficialProvider::Codex, &limits)
+                .expect("still under 30m"),
+        );
 
         // User interaction resets the idle clock.
         rg.record_user_interaction();
         clock.advance_ms(1_799_000);
-        drop(rg.try_acquire(OfficialProvider::Codex, &limits).expect("still under 30m after interaction"));
+        drop(
+            rg.try_acquire(OfficialProvider::Codex, &limits)
+                .expect("still under 30m after interaction"),
+        );
 
         // Crossing 30 minutes without user interaction triggers IdleAutoPaused.
         clock.advance_ms(1_000);
@@ -2241,7 +2360,10 @@ human_checkpoint_every = 0
 
         // Manual resume clears pause and refreshes user activity.
         rg.resume();
-        drop(rg.try_acquire(OfficialProvider::Codex, &limits).expect("resumed cleanly"));
+        drop(
+            rg.try_acquire(OfficialProvider::Codex, &limits)
+                .expect("resumed cleanly"),
+        );
 
         // Manual pause blocks until resumed.
         rg.pause();

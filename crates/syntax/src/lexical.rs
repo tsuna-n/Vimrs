@@ -10,7 +10,11 @@ use crate::language::LanguageId;
 /// Highlights strictly the visible line range `[start_line..end_line)` using a lightweight
 /// single-pass lexical scanner (zero persistent AST memory).
 #[must_use]
-pub fn highlight_lexical_lines(buffer: &Buffer, visible_range: Range, lang: LanguageId) -> Vec<Span> {
+pub fn highlight_lexical_lines(
+    buffer: &Buffer,
+    visible_range: Range,
+    lang: LanguageId,
+) -> Vec<Span> {
     let norm = visible_range.normalized();
     let total_lines = buffer.len_lines();
     if total_lines == 0 || norm.is_empty() {
@@ -129,7 +133,17 @@ fn scan_line(
         }
 
         // 2. Strings (`"..."`, `'...'`, `` `...` ``).
-        if ch == '"' || ch == '\'' || (ch == '`' && matches!(lang, LanguageId::JavaScript | LanguageId::TypeScript | LanguageId::Go | LanguageId::Shell)) {
+        if ch == '"'
+            || ch == '\''
+            || (ch == '`'
+                && matches!(
+                    lang,
+                    LanguageId::JavaScript
+                        | LanguageId::TypeScript
+                        | LanguageId::Go
+                        | LanguageId::Shell
+                ))
+        {
             let quote = ch;
             let start = i;
             i += 1;
@@ -176,7 +190,9 @@ fn scan_line(
         if is_ident_start(ch) {
             let start = i;
             i += 1;
-            while i < len && (is_ident_cont(chars[i]) || (lang == LanguageId::Css && chars[i] == '-')) {
+            while i < len
+                && (is_ident_cont(chars[i]) || (lang == LanguageId::Css && chars[i] == '-'))
+            {
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
@@ -220,7 +236,10 @@ fn scan_line(
         }
 
         // 6. Operators & punctuation.
-        if matches!(ch, '+' | '-' | '*' | '/' | '%' | '=' | '!' | '<' | '>' | '&' | '|' | '^' | '~' | '?') {
+        if matches!(
+            ch,
+            '+' | '-' | '*' | '/' | '%' | '=' | '!' | '<' | '>' | '&' | '|' | '^' | '~' | '?'
+        ) {
             push_span(out, i, i + 1, HighlightGroup::Operator);
             i += 1;
             continue;
@@ -253,7 +272,9 @@ fn scan_html_line(chars: &[char], line_idx: usize, out: &mut Vec<Span>) {
             // Comment `<!-- ... -->`
             if i + 3 < len && chars[i + 1] == '!' && chars[i + 2] == '-' && chars[i + 3] == '-' {
                 i += 4;
-                while i + 2 < len && !(chars[i] == '-' && chars[i + 1] == '-' && chars[i + 2] == '>') {
+                while i + 2 < len
+                    && !(chars[i] == '-' && chars[i + 1] == '-' && chars[i + 2] == '>')
+                {
                     i += 1;
                 }
                 i = (i + 3).min(len);
@@ -337,11 +358,7 @@ const fn supports_slash_comments(lang: LanguageId) -> bool {
 const fn supports_hash_comments(lang: LanguageId) -> bool {
     matches!(
         lang,
-        LanguageId::Python
-            | LanguageId::Shell
-            | LanguageId::Yaml
-            | LanguageId::C
-            | LanguageId::Cpp
+        LanguageId::Python | LanguageId::Shell | LanguageId::Yaml | LanguageId::C | LanguageId::Cpp
     )
 }
 
@@ -358,7 +375,10 @@ fn is_boolean_or_null(word: &str, lang: LanguageId) -> bool {
             let up = word.to_ascii_uppercase();
             matches!(up.as_str(), "TRUE" | "FALSE" | "NULL")
         }
-        _ => matches!(word, "true" | "false" | "null" | "undefined" | "nullptr" | "NULL"),
+        _ => matches!(
+            word,
+            "true" | "false" | "null" | "undefined" | "nullptr" | "NULL"
+        ),
     }
 }
 
@@ -366,62 +386,282 @@ fn is_keyword(word: &str, lang: LanguageId) -> bool {
     match lang {
         LanguageId::Python => matches!(
             word,
-            "def" | "class" | "if" | "elif" | "else" | "for" | "while" | "in" | "not" | "and"
-                | "or" | "return" | "yield" | "import" | "from" | "as" | "with" | "try" | "except"
-                | "finally" | "raise" | "pass" | "break" | "continue" | "lambda" | "async"
-                | "await" | "global" | "nonlocal" | "assert" | "del" | "is" | "match" | "case"
+            "def"
+                | "class"
+                | "if"
+                | "elif"
+                | "else"
+                | "for"
+                | "while"
+                | "in"
+                | "not"
+                | "and"
+                | "or"
+                | "return"
+                | "yield"
+                | "import"
+                | "from"
+                | "as"
+                | "with"
+                | "try"
+                | "except"
+                | "finally"
+                | "raise"
+                | "pass"
+                | "break"
+                | "continue"
+                | "lambda"
+                | "async"
+                | "await"
+                | "global"
+                | "nonlocal"
+                | "assert"
+                | "del"
+                | "is"
+                | "match"
+                | "case"
         ),
         LanguageId::JavaScript | LanguageId::TypeScript => matches!(
             word,
-            "function" | "const" | "let" | "var" | "if" | "else" | "for" | "while" | "do"
-                | "switch" | "case" | "default" | "break" | "continue" | "return" | "try" | "catch"
-                | "finally" | "throw" | "new" | "this" | "super" | "class" | "extends" | "import"
-                | "export" | "from" | "as" | "async" | "await" | "yield" | "typeof" | "instanceof"
-                | "in" | "of" | "void" | "delete" | "interface" | "type" | "enum" | "implements"
-                | "public" | "private" | "protected" | "readonly" | "abstract" | "namespace"
+            "function"
+                | "const"
+                | "let"
+                | "var"
+                | "if"
+                | "else"
+                | "for"
+                | "while"
+                | "do"
+                | "switch"
+                | "case"
+                | "default"
+                | "break"
+                | "continue"
+                | "return"
+                | "try"
+                | "catch"
+                | "finally"
+                | "throw"
+                | "new"
+                | "this"
+                | "super"
+                | "class"
+                | "extends"
+                | "import"
+                | "export"
+                | "from"
+                | "as"
+                | "async"
+                | "await"
+                | "yield"
+                | "typeof"
+                | "instanceof"
+                | "in"
+                | "of"
+                | "void"
+                | "delete"
+                | "interface"
+                | "type"
+                | "enum"
+                | "implements"
+                | "public"
+                | "private"
+                | "protected"
+                | "readonly"
+                | "abstract"
+                | "namespace"
         ),
         LanguageId::C | LanguageId::Cpp => matches!(
             word,
-            "if" | "else" | "for" | "while" | "do" | "switch" | "case" | "default" | "break"
-                | "continue" | "return" | "goto" | "struct" | "union" | "enum" | "typedef"
-                | "sizeof" | "static" | "extern" | "const" | "volatile" | "inline" | "class"
-                | "public" | "private" | "protected" | "virtual" | "override" | "template"
-                | "typename" | "namespace" | "using" | "new" | "delete" | "try" | "catch" | "throw"
-                | "auto" | "constexpr" | "noexcept" | "this"
+            "if" | "else"
+                | "for"
+                | "while"
+                | "do"
+                | "switch"
+                | "case"
+                | "default"
+                | "break"
+                | "continue"
+                | "return"
+                | "goto"
+                | "struct"
+                | "union"
+                | "enum"
+                | "typedef"
+                | "sizeof"
+                | "static"
+                | "extern"
+                | "const"
+                | "volatile"
+                | "inline"
+                | "class"
+                | "public"
+                | "private"
+                | "protected"
+                | "virtual"
+                | "override"
+                | "template"
+                | "typename"
+                | "namespace"
+                | "using"
+                | "new"
+                | "delete"
+                | "try"
+                | "catch"
+                | "throw"
+                | "auto"
+                | "constexpr"
+                | "noexcept"
+                | "this"
         ),
         LanguageId::Go => matches!(
             word,
-            "package" | "import" | "func" | "return" | "var" | "const" | "type" | "struct"
-                | "interface" | "map" | "chan" | "if" | "else" | "for" | "range" | "switch"
-                | "case" | "default" | "break" | "continue" | "go" | "defer" | "select" | "fallthrough"
+            "package"
+                | "import"
+                | "func"
+                | "return"
+                | "var"
+                | "const"
+                | "type"
+                | "struct"
+                | "interface"
+                | "map"
+                | "chan"
+                | "if"
+                | "else"
+                | "for"
+                | "range"
+                | "switch"
+                | "case"
+                | "default"
+                | "break"
+                | "continue"
+                | "go"
+                | "defer"
+                | "select"
+                | "fallthrough"
         ),
         LanguageId::Java => matches!(
             word,
-            "package" | "import" | "public" | "private" | "protected" | "class" | "interface"
-                | "enum" | "extends" | "implements" | "static" | "final" | "abstract" | "void"
-                | "if" | "else" | "for" | "while" | "do" | "switch" | "case" | "default" | "break"
-                | "continue" | "return" | "new" | "this" | "super" | "try" | "catch" | "finally"
-                | "throw" | "throws" | "record" | "var"
+            "package"
+                | "import"
+                | "public"
+                | "private"
+                | "protected"
+                | "class"
+                | "interface"
+                | "enum"
+                | "extends"
+                | "implements"
+                | "static"
+                | "final"
+                | "abstract"
+                | "void"
+                | "if"
+                | "else"
+                | "for"
+                | "while"
+                | "do"
+                | "switch"
+                | "case"
+                | "default"
+                | "break"
+                | "continue"
+                | "return"
+                | "new"
+                | "this"
+                | "super"
+                | "try"
+                | "catch"
+                | "finally"
+                | "throw"
+                | "throws"
+                | "record"
+                | "var"
         ),
         LanguageId::Lua => matches!(
             word,
-            "local" | "function" | "end" | "if" | "then" | "elseif" | "else" | "for" | "in"
-                | "while" | "do" | "repeat" | "until" | "return" | "break" | "and" | "or" | "not"
+            "local"
+                | "function"
+                | "end"
+                | "if"
+                | "then"
+                | "elseif"
+                | "else"
+                | "for"
+                | "in"
+                | "while"
+                | "do"
+                | "repeat"
+                | "until"
+                | "return"
+                | "break"
+                | "and"
+                | "or"
+                | "not"
         ),
         LanguageId::Shell => matches!(
             word,
-            "if" | "then" | "else" | "elif" | "fi" | "for" | "in" | "do" | "done" | "while"
-                | "until" | "case" | "esac" | "function" | "local" | "export" | "return" | "exit"
-                | "set" | "unset" | "shift" | "trap" | "source" | "exec"
+            "if" | "then"
+                | "else"
+                | "elif"
+                | "fi"
+                | "for"
+                | "in"
+                | "do"
+                | "done"
+                | "while"
+                | "until"
+                | "case"
+                | "esac"
+                | "function"
+                | "local"
+                | "export"
+                | "return"
+                | "exit"
+                | "set"
+                | "unset"
+                | "shift"
+                | "trap"
+                | "source"
+                | "exec"
         ),
         LanguageId::Sql => {
             let up = word.to_ascii_uppercase();
             matches!(
                 up.as_str(),
-                "SELECT" | "FROM" | "WHERE" | "INSERT" | "INTO" | "VALUES" | "UPDATE" | "SET"
-                    | "DELETE" | "CREATE" | "TABLE" | "DROP" | "ALTER" | "JOIN" | "LEFT" | "RIGHT"
-                    | "INNER" | "ON" | "GROUP" | "BY" | "ORDER" | "LIMIT" | "AND" | "OR" | "NOT"
-                    | "AS" | "DISTINCT" | "HAVING" | "UNION" | "INDEX" | "PRIMARY" | "KEY"
+                "SELECT"
+                    | "FROM"
+                    | "WHERE"
+                    | "INSERT"
+                    | "INTO"
+                    | "VALUES"
+                    | "UPDATE"
+                    | "SET"
+                    | "DELETE"
+                    | "CREATE"
+                    | "TABLE"
+                    | "DROP"
+                    | "ALTER"
+                    | "JOIN"
+                    | "LEFT"
+                    | "RIGHT"
+                    | "INNER"
+                    | "ON"
+                    | "GROUP"
+                    | "BY"
+                    | "ORDER"
+                    | "LIMIT"
+                    | "AND"
+                    | "OR"
+                    | "NOT"
+                    | "AS"
+                    | "DISTINCT"
+                    | "HAVING"
+                    | "UNION"
+                    | "INDEX"
+                    | "PRIMARY"
+                    | "KEY"
             )
         }
         LanguageId::Css => matches!(word, "important" | "from" | "to" | "media" | "keyframes"),
@@ -438,19 +678,63 @@ fn is_builtin_type(word: &str, lang: LanguageId) -> bool {
         ),
         LanguageId::TypeScript | LanguageId::JavaScript => matches!(
             word,
-            "string" | "number" | "boolean" | "any" | "unknown" | "never" | "object" | "bigint"
-                | "symbol" | "Promise" | "Array" | "Record" | "Map" | "Set"
+            "string"
+                | "number"
+                | "boolean"
+                | "any"
+                | "unknown"
+                | "never"
+                | "object"
+                | "bigint"
+                | "symbol"
+                | "Promise"
+                | "Array"
+                | "Record"
+                | "Map"
+                | "Set"
         ),
         LanguageId::C | LanguageId::Cpp => matches!(
             word,
-            "void" | "bool" | "char" | "short" | "int" | "long" | "float" | "double" | "signed"
-                | "unsigned" | "size_t" | "uint8_t" | "uint16_t" | "uint32_t" | "uint64_t"
-                | "int8_t" | "int16_t" | "int32_t" | "int64_t" | "std"
+            "void"
+                | "bool"
+                | "char"
+                | "short"
+                | "int"
+                | "long"
+                | "float"
+                | "double"
+                | "signed"
+                | "unsigned"
+                | "size_t"
+                | "uint8_t"
+                | "uint16_t"
+                | "uint32_t"
+                | "uint64_t"
+                | "int8_t"
+                | "int16_t"
+                | "int32_t"
+                | "int64_t"
+                | "std"
         ),
         LanguageId::Go => matches!(
             word,
-            "bool" | "byte" | "rune" | "string" | "int" | "int8" | "int16" | "int32" | "int64"
-                | "uint" | "uint8" | "uint16" | "uint32" | "uint64" | "float32" | "float64" | "error"
+            "bool"
+                | "byte"
+                | "rune"
+                | "string"
+                | "int"
+                | "int8"
+                | "int16"
+                | "int32"
+                | "int64"
+                | "uint"
+                | "uint8"
+                | "uint16"
+                | "uint32"
+                | "uint64"
+                | "float32"
+                | "float64"
+                | "error"
         ),
         LanguageId::Java => matches!(
             word,

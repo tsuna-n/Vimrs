@@ -159,7 +159,10 @@ pub fn paint_spotlight_cmdline(
         let bar_h = (size * 2.25).max(36.0);
         let bar_rect = snap_rect_to_pixels(
             egui::Rect::from_center_size(
-                egui::Pos2::new(canvas_rect.center().x, canvas_rect.min.y + 18.0 + bar_h * 0.5),
+                egui::Pos2::new(
+                    canvas_rect.center().x,
+                    canvas_rect.min.y + 18.0 + bar_h * 0.5,
+                ),
                 egui::Vec2::new(bar_w, bar_h),
             ),
             ppp,
@@ -283,7 +286,10 @@ pub fn paint_spotlight_cmdline(
             let pill_h = (msg_galley.size().y + 12.0).max(26.0);
             let pill_rect = snap_rect_to_pixels(
                 egui::Rect::from_center_size(
-                    egui::Pos2::new(canvas_rect.center().x, canvas_rect.max.y - 14.0 - pill_h * 0.5),
+                    egui::Pos2::new(
+                        canvas_rect.center().x,
+                        canvas_rect.max.y - 14.0 - pill_h * 0.5,
+                    ),
                     egui::Vec2::new(pill_w, pill_h),
                 ),
                 ppp,
@@ -306,7 +312,8 @@ pub fn paint_spotlight_cmdline(
                 egui::Stroke::new(1.0 / ppp, stroke_col),
                 egui::StrokeKind::Inside,
             );
-            let pill_painter = painter.with_clip_rect(pill_rect.shrink2(egui::Vec2::new(10.0, 0.0)));
+            let pill_painter =
+                painter.with_clip_rect(pill_rect.shrink2(egui::Vec2::new(10.0, 0.0)));
             pill_painter.galley(
                 egui::Pos2::new(
                     pill_rect.min.x + 12.0,
@@ -400,7 +407,8 @@ mod tests {
             paint_cmdline(&painter, rect, &inactive_cmd, &info_status, &theme, 14.0);
 
             // Spotlight floating command bar & toast pills.
-            let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1280.0, 720.0));
+            let canvas =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1280.0, 720.0));
             let spot_cur = paint_spotlight_cmdline(
                 &painter,
                 canvas,
