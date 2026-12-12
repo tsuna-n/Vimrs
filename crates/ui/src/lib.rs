@@ -14,6 +14,7 @@ pub mod app;
 pub mod autocomplete;
 pub mod clipboard;
 pub mod cmdline;
+pub mod code_assist;
 pub mod copilot;
 pub mod extensions;
 pub mod grid;
