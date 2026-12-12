@@ -7,7 +7,10 @@ use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use vimrs::config::{EditorConfig, Theme};
 
 use crate::grid::snap_rect_to_pixels;
-use crate::icons::{paint_close_icon, paint_refresh_icon, paint_skill_icon, paint_sparkle_icon};
+use crate::icons::{
+    paint_ai_team_icon, paint_close_icon, paint_refresh_icon, paint_shield_icon, paint_skill_icon,
+    paint_sparkle_icon,
+};
 use crate::ui_theme::{with_alpha, AiPalette};
 
 /// Active tab inside the 2-tab Settings sheet header (`Editor` · `AI & Assist`).
@@ -18,6 +21,18 @@ pub enum SettingsTab {
     Editor,
     /// Inline ghost text, Copilot LSP, local CLI Code Assist provider, AI Team, and skills.
     AiAssist,
+}
+
+impl SettingsTab {
+    /// Toggles between [`SettingsTab::Editor`] and [`SettingsTab::AiAssist`] (used by keyboard
+    /// tab navigation inside the Settings sheet).
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Editor => Self::AiAssist,
+            Self::AiAssist => Self::Editor,
+        }
+    }
 }
 
 /// Snapshot of AI & Code Assist preferences displayed in the `AI & Assist` Settings tab.
@@ -54,11 +69,15 @@ impl Default for AiSettingsState {
 }
 
 impl AiSettingsState {
-    /// Builds a default [`AiSettingsState`] synchronized with `editor_cfg.copilot_enabled`.
+    /// Builds an [`AiSettingsState`] synchronized with persisted [`EditorConfig`] AI fields.
     #[must_use]
     pub fn from_editor_config(editor_cfg: &EditorConfig) -> Self {
         Self {
+            inline_ghost_text: editor_cfg.ai_inline_ghost_text,
             copilot_lsp: editor_cfg.copilot_enabled,
+            local_cli_provider: editor_cfg.ai_local_cli_provider.clone(),
+            selection_quick_chip: editor_cfg.ai_selection_quick_chip,
+            ai_team_auto_connect: editor_cfg.ai_team_auto_connect,
             ..Self::default()
         }
     }
@@ -134,6 +153,36 @@ pub enum AiSettingsAction {
     ReloadLocalSkills,
     /// Close Settings and launch the `Ctrl+K` AI Code Assist palette.
     OpenCodeAssist,
+    /// Close Settings and open the AI Team panel.
+    OpenAiTeam,
+    /// Close Settings and open the AI Team Accounts & Safe Mode sheet.
+    OpenAccountsSafety,
+}
+
+/// Visual inputs and pointer state passed to [`paint_settings_panel_tabbed`].
+#[derive(Clone, Copy, Debug)]
+pub struct SettingsView<'a> {
+    /// Active editor configuration snapshot.
+    pub editor_cfg: &'a EditorConfig,
+    /// Active Vimrs color theme.
+    pub theme: &'a Theme,
+    /// Currently selected tab (`Editor` or `AI & Assist`).
+    pub active_tab: SettingsTab,
+    /// Snapshot of AI & Code Assist settings rendered in the `AI & Assist` tab.
+    pub ai_state: &'a AiSettingsState,
+    /// Current pointer hover position, if inside the window.
+    pub hover_pos: Option<Pos2>,
+    /// Primary (left) click position on this frame, if pressed.
+    pub primary_click: Option<Pos2>,
+}
+
+struct SheetPaintCtx<'a> {
+    painter: &'a egui::Painter,
+    card_rect: Rect,
+    palette: &'a AiPalette,
+    ppp: f32,
+    hover_pos: Option<Pos2>,
+    primary_click: Option<Pos2>,
 }
 
 /// Paints the centered macOS Settings sheet synchronized with Neovim `:set` options
@@ -148,33 +197,32 @@ pub fn paint_settings_panel(
     primary_click: Option<Pos2>,
 ) -> (SettingsAction, bool) {
     let ai_state = AiSettingsState::from_editor_config(editor_cfg);
-    let (action, _ai_action, hovering) = paint_settings_panel_tabbed(
-        painter,
-        viewport_rect,
+    let view = SettingsView {
         editor_cfg,
         theme,
-        SettingsTab::Editor,
-        &ai_state,
+        active_tab: SettingsTab::Editor,
+        ai_state: &ai_state,
         hover_pos,
         primary_click,
-    );
+    };
+    let (action, _ai_action, hovering) = paint_settings_panel_tabbed(painter, viewport_rect, &view);
     (action, hovering)
 }
 
 /// Paints the centered 2-tab (`Editor` · `AI & Assist`) macOS Settings sheet inside the
 /// `540×640` card, returning `(editor_action, ai_action, hovering_clickable)`.
 #[must_use]
-#[allow(clippy::too_many_arguments)]
 pub fn paint_settings_panel_tabbed(
     painter: &egui::Painter,
     viewport_rect: Rect,
-    editor_cfg: &EditorConfig,
-    theme: &Theme,
-    active_tab: SettingsTab,
-    ai_state: &AiSettingsState,
-    hover_pos: Option<Pos2>,
-    primary_click: Option<Pos2>,
+    view: &SettingsView<'_>,
 ) -> (SettingsAction, Option<AiSettingsAction>, bool) {
+    let editor_cfg = view.editor_cfg;
+    let theme = view.theme;
+    let active_tab = view.active_tab;
+    let ai_state = view.ai_state;
+    let hover_pos = view.hover_pos;
+    let primary_click = view.primary_click;
     let palette = AiPalette::from_theme(theme);
     let ppp = painter.pixels_per_point().max(1.0);
     let is_light = theme.is_light();
@@ -338,34 +386,31 @@ pub fn paint_settings_panel_tabbed(
         Stroke::new(1.0 / ppp, border),
     );
 
-    // 2. Tab body.
+    // 2. Tab body (strictly clipped above footer so short viewports never bleed over buttons).
+    let footer_top = card_rect.max.y - 50.0;
+    let body_clip = Rect::from_min_max(
+        Pos2::new(card_rect.min.x, card_rect.min.y + 45.0),
+        Pos2::new(card_rect.max.x, (footer_top - 2.0).max(card_rect.min.y + 45.0)),
+    );
+    let body_painter = painter.with_clip_rect(body_clip);
+    let body_ctx = SheetPaintCtx {
+        painter: &body_painter,
+        card_rect,
+        palette: &palette,
+        ppp,
+        hover_pos: hover_pos.filter(|p| body_clip.contains(*p)),
+        primary_click: primary_click.filter(|p| body_clip.contains(*p)),
+    };
     match active_tab {
         SettingsTab::Editor => {
-            let (ed_act, ed_hov) = paint_editor_tab_body(
-                painter,
-                card_rect,
-                editor_cfg,
-                theme,
-                &palette,
-                ppp,
-                hover_pos,
-                primary_click,
-            );
+            let (ed_act, ed_hov) = paint_editor_tab_body(&body_ctx, editor_cfg, theme);
             if ed_act != SettingsAction::None {
                 action = ed_act;
             }
             hovering_clickable |= ed_hov;
         }
         SettingsTab::AiAssist => {
-            let (tab_ai_act, tab_hov) = paint_ai_assist_tab_body(
-                painter,
-                card_rect,
-                ai_state,
-                &palette,
-                ppp,
-                hover_pos,
-                primary_click,
-            );
+            let (tab_ai_act, tab_hov) = paint_ai_assist_tab_body(&body_ctx, ai_state);
             if tab_ai_act.is_some() {
                 ai_action = tab_ai_act;
             }
@@ -374,7 +419,6 @@ pub fn paint_settings_panel_tabbed(
     }
 
     // 3. Bottom config.toml action bar (shared across both tabs).
-    let footer_top = card_rect.max.y - 50.0;
     painter.hline(
         (card_rect.min.x + 16.0)..=(card_rect.max.x - 16.0),
         footer_top,
@@ -442,17 +486,17 @@ pub fn paint_settings_panel_tabbed(
     (action, ai_action, hovering_clickable)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paint_editor_tab_body(
-    painter: &egui::Painter,
-    card_rect: Rect,
+    sctx: &SheetPaintCtx<'_>,
     editor_cfg: &EditorConfig,
     theme: &Theme,
-    palette: &AiPalette,
-    ppp: f32,
-    hover_pos: Option<Pos2>,
-    primary_click: Option<Pos2>,
 ) -> (SettingsAction, bool) {
+    let painter = sctx.painter;
+    let card_rect = sctx.card_rect;
+    let palette = sctx.palette;
+    let ppp = sctx.ppp;
+    let hover_pos = sctx.hover_pos;
+    let primary_click = sctx.primary_click;
     let mut action = SettingsAction::None;
     let mut hovering_clickable = false;
 
@@ -463,7 +507,6 @@ fn paint_editor_tab_body(
     let fg = palette.text_primary;
     let muted = palette.text_muted;
     let accent = palette.accent;
-    let is_light = palette.is_light;
 
     // 1. Theme preset row + link to VS Code Extensions.
     let mut y = card_rect.min.y + 56.0;
@@ -669,7 +712,7 @@ fn paint_editor_tab_body(
             muted,
         );
 
-        let sw_hov = paint_pill_switch(painter, row_rect.max.x - 30.0, cy, enabled, is_light, accent, ppp, hover_pos);
+        let sw_hov = paint_pill_switch(sctx, Pos2::new(row_rect.max.x - 30.0, cy), enabled);
         if sw_hov {
             hovering_clickable = true;
         }
@@ -775,16 +818,16 @@ fn paint_editor_tab_body(
     (action, hovering_clickable)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paint_ai_assist_tab_body(
-    painter: &egui::Painter,
-    card_rect: Rect,
+    sctx: &SheetPaintCtx<'_>,
     ai_state: &AiSettingsState,
-    palette: &AiPalette,
-    ppp: f32,
-    hover_pos: Option<Pos2>,
-    primary_click: Option<Pos2>,
 ) -> (Option<AiSettingsAction>, bool) {
+    let painter = sctx.painter;
+    let card_rect = sctx.card_rect;
+    let palette = sctx.palette;
+    let ppp = sctx.ppp;
+    let hover_pos = sctx.hover_pos;
+    let primary_click = sctx.primary_click;
     let mut ai_action: Option<AiSettingsAction> = None;
     let mut hovering_clickable = false;
 
@@ -794,7 +837,6 @@ fn paint_ai_assist_tab_body(
     let fg = palette.text_primary;
     let muted = palette.text_muted;
     let accent = palette.accent;
-    let is_light = palette.is_light;
     let content_x = card_rect.min.x + 20.0;
     let content_w = card_rect.width() - 40.0;
 
@@ -868,16 +910,7 @@ fn paint_ai_assist_tab_body(
             muted,
         );
 
-        let sw_hov = paint_pill_switch(
-            painter,
-            row_rect.max.x - 30.0,
-            row_rect.center().y,
-            enabled,
-            is_light,
-            accent,
-            ppp,
-            hover_pos,
-        );
+        let sw_hov = paint_pill_switch(sctx, Pos2::new(row_rect.max.x - 30.0, row_rect.center().y), enabled);
         if sw_hov {
             hovering_clickable = true;
         }
@@ -1035,14 +1068,9 @@ fn paint_ai_assist_tab_body(
         muted,
     );
     let sw_hov = paint_pill_switch(
-        painter,
-        auto_row.max.x - 30.0,
-        auto_row.center().y,
+        sctx,
+        Pos2::new(auto_row.max.x - 30.0, auto_row.center().y),
         ai_state.ai_team_auto_connect,
-        is_light,
-        accent,
-        ppp,
-        hover_pos,
     );
     if sw_hov {
         hovering_clickable = true;
@@ -1057,38 +1085,44 @@ fn paint_ai_assist_tab_body(
         Stroke::new(1.0 / ppp, border.linear_multiply(0.6)),
     );
 
-    // Row 2: Local Skills status + Reload button.
+    // Row 2: Local Skills status + Reload button (text clipped cleanly before Reload button).
     let skill_row = Rect::from_min_size(
         Pos2::new(team_card.min.x, team_card.min.y + 40.0),
         Vec2::new(content_w, 46.0),
+    );
+    let reload_w = 116.0_f32.min((content_w * 0.34).max(96.0));
+    let reload_skills_rect = snap_rect_to_pixels(
+        Rect::from_center_size(
+            Pos2::new(skill_row.max.x - reload_w * 0.5 - 12.0, skill_row.center().y),
+            Vec2::new(reload_w, 26.0),
+        ),
+        ppp,
     );
     let skill_icon_rect = Rect::from_center_size(
         Pos2::new(skill_row.min.x + 20.0, skill_row.center().y),
         Vec2::splat(16.0),
     );
     paint_skill_icon(painter, skill_icon_rect, accent);
-    painter.text(
+    let skill_text_clip = Rect::from_min_max(
+        Pos2::new(skill_row.min.x + 34.0, skill_row.min.y),
+        Pos2::new((reload_skills_rect.min.x - 8.0).max(skill_row.min.x + 40.0), skill_row.max.y),
+    );
+    let skill_text_painter = painter.with_clip_rect(skill_text_clip);
+    skill_text_painter.text(
         Pos2::new(skill_row.min.x + 36.0, skill_row.min.y + 15.0),
         egui::Align2::LEFT_CENTER,
         format!("Local Skills  ({} loaded)", ai_state.loaded_skills_count),
         FontId::proportional(12.5),
         fg,
     );
-    painter.text(
-        Pos2::new(skill_row.min.x + 36.0, skill_row.min.y + 30.0),
+    skill_text_painter.text(
+        Pos2::new(skill_row.min.x + 36.0, skill_row.min.y + 31.0),
         egui::Align2::LEFT_CENTER,
         "From ~/.agents/skills, ~/.gemini & workspace",
         FontId::proportional(10.5),
         muted,
     );
 
-    let reload_skills_rect = snap_rect_to_pixels(
-        Rect::from_center_size(
-            Pos2::new(skill_row.max.x - 74.0, skill_row.center().y),
-            Vec2::new(124.0, 26.0),
-        ),
-        ppp,
-    );
     let reload_hov = hover_pos.is_some_and(|p| reload_skills_rect.contains(p));
     painter.rect_filled(
         reload_skills_rect,
@@ -1124,20 +1158,20 @@ fn paint_ai_assist_tab_body(
         ai_action = Some(AiSettingsAction::ReloadLocalSkills);
     }
 
-    y = team_card.max.y + 16.0;
+    y = team_card.max.y + 14.0;
 
-    // 4. Compact AI Shortcuts & Quick Launch card.
+    // 4. Compact AI Shortcuts card (responsive 2-column spacing, never collides with buttons).
     painter.text(
         Pos2::new(content_x, y + 4.0),
         egui::Align2::LEFT_CENTER,
-        "AI KEYBOARD SHORTCUTS",
+        "AI KEYBOARD SHORTCUTS & QUICK LAUNCH",
         FontId::proportional(10.5),
         muted,
     );
     y += 18.0;
 
     let shortcut_card = snap_rect_to_pixels(
-        Rect::from_min_size(Pos2::new(content_x, y), Vec2::new(content_w, 72.0)),
+        Rect::from_min_size(Pos2::new(content_x, y), Vec2::new(content_w, 62.0)),
         ppp,
     );
     painter.rect_filled(shortcut_card, CornerRadius::same(8), sub_bg);
@@ -1154,20 +1188,27 @@ fn paint_ai_assist_tab_body(
         ("Ctrl+Shift+L", "Send Selection"),
         ("Tab / Alt+→", "Accept Ghost"),
     ];
+    let col_w = ((content_w - 24.0) * 0.5).max(110.0);
+    let key_col_w = (col_w * 0.44).clamp(72.0, 96.0);
     for (idx, (keys, label)) in pairs.into_iter().enumerate() {
         let col = (idx % 2) as f32;
         let row = (idx / 2) as f32;
-        let sx = shortcut_card.min.x + 12.0 + col * 188.0;
-        let sy = shortcut_card.min.y + 20.0 + row * 28.0;
-        painter.text(
+        let sx = shortcut_card.min.x + 12.0 + col * col_w;
+        let sy = shortcut_card.min.y + 18.0 + row * 25.0;
+        let cell_clip = Rect::from_min_max(
+            Pos2::new(sx, sy - 11.0),
+            Pos2::new((sx + col_w - 6.0).min(shortcut_card.max.x - 8.0), sy + 11.0),
+        );
+        let cell_painter = painter.with_clip_rect(cell_clip);
+        cell_painter.text(
             Pos2::new(sx, sy),
             egui::Align2::LEFT_CENTER,
             keys,
             FontId::monospace(10.5),
             accent,
         );
-        painter.text(
-            Pos2::new(sx + 88.0, sy),
+        cell_painter.text(
+            Pos2::new(sx + key_col_w, sy),
             egui::Align2::LEFT_CENTER,
             label,
             FontId::proportional(11.0),
@@ -1175,66 +1216,99 @@ fn paint_ai_assist_tab_body(
         );
     }
 
-    let launch_rect = snap_rect_to_pixels(
-        Rect::from_center_size(
-            Pos2::new(shortcut_card.max.x - 62.0, shortcut_card.center().y),
-            Vec2::new(102.0, 28.0),
+    // 5. Quick Launch row: Open AI Team, Accounts & Safe Mode, Code Assist (Ctrl+K).
+    let quick_y = shortcut_card.max.y + 10.0;
+    let quick_gap = 8.0;
+    let quick_w = ((content_w - quick_gap * 2.0) / 3.0).max(80.0);
+    let quick_h = 30.0;
+    type QuickIconFn = fn(&egui::Painter, Rect, Color32);
+    let quick_buttons: [(&str, QuickIconFn, bool, AiSettingsAction); 3] = [
+        ("Open AI Team", paint_ai_team_icon, false, AiSettingsAction::OpenAiTeam),
+        (
+            "Safe Mode",
+            paint_shield_icon,
+            false,
+            AiSettingsAction::OpenAccountsSafety,
         ),
-        ppp,
-    );
-    let launch_hov = hover_pos.is_some_and(|p| launch_rect.contains(p));
-    painter.rect_filled(
-        launch_rect,
-        CornerRadius::same(7),
-        with_alpha(accent, if launch_hov { 0x38 } else { 0x22 }),
-    );
-    painter.text(
-        launch_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "Try Ctrl+K",
-        FontId::proportional(11.5),
-        accent,
-    );
-    if launch_hov {
-        hovering_clickable = true;
-    }
-    if primary_click.is_some_and(|p| launch_rect.contains(p)) {
-        ai_action = Some(AiSettingsAction::OpenCodeAssist);
+        (
+            "Try Ctrl+K",
+            paint_sparkle_icon,
+            true,
+            AiSettingsAction::OpenCodeAssist,
+        ),
+    ];
+
+    for (idx, (label, icon_fn, accent_style, act)) in quick_buttons.into_iter().enumerate() {
+        let bx = content_x + idx as f32 * (quick_w + quick_gap);
+        let btn_rect = snap_rect_to_pixels(
+            Rect::from_min_size(Pos2::new(bx, quick_y), Vec2::new(quick_w, quick_h)),
+            ppp,
+        );
+        let hov = hover_pos.is_some_and(|p| btn_rect.contains(p));
+        let fill = if accent_style {
+            with_alpha(accent, if hov { 0x38 } else { 0x22 })
+        } else if hov {
+            hover_bg
+        } else {
+            palette.pill_bg
+        };
+        let label_col = if accent_style { accent } else { fg };
+        painter.rect_filled(btn_rect, CornerRadius::same(7), fill);
+        painter.rect_stroke(
+            btn_rect,
+            CornerRadius::same(7),
+            Stroke::new(
+                1.0 / ppp,
+                if accent_style {
+                    with_alpha(accent, 0x60)
+                } else {
+                    border
+                },
+            ),
+            StrokeKind::Inside,
+        );
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(btn_rect.min.x + 16.0, btn_rect.center().y),
+            Vec2::splat(13.0),
+        );
+        icon_fn(painter, icon_rect, label_col);
+        painter.text(
+            Pos2::new(btn_rect.center().x + 7.0, btn_rect.center().y),
+            egui::Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(11.5),
+            label_col,
+        );
+        if hov {
+            hovering_clickable = true;
+        }
+        if primary_click.is_some_and(|p| btn_rect.contains(p)) {
+            ai_action = Some(act);
+        }
     }
 
     (ai_action, hovering_clickable)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_pill_switch(
-    painter: &egui::Painter,
-    center_x: f32,
-    center_y: f32,
-    enabled: bool,
-    is_light: bool,
-    accent: Color32,
-    ppp: f32,
-    hover_pos: Option<Pos2>,
-) -> bool {
+fn paint_pill_switch(sctx: &SheetPaintCtx<'_>, center: Pos2, enabled: bool) -> bool {
     let sw_rect = snap_rect_to_pixels(
-        Rect::from_center_size(Pos2::new(center_x, center_y), Vec2::new(34.0, 18.0)),
-        ppp,
+        Rect::from_center_size(center, Vec2::new(34.0, 18.0)),
+        sctx.ppp,
     );
-    let sw_hovered = hover_pos.is_some_and(|p| sw_rect.expand(4.0).contains(p));
+    let sw_hovered = sctx.hover_pos.is_some_and(|p| sw_rect.expand(4.0).contains(p));
     let sw_bg = if enabled {
-        accent
-    } else if is_light {
-        Color32::from_rgb(0xD1, 0xD1, 0xD6)
+        sctx.palette.accent
     } else {
-        Color32::from_rgb(0x46, 0x48, 0x52)
+        sctx.palette.border_strong
     };
-    painter.rect_filled(sw_rect, CornerRadius::same(9), sw_bg);
+    sctx.painter.rect_filled(sw_rect, CornerRadius::same(9), sw_bg);
     let knob_x = if enabled {
         sw_rect.max.x - 9.0
     } else {
         sw_rect.min.x + 9.0
     };
-    painter.circle_filled(Pos2::new(knob_x, center_y), 6.8, Color32::WHITE);
+    sctx.painter
+        .circle_filled(Pos2::new(knob_x, center.y), 6.8, Color32::WHITE);
     sw_hovered
 }
 
@@ -1278,73 +1352,99 @@ mod tests {
             let ai_tab_click = Pos2::new(640.0 + 45.0, card_min.y + 23.0);
             let out_editor = ctx.run(egui::RawInput::default(), |ctx| {
                 let painter = ctx.layer_painter(egui::LayerId::background());
-                let (_, ai_act, _) = paint_settings_panel_tabbed(
-                    &painter,
-                    vp,
-                    &cfg,
-                    &theme,
-                    SettingsTab::Editor,
-                    &ai_state,
-                    Some(ai_tab_click),
-                    Some(ai_tab_click),
-                );
+                let view = SettingsView {
+                    editor_cfg: &cfg,
+                    theme: &theme,
+                    active_tab: SettingsTab::Editor,
+                    ai_state: &ai_state,
+                    hover_pos: Some(ai_tab_click),
+                    primary_click: Some(ai_tab_click),
+                };
+                let (_, ai_act, _) = paint_settings_panel_tabbed(&painter, vp, &view);
                 switched_to_ai = ai_act;
             });
             assert!(!out_editor.shapes.is_empty());
-            assert_eq!(switched_to_ai, Some(AiSettingsAction::SelectTab(SettingsTab::AiAssist)));
+            assert_eq!(
+                switched_to_ai,
+                Some(AiSettingsAction::SelectTab(SettingsTab::AiAssist))
+            );
 
-            // 2. Rendering AI & Assist tab and clicking Reload Skills + Provider pill + Toggle.
+            // 2. Rendering AI & Assist tab and clicking Reload Skills + Provider + Toggle + Quick Launch.
             let mut reload_act = None;
             let mut ghost_act = None;
             let mut provider_act = None;
+            let mut open_team_act = None;
+            let mut safe_mode_act = None;
+            let mut assist_act = None;
             let out_ai = ctx.run(egui::RawInput::default(), |ctx| {
                 let painter = ctx.layer_painter(egui::LayerId::background());
-                // Toggle Inline Ghost Text (first row in group1 at y = card_min.y + 76..114)
-                let (_, a1, _) = paint_settings_panel_tabbed(
-                    &painter,
-                    vp,
-                    &cfg,
-                    &theme,
-                    SettingsTab::AiAssist,
-                    &ai_state,
-                    None,
-                    Some(Pos2::new(card_min.x + 120.0, card_min.y + 94.0)),
-                );
-                ghost_act = a1;
-
-                // Select local CLI provider "agy" (2nd pill in prov_card at y = card_min.y + 236)
-                let (_, a2, _) = paint_settings_panel_tabbed(
-                    &painter,
-                    vp,
-                    &cfg,
-                    &theme,
-                    SettingsTab::AiAssist,
-                    &ai_state,
-                    None,
-                    Some(Pos2::new(card_min.x + 165.0, card_min.y + 245.0)),
-                );
-                provider_act = a2;
-
-                // Click Reload Skills button (right side of skill_row in team_card)
-                let (_, a3, _) = paint_settings_panel_tabbed(
-                    &painter,
-                    vp,
-                    &cfg,
-                    &theme,
-                    SettingsTab::AiAssist,
-                    &ai_state,
-                    None,
-                    Some(Pos2::new(card_min.x + 540.0 - 94.0, card_min.y + 390.0)),
-                );
-                reload_act = a3;
+                let click_ai = |pos: Pos2| {
+                    let view = SettingsView {
+                        editor_cfg: &cfg,
+                        theme: &theme,
+                        active_tab: SettingsTab::AiAssist,
+                        ai_state: &ai_state,
+                        hover_pos: Some(pos),
+                        primary_click: Some(pos),
+                    };
+                    paint_settings_panel_tabbed(&painter, vp, &view).1
+                };
+                ghost_act = click_ai(Pos2::new(card_min.x + 120.0, card_min.y + 94.0));
+                provider_act = click_ai(Pos2::new(card_min.x + 165.0, card_min.y + 245.0));
+                reload_act = click_ai(Pos2::new(card_min.x + 540.0 - 90.0, card_min.y + 390.0));
+                open_team_act = click_ai(Pos2::new(card_min.x + 80.0, card_min.y + 530.0));
+                safe_mode_act = click_ai(Pos2::new(card_min.x + 270.0, card_min.y + 530.0));
+                assist_act = click_ai(Pos2::new(card_min.x + 455.0, card_min.y + 530.0));
             });
             assert!(!out_ai.shapes.is_empty());
             assert_eq!(ghost_act, Some(AiSettingsAction::ToggleInlineGhostText));
             assert_eq!(
                 provider_act,
-                Some(AiSettingsAction::SelectLocalCliProvider(Some(String::from("agy"))))
+                Some(AiSettingsAction::SelectLocalCliProvider(Some(String::from(
+                    "agy"
+                ))))
             );
             assert_eq!(reload_act, Some(AiSettingsAction::ReloadLocalSkills));
+            assert_eq!(open_team_act, Some(AiSettingsAction::OpenAiTeam));
+            assert_eq!(safe_mode_act, Some(AiSettingsAction::OpenAccountsSafety));
+            assert_eq!(assist_act, Some(AiSettingsAction::OpenCodeAssist));
+
+            // 3. Narrow & short viewport clips body cleanly without panicking.
+            let small_vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 420.0));
+            let small_out = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                let view = SettingsView {
+                    editor_cfg: &cfg,
+                    theme: &theme,
+                    active_tab: SettingsTab::AiAssist,
+                    ai_state: &ai_state,
+                    hover_pos: None,
+                    primary_click: None,
+                };
+                let _ = paint_settings_panel_tabbed(&painter, small_vp, &view);
+            });
+            assert!(!small_out.shapes.is_empty());
         }
+    }
+
+    #[test]
+    fn settings_tab_toggle_and_from_editor_config_preserve_ai_prefs() {
+        assert_eq!(SettingsTab::Editor.toggle(), SettingsTab::AiAssist);
+        assert_eq!(SettingsTab::AiAssist.toggle(), SettingsTab::Editor);
+
+        let cfg = EditorConfig {
+            copilot_enabled: true,
+            ai_inline_ghost_text: false,
+            ai_local_cli_provider: Some(String::from("codex")),
+            ai_selection_quick_chip: false,
+            ai_team_auto_connect: false,
+            ..EditorConfig::default()
+        };
+        let state = AiSettingsState::from_editor_config(&cfg);
+        assert!(!state.inline_ghost_text);
+        assert!(state.copilot_lsp);
+        assert_eq!(state.local_cli_provider.as_deref(), Some("codex"));
+        assert!(!state.selection_quick_chip);
+        assert!(!state.ai_team_auto_connect);
     }
 }

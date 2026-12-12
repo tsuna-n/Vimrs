@@ -38,10 +38,11 @@ use crate::overlay::paint_help_overlay;
 use crate::runcode::run_file_in_kitty;
 use crate::settings::{
     paint_settings_panel_tabbed, AiSettingsAction, AiSettingsState, SettingsAction, SettingsTab,
+    SettingsView,
 };
 use crate::sidebar::{FileSidebar, SidebarAction, SIDEBAR_WIDTH};
 use crate::statusline::{
-    paint_statusline_with_ai, AiAssistStatus, StatusBarAction, StatusBarAiAction,
+    paint_statusline_with_ai, AiAssistStatus, StatusBarAction, StatusBarAiAction, StatusLineView,
 };
 use crate::topbar::{paint_topbar, TabItem, TopBarAction, TopBarInput, TOPBAR_HEIGHT};
 use crate::ui_theme::{apply_egui_theme_visuals, with_alpha, AiPalette};
@@ -1044,9 +1045,20 @@ impl VimrsApp {
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
 
-        let code_assist = CodeAssistController::new(Some(workspace_root.clone()));
-        let ai_team = AiTeamController::new(workspace_root.clone());
+        let mut ai_team = AiTeamController::new(workspace_root.clone());
+        ai_team.set_docked(editor.config().editor.ai_drawer_docked);
+        ai_team.drawer_width_px = editor
+            .config()
+            .editor
+            .ai_drawer_width
+            .clamp(MIN_DRAWER_WIDTH, MAX_DRAWER_WIDTH);
+
+        let mut code_assist = CodeAssistController::with_compliance(
+            Some(workspace_root.clone()),
+            Arc::clone(&ai_team.compliance),
+        );
         let mut ai_settings = AiSettingsState::from_editor_config(&editor.config().editor);
+        code_assist.set_preferred_provider_name(ai_settings.local_cli_provider.as_deref());
         ai_settings.available_providers = code_assist.ready_provider_names();
         ai_settings.loaded_skills_count =
             ai_team.skill_registry().len().max(code_assist.skills_count());
@@ -1248,6 +1260,12 @@ impl VimrsApp {
             self.extensions.on_close();
         }
         self.active_modal = next;
+        if next != ActiveModal::None {
+            self.editor_context_menu = None;
+            self.ai_team.drawer_focused = false;
+            self.ai_team.team_switcher_open = false;
+            self.ai_team.menu_open = false;
+        }
         if next == ActiveModal::Extensions {
             self.extensions.on_open(ctx);
         }
@@ -1312,12 +1330,47 @@ impl VimrsApp {
                 self.editor.open_config_file();
             }
             SettingsAction::ReloadConfig => {
-                let _ = self.editor.reload_config();
-                self.ai_settings.copilot_lsp = self.editor.config().editor.copilot_enabled;
+                if self.editor.reload_config() {
+                    self.apply_ai_prefs_from_editor_config();
+                }
             }
             SettingsAction::SaveConfig => {
+                self.sync_ai_prefs_to_editor_config();
                 let _ = self.editor.save_config();
             }
+        }
+    }
+
+    fn sync_ai_prefs_to_editor_config(&mut self) {
+        let drawer_w = self
+            .ai_team
+            .drawer_width_px
+            .clamp(MIN_DRAWER_WIDTH, MAX_DRAWER_WIDTH);
+        let drawer_docked = self.ai_team.is_docked();
+        let cfg = self.editor.editor_config_mut();
+        cfg.ai_drawer_width = drawer_w;
+        cfg.ai_drawer_docked = drawer_docked;
+        cfg.ai_inline_ghost_text = self.ai_settings.inline_ghost_text;
+        cfg.ai_local_cli_provider = self.ai_settings.local_cli_provider.clone();
+        cfg.ai_selection_quick_chip = self.ai_settings.selection_quick_chip;
+        cfg.ai_team_auto_connect = self.ai_settings.ai_team_auto_connect;
+    }
+
+    fn apply_ai_prefs_from_editor_config(&mut self) {
+        let ed_cfg = self.editor.config().editor.clone();
+        self.ai_team.set_docked(ed_cfg.ai_drawer_docked);
+        self.ai_team.drawer_width_px = ed_cfg
+            .ai_drawer_width
+            .clamp(MIN_DRAWER_WIDTH, MAX_DRAWER_WIDTH);
+        self.ai_settings.inline_ghost_text = ed_cfg.ai_inline_ghost_text;
+        self.ai_settings.copilot_lsp = ed_cfg.copilot_enabled;
+        self.ai_settings.local_cli_provider = ed_cfg.ai_local_cli_provider.clone();
+        self.ai_settings.selection_quick_chip = ed_cfg.ai_selection_quick_chip;
+        self.ai_settings.ai_team_auto_connect = ed_cfg.ai_team_auto_connect;
+        self.code_assist
+            .set_preferred_provider_name(ed_cfg.ai_local_cli_provider.as_deref());
+        if !self.ai_settings.inline_ghost_text {
+            self.clear_all_inline_suggestions();
         }
     }
 
@@ -1351,6 +1404,7 @@ impl VimrsApp {
                 self.code_assist
                     .set_preferred_provider_name(provider_opt.as_deref());
                 self.cancel_local_inline();
+                self.sync_ai_prefs_to_editor_config();
                 match provider_opt {
                     Some(name) => self
                         .editor
@@ -1362,6 +1416,7 @@ impl VimrsApp {
             }
             AiSettingsAction::ToggleSelectionQuickChip => {
                 self.ai_settings.selection_quick_chip = !self.ai_settings.selection_quick_chip;
+                self.sync_ai_prefs_to_editor_config();
                 let state = if self.ai_settings.selection_quick_chip {
                     "On"
                 } else {
@@ -1372,6 +1427,7 @@ impl VimrsApp {
             }
             AiSettingsAction::ToggleAiTeamAutoConnect => {
                 self.ai_settings.ai_team_auto_connect = !self.ai_settings.ai_team_auto_connect;
+                self.sync_ai_prefs_to_editor_config();
                 let state = if self.ai_settings.ai_team_auto_connect {
                     "On"
                 } else {
@@ -1393,6 +1449,18 @@ impl VimrsApp {
                 self.set_modal(ActiveModal::None, ctx);
                 self.open_code_assist(self.last_cursor_anchor, ctx);
             }
+            AiSettingsAction::OpenAiTeam => {
+                self.set_modal(ActiveModal::None, ctx);
+                if !self.ai_team.workspace_open {
+                    self.ai_team.toggle();
+                } else {
+                    self.ai_team.drawer_focused = true;
+                }
+            }
+            AiSettingsAction::OpenAccountsSafety => {
+                self.set_modal(ActiveModal::None, ctx);
+                self.ai_team.overlay = AiTeamOverlay::AccountsSafety;
+            }
         }
     }
 
@@ -1406,6 +1474,7 @@ impl VimrsApp {
 
     fn toggle_inline_assist(&mut self) {
         self.ai_settings.inline_ghost_text = !self.ai_settings.inline_ghost_text;
+        self.sync_ai_prefs_to_editor_config();
         if self.ai_settings.inline_ghost_text {
             self.editor.notify_info("Inline AI Assist: On");
         } else {
@@ -1418,6 +1487,11 @@ impl VimrsApp {
         self.set_modal(ActiveModal::None, ctx);
         self.editor_context_menu = None;
         self.ai_team.menu_open = false;
+        self.ai_team.drawer_focused = false;
+        self.ai_team.team_switcher_open = false;
+        if self.ai_team.is_expanded() {
+            self.ai_team.set_docked(true);
+        }
         self.completions.clear();
         self.clear_all_inline_suggestions();
         self.code_assist.open_from_editor(&self.editor, anchor);
@@ -1651,7 +1725,7 @@ impl VimrsApp {
         self.local_inline_suggestion = None;
         self.local_inline_requested_key = Some(cur_state);
         let code_ctx = build_code_context_from_editor(&self.editor);
-        if self.code_assist.request_inline(code_ctx).is_some() {
+        if self.code_assist.request_inline(code_ctx, Some(ctx)).is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
             true
         } else {
@@ -2316,9 +2390,11 @@ impl VimrsApp {
                             })
                     });
 
-                // Prevent context-menu clicks (or outside-dismiss clicks) from leaking to editor.
+                // Prevent context-menu clicks (or outside-dismiss clicks) from leaking to editor
+                // (context menu is clamped strictly to `pre_editor_splits_rect` so it never slips
+                // behind the docked right AI Team drawer).
                 let clicked_context_menu = self.editor_context_menu.is_some_and(|anchor| {
-                    let menu_rect = editor_context_menu_rect(anchor, panel_rect, ppp);
+                    let menu_rect = editor_context_menu_rect(anchor, pre_editor_splits_rect, ppp);
                     primary_click.is_some_and(|p| menu_rect.contains(p))
                 });
                 let dismissed_context_menu_click =
@@ -2404,13 +2480,53 @@ impl VimrsApp {
                 }
 
                 // 8. Route keyboard & Standard clipboard events with strict priority:
-                //    Code Assist -> Context Menu -> AI Team -> Active Modal -> Editor.
+                //    Code Assist -> Active Modal -> Context Menu -> AI Team -> Editor.
                 let prev_buf_id = self.editor.active_buffer().id();
                 let prev_buf_version = self.editor.active_buffer().version();
 
                 if code_assist_captures_input {
                     // Handled exclusively by `self.code_assist.show(...)` below (`Esc`,
                     // `Ctrl+Enter`, `1`–`6`, prompt `TextEdit`); never leaks into editor or AI Team.
+                } else if self.active_modal != ActiveModal::None {
+                    match self.active_modal {
+                        ActiveModal::Extensions => {
+                            if self.extensions.handle_key_events(&remaining_events, ctx) {
+                                self.set_modal(ActiveModal::None, ctx);
+                            }
+                        }
+                        ActiveModal::Help => {
+                            if key_events.iter().any(|k| k.code == KeyCode::Escape) {
+                                self.set_modal(ActiveModal::None, ctx);
+                            }
+                        }
+                        ActiveModal::Settings => {
+                            for key in &key_events {
+                                match key.code {
+                                    KeyCode::Escape => {
+                                        self.set_modal(ActiveModal::None, ctx);
+                                        break;
+                                    }
+                                    KeyCode::Tab | KeyCode::Left | KeyCode::Right
+                                        if !key.modifiers.ctrl && !key.modifiers.alt =>
+                                    {
+                                        self.settings_tab = self.settings_tab.toggle();
+                                    }
+                                    KeyCode::Char('1')
+                                        if !key.modifiers.ctrl && !key.modifiers.alt =>
+                                    {
+                                        self.settings_tab = SettingsTab::Editor;
+                                    }
+                                    KeyCode::Char('2')
+                                        if !key.modifiers.ctrl && !key.modifiers.alt =>
+                                    {
+                                        self.settings_tab = SettingsTab::AiAssist;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        ActiveModal::None => {}
+                    }
                 } else if self.editor_context_menu.is_some() {
                     if key_events.iter().any(|k| k.code == KeyCode::Escape) {
                         self.editor_context_menu = None;
@@ -2421,16 +2537,7 @@ impl VimrsApp {
                     }
                 } else {
                     match self.active_modal {
-                        ActiveModal::Extensions => {
-                            if self.extensions.handle_key_events(&remaining_events, ctx) {
-                                self.set_modal(ActiveModal::None, ctx);
-                            }
-                        }
-                        ActiveModal::Help | ActiveModal::Settings => {
-                            if key_events.iter().any(|k| k.code == KeyCode::Escape) {
-                                self.set_modal(ActiveModal::None, ctx);
-                            }
-                        }
+                        ActiveModal::Extensions | ActiveModal::Help | ActiveModal::Settings => {}
                         ActiveModal::None => {
                             for clip_ev in standard_clipboard {
                                 match clip_ev {
@@ -2647,6 +2754,11 @@ impl VimrsApp {
                         } else {
                             primary_click
                         },
+                        secondary_click: if overlay_blocks_chrome || edge_resize.is_some() {
+                            None
+                        } else {
+                            secondary_click
+                        },
                         middle_click: if overlay_blocks_chrome {
                             None
                         } else {
@@ -2668,7 +2780,9 @@ impl VimrsApp {
                         help_open: self.active_modal == ActiveModal::Help,
                         extensions_open: self.active_modal == ActiveModal::Extensions,
                         settings_open: self.active_modal == ActiveModal::Settings,
+                        code_assist_open: self.code_assist.is_open(),
                         ai_team_open: self.ai_team.is_any_ui_open(),
+                        ai_team_running: self.ai_team.is_running,
                         pending_permissions: self.ai_team.pending_permission_count(),
                     },
                 );
@@ -2727,6 +2841,17 @@ impl VimrsApp {
                     }
                     TopBarAction::ToggleHelp => {
                         self.toggle_modal(ActiveModal::Help, ctx);
+                    }
+                    TopBarAction::OpenCodeAssist => {
+                        if self.code_assist.is_open() {
+                            self.code_assist.close();
+                        } else {
+                            self.open_code_assist(self.last_cursor_anchor, ctx);
+                        }
+                    }
+                    TopBarAction::ToggleAiTeamDrawer => {
+                        self.editor_context_menu = None;
+                        self.ai_team.toggle();
                     }
                     TopBarAction::ToggleAiTeamMenu => {
                         self.editor_context_menu = None;
@@ -2942,25 +3067,31 @@ impl VimrsApp {
                 } else {
                     secondary_click
                 };
-                let (sb_status_action, sb_ai_action, sb_status_hover) = paint_statusline_with_ai(
+                let status_view = StatusLineView {
+                    status: &status,
+                    theme: self.editor.theme(),
+                    font_size,
+                    wrap_enabled: cfg_ed.wrap,
+                    vim_mode: cfg_ed.vim_mode,
+                    tabstop: cfg_ed.tabstop,
+                    expandtab: cfg_ed.expandtab,
+                    hover_pos,
+                    primary_click: status_primary_click,
+                    secondary_click: status_secondary_click,
+                };
+                let sb_resp = paint_statusline_with_ai(
                     painter,
                     chrome.statusline_rect,
-                    &status,
-                    self.editor.theme(),
-                    font_size,
-                    cfg_ed.wrap,
-                    cfg_ed.vim_mode,
-                    cfg_ed.tabstop,
-                    cfg_ed.expandtab,
+                    &status_view,
                     ai_status,
-                    hover_pos,
-                    status_primary_click,
-                    status_secondary_click,
                 );
-                if sb_status_hover {
+                if sb_resp.hovering_clickable {
                     cursor_icon = egui::CursorIcon::PointingHand;
                 }
-                match sb_status_action {
+                if sb_resp.tooltip.is_some() {
+                    active_tooltip = sb_resp.tooltip;
+                }
+                match sb_resp.action {
                     StatusBarAction::None => {}
                     StatusBarAction::ToggleWrap => self.editor.toggle_wrap(),
                     StatusBarAction::ToggleVimMode => self.editor.toggle_vim_mode(),
@@ -2970,7 +3101,7 @@ impl VimrsApp {
                     }
                     StatusBarAction::OpenCommand => self.editor.open_command_prompt(),
                 }
-                if let Some(ai_act) = sb_ai_action {
+                if let Some(ai_act) = sb_resp.ai_action {
                     match ai_act {
                         StatusBarAiAction::OpenCodeAssist => {
                             self.open_code_assist(self.last_cursor_anchor, ctx);
@@ -2991,31 +3122,81 @@ impl VimrsApp {
                     font_size,
                 );
 
-                // 15. Optional floating macOS modal sheets (Shortcuts, Extensions, or 2-tab Settings)
-                //     and editor right-click context menu.
+                // 15a. Poll streaming events and render floating `Ctrl+K` Code Assist palette
+                //      BEFORE `ai_team.show(...)` so Code Assist strictly wins keyboard focus
+                //      (Esc / Enter / 1–6 / TextEdit) while painting at `Order::Foreground`.
+                let ai_theme = self.editor.theme().clone();
+                if let Some(assist_act) =
+                    self.code_assist.show(ctx, &ai_theme, editor_splits_rect)
+                {
+                    self.apply_code_assist_action(assist_act, ctx);
+                }
+                self.poll_local_inline_result();
+
+                // 15b. Render docked right AI Team drawer / expanded workspace, Local Skills tab,
+                //      top dropdown menu, and AI Team modal sheets (`Order::Middle`).
+                if let Some(ai_team_act) = self.ai_team.show(
+                    ctx,
+                    workspace_rect,
+                    top_resp.ai_team_btn_rect,
+                    &ai_theme,
+                ) {
+                    self.apply_ai_team_action(ai_team_act);
+                }
+
+                // 15c. Optional floating macOS modal sheets (Shortcuts, Extensions, or 2-tab
+                //      Settings) and editor right-click context menu rendered inside
+                //      `Order::Foreground` `egui::Area`s so they ALWAYS paint above the docked or
+                //      expanded AI Team drawer and eat pointer clicks without click-through.
                 match self.active_modal {
                     ActiveModal::Help => {
-                        let dismissed = paint_help_overlay(
-                            painter,
-                            panel_rect,
-                            self.editor.theme(),
-                            hover_pos,
-                            primary_click,
-                        );
+                        let theme_snapshot = self.editor.theme().clone();
+                        let mut dismissed = false;
+                        egui::Area::new(egui::Id::new("vimrs_active_modal_layer"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(panel_rect.min)
+                            .interactable(true)
+                            .show(ctx, |ui| {
+                                let _ = ui.allocate_exact_size(
+                                    panel_rect.size(),
+                                    egui::Sense::click_and_drag(),
+                                );
+                                dismissed = paint_help_overlay(
+                                    ui.painter(),
+                                    panel_rect,
+                                    &theme_snapshot,
+                                    hover_pos,
+                                    primary_click,
+                                );
+                            });
                         if dismissed {
                             self.set_modal(ActiveModal::None, ctx);
                         }
                     }
                     ActiveModal::Extensions => {
                         let theme_snapshot = self.editor.theme().clone();
-                        let (ext_act, ext_hov) = self.extensions.paint(
-                            painter,
-                            panel_rect,
-                            &theme_snapshot,
-                            hover_pos,
-                            primary_click,
-                            ctx,
-                        );
+                        let mut ext_act = ExtensionsAction::None;
+                        let mut ext_hov = false;
+                        egui::Area::new(egui::Id::new("vimrs_active_modal_layer"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(panel_rect.min)
+                            .interactable(true)
+                            .show(ctx, |ui| {
+                                let _ = ui.allocate_exact_size(
+                                    panel_rect.size(),
+                                    egui::Sense::click_and_drag(),
+                                );
+                                let (a, h) = self.extensions.paint(
+                                    ui.painter(),
+                                    panel_rect,
+                                    &theme_snapshot,
+                                    hover_pos,
+                                    primary_click,
+                                    ctx,
+                                );
+                                ext_act = a;
+                                ext_hov = h;
+                            });
                         if ext_hov {
                             cursor_icon = egui::CursorIcon::PointingHand;
                         }
@@ -3025,16 +3206,34 @@ impl VimrsApp {
                         self.sync_ai_settings_snapshot();
                         let cfg_snapshot = self.editor.config().editor.clone();
                         let theme_snapshot = self.editor.theme().clone();
-                        let (set_act, ai_set_act, set_hov) = paint_settings_panel_tabbed(
-                            painter,
-                            panel_rect,
-                            &cfg_snapshot,
-                            &theme_snapshot,
-                            self.settings_tab,
-                            &self.ai_settings,
-                            hover_pos,
-                            primary_click,
-                        );
+                        let active_tab = self.settings_tab;
+                        let ai_snapshot = self.ai_settings.clone();
+                        let mut set_act = SettingsAction::None;
+                        let mut ai_set_act = None;
+                        let mut set_hov = false;
+                        egui::Area::new(egui::Id::new("vimrs_active_modal_layer"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(panel_rect.min)
+                            .interactable(true)
+                            .show(ctx, |ui| {
+                                let _ = ui.allocate_exact_size(
+                                    panel_rect.size(),
+                                    egui::Sense::click_and_drag(),
+                                );
+                                let view = SettingsView {
+                                    editor_cfg: &cfg_snapshot,
+                                    theme: &theme_snapshot,
+                                    active_tab,
+                                    ai_state: &ai_snapshot,
+                                    hover_pos,
+                                    primary_click,
+                                };
+                                let (sa, aa, hov) =
+                                    paint_settings_panel_tabbed(ui.painter(), panel_rect, &view);
+                                set_act = sa;
+                                ai_set_act = aa;
+                                set_hov = hov;
+                            });
                         if set_hov {
                             cursor_icon = egui::CursorIcon::PointingHand;
                         }
@@ -3046,43 +3245,49 @@ impl VimrsApp {
                     ActiveModal::None => {
                         if let Some(menu_anchor) = self.editor_context_menu {
                             let theme_snapshot = self.editor.theme().clone();
-                            let (ctx_act, ctx_hov) = paint_editor_context_menu(
-                                painter,
-                                panel_rect,
-                                menu_anchor,
-                                &theme_snapshot,
-                                hover_pos,
-                                primary_click,
-                            );
+                            let menu_rect =
+                                editor_context_menu_rect(menu_anchor, editor_splits_rect, ppp);
+                            let mut ctx_act = EditorContextAction::None;
+                            let mut ctx_hov = false;
+                            egui::Area::new(egui::Id::new("vimrs_editor_context_menu"))
+                                .order(egui::Order::Foreground)
+                                .fixed_pos(menu_rect.min)
+                                .interactable(true)
+                                .show(ctx, |ui| {
+                                    let _ = ui.allocate_exact_size(
+                                        menu_rect.size(),
+                                        egui::Sense::click_and_drag(),
+                                    );
+                                    let (a, h) = paint_editor_context_menu(
+                                        ui.painter(),
+                                        editor_splits_rect,
+                                        menu_anchor,
+                                        &theme_snapshot,
+                                        hover_pos,
+                                        primary_click,
+                                    );
+                                    ctx_act = a;
+                                    ctx_hov = h;
+                                });
                             if ctx_hov {
                                 cursor_icon = egui::CursorIcon::PointingHand;
                             }
                             self.apply_editor_context_action(ctx_act, ctx);
                         } else if let (Some(tip), Some(pos)) = (active_tooltip, hover_pos) {
-                            paint_tooltip_pill(painter, panel_rect, pos, tip, self.editor.theme());
+                            let tip_painter = ctx.layer_painter(egui::LayerId::new(
+                                egui::Order::Tooltip,
+                                egui::Id::new("vimrs_tooltip_layer"),
+                            ));
+                            paint_tooltip_pill(
+                                &tip_painter,
+                                panel_rect,
+                                pos,
+                                tip,
+                                self.editor.theme(),
+                            );
                         }
                     }
                 }
-
-                // 15b. Render docked right AI Team drawer / expanded workspace, Local Skills tab,
-                //      top dropdown menu, and modal sheets.
-                let ai_theme = self.editor.theme().clone();
-                if let Some(ai_team_act) = self.ai_team.show(
-                    ctx,
-                    workspace_rect,
-                    top_resp.ai_team_btn_rect,
-                    &ai_theme,
-                ) {
-                    self.apply_ai_team_action(ai_team_act);
-                }
-
-                // 15c. Poll streaming events and render floating `Ctrl+K` Code Assist palette.
-                if let Some(assist_act) =
-                    self.code_assist.show(ctx, &ai_theme, editor_splits_rect)
-                {
-                    self.apply_code_assist_action(assist_act, ctx);
-                }
-                self.poll_local_inline_result();
 
                 // 16. Outer window 1px macOS frame hairline so borderless window looks crisp.
                 let outer_border = to_color32(self.editor.theme().ui.split_border);
@@ -3624,5 +3829,129 @@ mod tests {
         let _ = ctx.run(click_input, |ctx| app.update_ui(ctx));
         assert!(app.code_assist.is_open());
         assert_eq!(app.editor.selected_text_and_range(), Some(expected_sel));
+    }
+
+    #[test]
+    fn settings_modal_renders_above_docked_ai_team_and_switches_tabs_via_keyboard() {
+        let ctx = egui::Context::default();
+        let mut cfg = Config::default();
+        cfg.editor.copilot_enabled = false;
+        let mut app = VimrsApp::new(Editor::new(cfg));
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1280.0, 800.0));
+        let raw_idle = || egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        };
+
+        // Open docked AI Team drawer (occupies x = 840..1280) and Settings modal (x = 370..910).
+        app.ai_team.toggle();
+        assert!(app.ai_team.workspace_open);
+        assert!(app.ai_team.drawer_focused);
+
+        app.set_modal(ActiveModal::Settings, &ctx);
+        assert!(!app.ai_team.drawer_focused);
+        assert_eq!(app.settings_tab, SettingsTab::Editor);
+
+        // Press Tab -> switches to AI & Assist tab even while AI Team drawer is open.
+        let mut tab_input = raw_idle();
+        tab_input.events.push(egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(tab_input, |ctx| app.update_ui(ctx));
+        assert_eq!(app.settings_tab, SettingsTab::AiAssist);
+
+        // Click Close button on rightmost side of Settings card (x=888, y=103 — directly over
+        // docked AI Team drawer x=840..1280): Foreground modal receives click and closes cleanly.
+        let mut close_input = raw_idle();
+        close_input.events.push(egui::Event::PointerButton {
+            pos: egui::Pos2::new(888.0, 103.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(close_input, |ctx| app.update_ui(ctx));
+        assert_eq!(app.active_modal, ActiveModal::None);
+    }
+
+    #[test]
+    fn open_code_assist_clears_ai_team_focus_and_docks_expanded_workspace() {
+        let ctx = egui::Context::default();
+        let mut cfg = Config::default();
+        cfg.editor.copilot_enabled = false;
+        let mut app = VimrsApp::new(Editor::new(cfg));
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1280.0, 800.0));
+        let raw_idle = || egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        };
+
+        // Expand AI Team workspace with focus active.
+        app.ai_team.toggle();
+        app.ai_team.set_docked(false);
+        app.ai_team.team_switcher_open = true;
+        assert!(app.ai_team.is_expanded());
+        assert!(app.ai_team.drawer_focused);
+
+        // Open Code Assist -> clears AI Team focus/switcher and docks expanded workspace.
+        app.open_code_assist(egui::Pos2::new(200.0, 140.0), &ctx);
+        assert!(app.code_assist.is_open());
+        assert!(app.ai_team.is_docked());
+        assert!(!app.ai_team.drawer_focused);
+        assert!(!app.ai_team.team_switcher_open);
+
+        // Frame 1 renders Code Assist BEFORE AI Team; Frame 2 Esc closes Code Assist cleanly.
+        let _ = ctx.run(raw_idle(), |ctx| app.update_ui(ctx));
+        assert!(app.code_assist.is_open());
+
+        let mut esc_input = raw_idle();
+        esc_input.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(esc_input, |ctx| app.update_ui(ctx));
+        assert!(!app.code_assist.is_open());
+    }
+
+    #[test]
+    fn ai_settings_open_team_safe_mode_and_config_sync_work() {
+        let ctx = egui::Context::default();
+        let mut cfg = Config::default();
+        cfg.editor.ai_drawer_width = 510.0;
+        cfg.editor.ai_drawer_docked = false;
+        cfg.editor.ai_inline_ghost_text = false;
+        cfg.editor.ai_local_cli_provider = Some(String::from("codex"));
+        cfg.editor.ai_selection_quick_chip = false;
+        cfg.editor.ai_team_auto_connect = false;
+
+        let mut app = VimrsApp::new(Editor::new(cfg));
+        assert!((app.ai_team.drawer_width_px - 510.0).abs() < f32::EPSILON);
+        assert!(!app.ai_team.is_docked());
+        assert!(!app.ai_settings.inline_ghost_text);
+        assert_eq!(app.code_assist.active_provider(), Some(OfficialProvider::Codex));
+        assert!(!app.ai_settings.selection_quick_chip);
+        assert!(!app.ai_settings.ai_team_auto_connect);
+
+        // Open AI Team from AI Settings tab.
+        app.active_modal = ActiveModal::Settings;
+        app.apply_ai_settings_action(AiSettingsAction::OpenAiTeam, &ctx);
+        assert_eq!(app.active_modal, ActiveModal::None);
+        assert!(app.ai_team.workspace_open);
+
+        // Open Accounts & Safe Mode from AI Settings tab.
+        app.active_modal = ActiveModal::Settings;
+        app.apply_ai_settings_action(AiSettingsAction::OpenAccountsSafety, &ctx);
+        assert_eq!(app.active_modal, ActiveModal::None);
+        assert!(matches!(app.ai_team.overlay, AiTeamOverlay::AccountsSafety));
+
+        // Toggling prefs syncs back into EditorConfig for `:saveconfig`.
+        app.apply_ai_settings_action(AiSettingsAction::ToggleSelectionQuickChip, &ctx);
+        assert!(app.editor.config().editor.ai_selection_quick_chip);
     }
 }

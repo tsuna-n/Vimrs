@@ -2,7 +2,7 @@
 //! and optional local-CLI inline completion fallback for Vimrs.
 //!
 //! # Architecture & Guarantees
-//! - Runs [`CodeAssistEngine`] (powered by Safe-Mode-verified [`AcpAssistExecutor`] and
+//! - Runs [`CodeAssistEngine`] (powered by Safe-Mode-verified [`vimrs_agents::AcpAssistExecutor`] and
 //!   [`preferred_assist_provider`]) on a lazy background `tokio` runtime communicating over
 //!   bounded `mpsc` channels so the `egui` UI thread never blocks.
 //! - **0% idle CPU**: background runtime is created lazily on first request, and repaints
@@ -204,6 +204,7 @@ pub struct CodeAssistController {
     last_submission: Option<LastSubmission>,
 
     workspace_root: Option<PathBuf>,
+    compliance: Option<Arc<ComplianceGuard>>,
     detected_providers: Vec<DetectedProvider>,
     selected_provider: Option<OfficialProvider>,
     skills: SkillRegistry,
@@ -249,6 +250,23 @@ impl CodeAssistController {
     #[must_use]
     pub fn new(workspace_root: Option<PathBuf>) -> Self {
         let compliance = build_default_compliance_guard();
+        Self::new_inner(workspace_root, compliance)
+    }
+
+    /// Creates a new [`CodeAssistController`] sharing an existing [`ComplianceGuard`] (so
+    /// `RateGuard` budgets and pause state are enforced globally across AI Team & Code Assist).
+    #[must_use]
+    pub fn with_compliance(
+        workspace_root: Option<PathBuf>,
+        compliance: Arc<ComplianceGuard>,
+    ) -> Self {
+        Self::new_inner(workspace_root, Some(compliance))
+    }
+
+    fn new_inner(
+        workspace_root: Option<PathBuf>,
+        compliance: Option<Arc<ComplianceGuard>>,
+    ) -> Self {
         let detected = compliance
             .as_ref()
             .map(|guard| probe_installed_providers_fast(guard))
@@ -266,6 +284,7 @@ impl CodeAssistController {
             state: PaletteState::Idle,
             last_submission: None,
             workspace_root,
+            compliance,
             detected_providers: detected,
             selected_provider: preferred,
             skills,
@@ -286,6 +305,22 @@ impl CodeAssistController {
         }
     }
 
+    /// Replaces the [`ComplianceGuard`] used by Code Assist (for sharing global `RateGuard`
+    /// budgets with `AiTeamController`) and resets any lazily constructed engine.
+    pub fn set_compliance(&mut self, compliance: Arc<ComplianceGuard>) {
+        self.detected_providers = probe_installed_providers_fast(&compliance);
+        if self.selected_provider.is_none() {
+            self.selected_provider = preferred_assist_provider(&self.detected_providers);
+        }
+        self.compliance = Some(compliance);
+        if !self.custom_engine {
+            self.cancel_action();
+            self.cancel_inline();
+            self.engine = None;
+            self.engine_provider = None;
+        }
+    }
+
     /// Creates a [`CodeAssistController`] backed by an injectable [`CodeAssistEngine`] and
     /// explicit [`SkillRegistry`] (ideal for deterministic tests and custom bridges).
     #[must_use]
@@ -301,6 +336,7 @@ impl CodeAssistController {
             state: PaletteState::Idle,
             last_submission: None,
             workspace_root: None,
+            compliance: None,
             detected_providers: Vec::new(),
             selected_provider: Some(provider),
             skills,
@@ -439,7 +475,12 @@ impl CodeAssistController {
 
     /// Re-probes installed official CLI binaries on `PATH`.
     pub fn refresh_providers(&mut self) {
-        if let Some(compliance) = build_default_compliance_guard() {
+        if let Some(compliance) = self
+            .compliance
+            .as_ref()
+            .map(Arc::clone)
+            .or_else(build_default_compliance_guard)
+        {
             self.detected_providers = probe_installed_providers_fast(&compliance);
             if self.selected_provider.is_none() {
                 self.selected_provider = preferred_assist_provider(&self.detected_providers);
@@ -484,9 +525,14 @@ impl CodeAssistController {
     /// Requests a lightweight FIM-style inline completion via the local CLI provider
     /// (fallback when GitHub Copilot LSP is unavailable).
     ///
-    /// Cancels any previous in-flight inline request and never blocks the UI thread.
+    /// Cancels any previous in-flight inline request and never blocks the UI thread. When
+    /// `egui_ctx` is supplied, the worker wakes the UI immediately upon completion.
     /// Returns the assigned request ID, or `None` if no ready provider is available.
-    pub fn request_inline(&mut self, ctx: CodeContext) -> Option<u64> {
+    pub fn request_inline(
+        &mut self,
+        ctx: CodeContext,
+        egui_ctx: Option<&egui::Context>,
+    ) -> Option<u64> {
         self.cancel_inline();
         let engine = self.ensure_engine()?;
         let request_id = self.next_request_id;
@@ -498,6 +544,7 @@ impl CodeAssistController {
             id: request_id,
             context: ctx,
         };
+        let wake = egui_ctx.cloned();
         let handle = rt.spawn(async move {
             let result = engine
                 .request_inline_completion(req)
@@ -505,6 +552,9 @@ impl CodeAssistController {
                 .ok()
                 .flatten();
             let _ = tx.send(InlineOutcome { request_id, result }).await;
+            if let Some(w) = wake {
+                w.request_repaint();
+            }
         });
 
         self.inline_request_id = Some(request_id);
@@ -559,12 +609,18 @@ impl CodeAssistController {
 
         let palette = AiPalette::from_theme(theme);
         let mut emitted: Option<CodeAssistAction> = None;
+        let opened_this_frame = self.focus_prompt_next_frame;
 
         // 1. Handle palette-level keyboard shortcuts before rendering widgets.
         let esc_pressed = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         if esc_pressed {
-            self.close();
-            return None;
+            if self.skill_picker_open {
+                self.skill_picker_open = false;
+                self.skill_filter.clear();
+            } else {
+                self.close();
+                return None;
+            }
         }
 
         let ctrl_enter = ctx.input_mut(|i| {
@@ -612,7 +668,7 @@ impl CodeAssistController {
         let mut attach_skill_name: Option<String> = None;
         let mut toggle_markdown_view: Option<bool> = None;
 
-        egui::Area::new(egui::Id::new("vimrs_code_assist_palette"))
+        let area_resp = egui::Area::new(egui::Id::new("vimrs_code_assist_palette"))
             .order(Order::Foreground)
             .fixed_pos(rect.min)
             .constrain_to(editor_rect)
@@ -698,7 +754,7 @@ impl CodeAssistController {
                                 ),
                                 Some(p) => format!("Provider: {}", p.display_name()),
                                 None => {
-                                    "No official CLI detected on PATH (install agy, codex, opencode, or claude)"
+                                    "No official CLI detected on PATH — click to re-scan (agy, codex, opencode, claude)"
                                         .to_owned()
                                 }
                             };
@@ -1092,6 +1148,27 @@ impl CodeAssistController {
 
                                     if paint_action_button(
                                         ui,
+                                        "Continue in AI Team",
+                                        None,
+                                        false,
+                                        &palette,
+                                        paint_ai_team_icon,
+                                    )
+                                    .clicked()
+                                    {
+                                        let handoff = build_ai_team_handoff_prompt(
+                                            response,
+                                            &self.attached_skills,
+                                        );
+                                        emitted = Some(CodeAssistAction::SendToAiTeam(
+                                            self.context.clone(),
+                                            handoff,
+                                        ));
+                                        should_close = true;
+                                    }
+
+                                    if paint_action_button(
+                                        ui,
                                         "Retry",
                                         None,
                                         false,
@@ -1185,6 +1262,27 @@ impl CodeAssistController {
 
                                     if paint_action_button(
                                         ui,
+                                        "Continue in AI Team",
+                                        None,
+                                        false,
+                                        &palette,
+                                        paint_ai_team_icon,
+                                    )
+                                    .clicked()
+                                    {
+                                        let handoff = build_ai_team_handoff_prompt(
+                                            response,
+                                            &self.attached_skills,
+                                        );
+                                        emitted = Some(CodeAssistAction::SendToAiTeam(
+                                            self.context.clone(),
+                                            handoff,
+                                        ));
+                                        should_close = true;
+                                    }
+
+                                    if paint_action_button(
+                                        ui,
                                         "Retry",
                                         None,
                                         false,
@@ -1260,6 +1358,20 @@ impl CodeAssistController {
                 });
             });
 
+        // Dismiss on outside primary click (skipping the opening frame so clicks on the
+        // statusline pill, topbar sparkle button, or selection chip never self-close).
+        if !opened_this_frame && !should_close {
+            let clicked_outside = ctx.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|p| !area_resp.response.rect.contains(p))
+            });
+            if clicked_outside {
+                should_close = true;
+            }
+        }
+
         // 3. Apply deferred UI state transitions cleanly.
         if let Some(idx) = remove_skill_idx {
             if idx < self.attached_skills.len() {
@@ -1275,7 +1387,11 @@ impl CodeAssistController {
             let _ = self.reload_skills(None);
         }
         if cycle_provider {
-            self.cycle_ready_provider();
+            if self.selected_provider.is_none() {
+                self.refresh_providers();
+            } else {
+                self.cycle_ready_provider();
+            }
         }
         if let Some(flag) = toggle_markdown_view {
             if let PaletteState::Completed { show_markdown, .. } = &mut self.state {
@@ -1519,7 +1635,11 @@ impl CodeAssistController {
                 .clone()
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_else(|| PathBuf::from("."));
-            let compliance = build_default_compliance_guard()?;
+            let compliance = self
+                .compliance
+                .as_ref()
+                .map(Arc::clone)
+                .or_else(build_default_compliance_guard)?;
             let engine = Arc::new(CodeAssistEngine::for_provider(provider, cwd, compliance));
             self.engine = Some(Arc::clone(&engine));
             self.engine_provider = Some(provider);
@@ -2385,7 +2505,7 @@ mod tests {
             engine,
             SkillRegistry::from_report(SkillDiscoveryReport::default()),
         );
-        let req_id = ctrl.request_inline(sample_context());
+        let req_id = ctrl.request_inline(sample_context(), None);
         assert!(req_id.is_some());
 
         let mut received = None;
@@ -2455,5 +2575,83 @@ mod tests {
         ctrl.close();
         assert!(!ctrl.is_open());
         assert!(!ctrl.captures_keyboard());
+    }
+
+    #[test]
+    fn esc_closes_skill_picker_before_palette_and_outside_click_dismisses() {
+        let mut ctrl = CodeAssistController::new(None);
+        let ctx = egui::Context::default();
+        let theme = Theme::macos_dark();
+        let editor_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 720.0));
+
+        ctrl.open(sample_context(), Pos2::new(200.0, 140.0));
+        ctrl.skill_picker_open = true;
+        ctrl.skill_filter = String::from("review");
+
+        // Opening frame renders palette cleanly (even if pointer pressed elsewhere).
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let _ = ctrl.show(ctx, &theme, editor_rect);
+        });
+        assert!(ctrl.is_open());
+        assert!(ctrl.skill_picker_open);
+
+        // First Esc closes skill_picker_open while keeping palette open.
+        let mut esc_input = egui::RawInput::default();
+        esc_input.events.push(egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        let _ = ctx.run(esc_input.clone(), |ctx| {
+            let _ = ctrl.show(ctx, &theme, editor_rect);
+        });
+        assert!(ctrl.is_open());
+        assert!(!ctrl.skill_picker_open);
+        assert!(ctrl.skill_filter.is_empty());
+
+        // Second Esc closes palette.
+        let _ = ctx.run(esc_input, |ctx| {
+            let _ = ctrl.show(ctx, &theme, editor_rect);
+        });
+        assert!(!ctrl.is_open());
+
+        // Re-open, settle one frame, then outside click dismisses cleanly.
+        ctrl.open(sample_context(), Pos2::new(200.0, 140.0));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let _ = ctrl.show(ctx, &theme, editor_rect);
+        });
+        assert!(ctrl.is_open());
+        let mut outside_click = egui::RawInput::default();
+        outside_click.events.push(egui::Event::PointerButton {
+            pos: Pos2::new(980.0, 690.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        let _ = ctx.run(outside_click, |ctx| {
+            let _ = ctrl.show(ctx, &theme, editor_rect);
+        });
+        assert!(!ctrl.is_open());
+    }
+
+    #[test]
+    fn shared_compliance_guard_is_preserved_via_with_compliance_and_setter() {
+        let policies = PolicyTable::bundled_default().expect("bundled policies");
+        let shared = Arc::new(ComplianceGuard::new(policies));
+        let mut ctrl = CodeAssistController::with_compliance(None, Arc::clone(&shared));
+        assert!(ctrl
+            .compliance
+            .as_ref()
+            .is_some_and(|g| Arc::ptr_eq(g, &shared)));
+
+        let policies2 = PolicyTable::bundled_default().expect("bundled policies");
+        let shared2 = Arc::new(ComplianceGuard::new(policies2));
+        ctrl.set_compliance(Arc::clone(&shared2));
+        assert!(ctrl
+            .compliance
+            .as_ref()
+            .is_some_and(|g| Arc::ptr_eq(g, &shared2)));
     }
 }

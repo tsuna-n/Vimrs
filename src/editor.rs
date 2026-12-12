@@ -738,6 +738,12 @@ impl Editor {
         &self.config
     }
 
+    /// Returns a mutable reference to the active [`vimrs_config::EditorConfig`] for UI
+    /// preference synchronization prior to saving `config.toml`.
+    pub fn editor_config_mut(&mut self) -> &mut vimrs_config::EditorConfig {
+        &mut self.config.editor
+    }
+
     /// Returns the active [`Theme`].
     #[must_use]
     pub const fn theme(&self) -> &Theme {

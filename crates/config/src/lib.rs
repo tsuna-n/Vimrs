@@ -83,6 +83,18 @@ pub struct EditorConfig {
     pub font_size: f32,
     /// Active theme name (defaults to `"classic-dark"`).
     pub theme: String,
+    /// Preferred docked AI Team right-drawer width in logical points (default `440.0`).
+    pub ai_drawer_width: f32,
+    /// Whether the AI Team panel opens docked side-by-side (`true`) or expanded (`false`).
+    pub ai_drawer_docked: bool,
+    /// Enable inline AI ghost-text previews (Copilot LSP or local CLI fallback).
+    pub ai_inline_ghost_text: bool,
+    /// Preferred local Safe-Mode CLI provider binary name (`None` = automatic priority).
+    pub ai_local_cli_provider: Option<String>,
+    /// Show the subtle floating `AI Ctrl+K` chip on multi-line selections.
+    pub ai_selection_quick_chip: bool,
+    /// Automatically connect offline AI Team members when sending a message.
+    pub ai_team_auto_connect: bool,
 }
 
 impl Default for EditorConfig {
@@ -106,6 +118,12 @@ impl Default for EditorConfig {
             font_family: String::from("Monospace"),
             font_size: 14.0,
             theme: String::from("classic-dark"),
+            ai_drawer_width: 440.0,
+            ai_drawer_docked: true,
+            ai_inline_ghost_text: true,
+            ai_local_cli_provider: None,
+            ai_selection_quick_chip: true,
+            ai_team_auto_connect: true,
         }
     }
 }
@@ -464,5 +482,28 @@ comment = "#667788"
     #[test]
     fn config_load_default_never_panics() {
         let _cfg = Config::load_default();
+    }
+
+    #[test]
+    fn ai_and_drawer_preferences_persist_and_default_cleanly() {
+        let defaults = Config::from_toml("[editor]\ntabstop = 2\n").unwrap();
+        assert!((defaults.editor.ai_drawer_width - 440.0).abs() < f32::EPSILON);
+        assert!(defaults.editor.ai_drawer_docked);
+        assert!(defaults.editor.ai_inline_ghost_text);
+        assert_eq!(defaults.editor.ai_local_cli_provider, None);
+        assert!(defaults.editor.ai_selection_quick_chip);
+        assert!(defaults.editor.ai_team_auto_connect);
+
+        let mut custom = Config::default();
+        custom.editor.ai_drawer_width = 520.0;
+        custom.editor.ai_drawer_docked = false;
+        custom.editor.ai_inline_ghost_text = false;
+        custom.editor.ai_local_cli_provider = Some(String::from("opencode"));
+        custom.editor.ai_selection_quick_chip = false;
+        custom.editor.ai_team_auto_connect = false;
+
+        let serialized = toml::to_string_pretty(&custom).unwrap();
+        let restored = Config::from_toml(&serialized).unwrap();
+        assert_eq!(restored.editor, custom.editor);
     }
 }

@@ -10,7 +10,7 @@
 //! - Line endings inside the internal [`ropey::Rope`] are normalized to `\n`; the
 //!   original [`LineEnding`] (`Lf` or `CrLf`) and `trailing_newline` flag are preserved
 //!   as buffer metadata so file saves round-trip faithfully.
-//! - [`Buffer::from_str`] preserves the exact provided text without stripping trailing
+//! - [`Buffer::from_text`] preserves the exact provided text without stripping trailing
 //!   newlines so property tests against a naive `String` model match byte-for-byte.
 //! - [`Buffer::from_file_contents`] stores file metadata (`encoding`, `line_ending`,
 //!   `trailing_newline`) alongside normalized buffer contents.
