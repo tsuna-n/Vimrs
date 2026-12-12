@@ -208,9 +208,11 @@ pub fn load_vscode_theme_file(
         &mut detected_name,
     )?;
 
-    let is_light = detected_type
-        .as_deref()
-        .is_some_and(|t| t.eq_ignore_ascii_case("light") || t.eq_ignore_ascii_case("vs") || t.eq_ignore_ascii_case("hc-light"));
+    let is_light = detected_type.as_deref().is_some_and(|t| {
+        t.eq_ignore_ascii_case("light")
+            || t.eq_ignore_ascii_case("vs")
+            || t.eq_ignore_ascii_case("hc-light")
+    });
 
     let mut theme = if is_light {
         Theme::macos_light()
@@ -268,7 +270,10 @@ pub fn load_vscode_theme_file(
     }
     if let Some(c) = pick_color(
         &colors,
-        &["editor.selectionBackground", "editor.selectionHighlightBackground"],
+        &[
+            "editor.selectionBackground",
+            "editor.selectionHighlightBackground",
+        ],
         bg,
     ) {
         theme.ui.selection_bg = c;
@@ -334,11 +339,7 @@ pub fn load_vscode_theme_file(
         theme.ui.split_border_active = c;
         theme.ui.statusline_mode_normal = c;
     }
-    if let Some(c) = pick_color(
-        &colors,
-        &["errorForeground", "editorError.foreground"],
-        bg,
-    ) {
+    if let Some(c) = pick_color(&colors, &["errorForeground", "editorError.foreground"], bg) {
         theme.ui.error_fg = c;
         theme.ui.statusline_mode_replace = c;
     }
@@ -475,27 +476,90 @@ fn apply_token_colors(rules: &[(Vec<String>, String)], bg: Color, theme: &mut Th
         }
     };
 
-    assign(&["comment", "punctuation.definition.comment"], &mut theme.syntax.comment);
-    assign(&["keyword.control", "keyword", "storage.type", "storage"], &mut theme.syntax.keyword);
-    assign(&["entity.name.function", "support.function", "meta.function-call"], &mut theme.syntax.function);
-    assign(&["entity.name.type", "support.type", "entity.name.class", "support.class"], &mut theme.syntax.type_name);
+    assign(
+        &["comment", "punctuation.definition.comment"],
+        &mut theme.syntax.comment,
+    );
+    assign(
+        &["keyword.control", "keyword", "storage.type", "storage"],
+        &mut theme.syntax.keyword,
+    );
+    assign(
+        &[
+            "entity.name.function",
+            "support.function",
+            "meta.function-call",
+        ],
+        &mut theme.syntax.function,
+    );
+    assign(
+        &[
+            "entity.name.type",
+            "support.type",
+            "entity.name.class",
+            "support.class",
+        ],
+        &mut theme.syntax.type_name,
+    );
     assign(&["string.quoted", "string"], &mut theme.syntax.string);
     assign(&["constant.numeric"], &mut theme.syntax.number);
-    assign(&["constant.language.boolean", "constant.language"], &mut theme.syntax.boolean);
-    assign(&["constant.other", "constant.language", "variable.other.constant"], &mut theme.syntax.constant);
-    assign(&["variable.parameter", "variable.other", "variable"], &mut theme.syntax.variable);
+    assign(
+        &["constant.language.boolean", "constant.language"],
+        &mut theme.syntax.boolean,
+    );
+    assign(
+        &[
+            "constant.other",
+            "constant.language",
+            "variable.other.constant",
+        ],
+        &mut theme.syntax.constant,
+    );
+    assign(
+        &["variable.parameter", "variable.other", "variable"],
+        &mut theme.syntax.variable,
+    );
     assign(&["keyword.operator"], &mut theme.syntax.operator);
     assign(&["punctuation"], &mut theme.syntax.punctuation);
-    assign(&["entity.other.attribute-name", "meta.attribute"], &mut theme.syntax.attribute);
-    assign(&["entity.name.function.macro", "support.macro", "entity.name.function"], &mut theme.syntax.macro_name);
-    assign(&["variable.other.property", "support.type.property-name", "meta.object-literal.key"], &mut theme.syntax.property);
+    assign(
+        &["entity.other.attribute-name", "meta.attribute"],
+        &mut theme.syntax.attribute,
+    );
+    assign(
+        &[
+            "entity.name.function.macro",
+            "support.macro",
+            "entity.name.function",
+        ],
+        &mut theme.syntax.macro_name,
+    );
+    assign(
+        &[
+            "variable.other.property",
+            "support.type.property-name",
+            "meta.object-literal.key",
+        ],
+        &mut theme.syntax.property,
+    );
     assign(&["constant.character.escape"], &mut theme.syntax.escape);
-    assign(&["entity.name.label", "storage.modifier.lifetime"], &mut theme.syntax.label);
-    assign(&["markup.heading", "entity.name.section"], &mut theme.syntax.heading);
+    assign(
+        &["entity.name.label", "storage.modifier.lifetime"],
+        &mut theme.syntax.label,
+    );
+    assign(
+        &["markup.heading", "entity.name.section"],
+        &mut theme.syntax.heading,
+    );
     assign(&["markup.italic"], &mut theme.syntax.emphasis);
     assign(&["markup.bold"], &mut theme.syntax.strong);
-    assign(&["markup.underline.link", "string.other.link"], &mut theme.syntax.link);
-    assign(&["markup.inline.raw", "markup.fenced_code"], &mut theme.syntax.code);
+    assign(
+        &["markup.underline.link", "string.other.link"],
+        &mut theme.syntax.link,
+    );
+    assign(
+        &["markup.inline.raw", "markup.fenced_code"],
+        &mut theme.syntax.code,
+    );
 }
 
 fn find_scope_color(rules: &[(Vec<String>, String)], prefixes: &[&str]) -> Option<String> {
@@ -694,8 +758,14 @@ mod tests {
     #[test]
     fn parse_vscode_hex_supports_3_6_and_8_digit_alpha_blending() {
         let bg = Color::rgb(0x00, 0x00, 0x00);
-        assert_eq!(parse_vscode_hex("#fff", bg), Some(Color::rgb(255, 255, 255)));
-        assert_eq!(parse_vscode_hex("#1a1b26", bg), Some(Color::rgb(0x1A, 0x1B, 0x26)));
+        assert_eq!(
+            parse_vscode_hex("#fff", bg),
+            Some(Color::rgb(255, 255, 255))
+        );
+        assert_eq!(
+            parse_vscode_hex("#1a1b26", bg),
+            Some(Color::rgb(0x1A, 0x1B, 0x26))
+        );
         assert_eq!(
             parse_vscode_hex("#ffffff80", bg),
             Some(Color::rgb(128, 128, 128))

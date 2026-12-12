@@ -1053,7 +1053,9 @@ impl Editor {
         let after_raw = position_after_insert(start, &item.insert_text);
         let after = Position::new(
             after_raw.line,
-            after_raw.col_grapheme.saturating_sub(item.cursor_back_chars),
+            after_raw
+                .col_grapheme
+                .saturating_sub(item.cursor_back_chars),
         );
         self.standard_selection = None;
         let tx = Transaction::single(
@@ -1285,10 +1287,7 @@ impl Editor {
             let range = selection_to_half_open_range(&self.buffers[buf_idx], sel);
             let s = self.buffers[buf_idx].pos_to_byte(range.start);
             let e = self.buffers[buf_idx].pos_to_byte(range.end);
-            self.buffers[buf_idx]
-                .rope()
-                .byte_slice(s..e)
-                .to_string()
+            self.buffers[buf_idx].rope().byte_slice(s..e).to_string()
         } else {
             let line = self.active_window().cursor.pos.line;
             let mut s = self.buffers[buf_idx].line_text(line).unwrap_or_default();
@@ -1320,7 +1319,10 @@ impl Editor {
             } else if line > 0 {
                 let prev_len = self.buffers[buf_idx].line_grapheme_len(line - 1);
                 let cur_len = self.buffers[buf_idx].line_grapheme_len(line);
-                Range::new(Position::new(line - 1, prev_len), Position::new(line, cur_len))
+                Range::new(
+                    Position::new(line - 1, prev_len),
+                    Position::new(line, cur_len),
+                )
             } else {
                 let cur_len = self.buffers[buf_idx].line_grapheme_len(0);
                 Range::new(Position::new(0, 0), Position::new(0, cur_len))
@@ -1993,12 +1995,8 @@ impl Editor {
         };
 
         let pat = self.effective_search_pattern(&self.cmdline.text);
-        let preview_match = SearchEngine::incremental_preview(
-            self.active_buffer(),
-            &pat,
-            dir,
-            orig_cursor.pos,
-        );
+        let preview_match =
+            SearchEngine::incremental_preview(self.active_buffer(), &pat, dir, orig_cursor.pos);
         if let Some(matched) = preview_match {
             self.move_active_cursor(matched.range.start);
             self.ensure_active_cursor_visible();
@@ -2264,7 +2262,10 @@ impl Editor {
             if let Ok(mut reloaded) = Config::load_from_path(&dest) {
                 reloaded.theme = reloaded.resolved_theme();
                 self.config = reloaded;
-                self.set_info(format!("\"{}\" {lines}L written & reloaded", dest.display()));
+                self.set_info(format!(
+                    "\"{}\" {lines}L written & reloaded",
+                    dest.display()
+                ));
                 return true;
             }
         }
@@ -2702,14 +2703,12 @@ impl Editor {
                         )
                         .min(line_text.len());
                         if byte_idx > name_start && old_tag.len() > 1 {
-                            if let Some((close_line, close_s, close_e)) =
-                                find_matching_closing_tag(
-                                    &self.buffers[buf_idx],
-                                    cursor.line,
-                                    name_end,
-                                    &old_tag,
-                                )
-                            {
+                            if let Some((close_line, close_s, close_e)) = find_matching_closing_tag(
+                                &self.buffers[buf_idx],
+                                cursor.line,
+                                name_end,
+                                &old_tag,
+                            ) {
                                 let del_open = Edit::delete(Range::new(
                                     Position::new(cursor.line, cursor.col_grapheme - 1),
                                     cursor,
@@ -2962,12 +2961,14 @@ impl Editor {
                     let cur = self.active_window().cursor.pos;
                     if cur.col_grapheme > 0 {
                         let start = Position::new(cur.line, cur.col_grapheme - 1);
-                        let tx = Transaction::single(Edit::delete(Range::new(start, cur)), cur, start);
+                        let tx =
+                            Transaction::single(Edit::delete(Range::new(start, cur)), cur, start);
                         self.apply_coding_transaction(tx);
                     } else if cur.line > 0 {
                         let prev_len = self.buffers[buf_idx].line_grapheme_len(cur.line - 1);
                         let start = Position::new(cur.line - 1, prev_len);
-                        let tx = Transaction::single(Edit::delete(Range::new(start, cur)), cur, start);
+                        let tx =
+                            Transaction::single(Edit::delete(Range::new(start, cur)), cur, start);
                         self.apply_coding_transaction(tx);
                     }
                 }
@@ -3020,7 +3021,10 @@ impl Editor {
         let win_idx = self.active_window_index();
         let cur = self.windows[win_idx].cursor.pos;
         let total_lines = self.buffers[buf_idx].len_lines().max(1);
-        let page = self.windows[win_idx].viewport_lines.saturating_sub(2).max(1);
+        let page = self.windows[win_idx]
+            .viewport_lines
+            .saturating_sub(2)
+            .max(1);
         let ts = self.config.editor.tabstop.max(1);
 
         let anchor = if key.modifiers.shift {
@@ -3104,7 +3108,10 @@ fn selection_to_half_open_range(buffer: &Buffer, sel: Selection) -> Range {
         SelectionKind::Line => {
             let last_line = norm.end.line.min(buffer.len_lines().saturating_sub(1));
             let end_col = buffer.line_grapheme_len(last_line);
-            Range::new(Position::new(norm.start.line, 0), Position::new(last_line, end_col))
+            Range::new(
+                Position::new(norm.start.line, 0),
+                Position::new(last_line, end_col),
+            )
         }
         SelectionKind::Char | SelectionKind::Block => {
             let end_line = norm.end.line.min(buffer.len_lines().saturating_sub(1));
@@ -3426,17 +3433,20 @@ mod tests {
         ed.handle_key(KeyEvent::char('v')).expect("leader sv");
         assert_eq!(ed.windows().len(), 2);
         let right_win = ed.active_window_id();
-        ed.handle_key(KeyEvent::ctrl('h')).expect("ctrl-h focus left");
+        ed.handle_key(KeyEvent::ctrl('h'))
+            .expect("ctrl-h focus left");
         assert_ne!(ed.active_window_id(), right_win);
 
         // Smartcase: lowercase `/alpha` matches both `alpha` and `Alpha`; `<CR>` jumps to next match!
         ed.handle_keys("gg/alpha<CR>").expect("search alpha");
         assert_eq!(ed.active_window().cursor.pos.line, 2);
-        ed.handle_key(KeyEvent::enter()).expect("enter = next match");
+        ed.handle_key(KeyEvent::enter())
+            .expect("enter = next match");
         assert_eq!(ed.active_window().cursor.pos.line, 0);
 
         // `<C-a>` selects all lines in Visual Line mode.
-        ed.handle_key(KeyEvent::ctrl('a')).expect("ctrl-a select all");
+        ed.handle_key(KeyEvent::ctrl('a'))
+            .expect("ctrl-a select all");
         assert!(ed.visual_selection().is_some());
     }
 
@@ -3528,8 +3538,7 @@ mod tests {
         assert_eq!(selected, "    a - b");
 
         // Replace selected range atomically and verify single `undo_active` restores original.
-        ed.replace_range(range, "    a + b")
-            .expect("replace range");
+        ed.replace_range(range, "    a + b").expect("replace range");
         assert_eq!(
             ed.active_buffer().text(),
             "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}"

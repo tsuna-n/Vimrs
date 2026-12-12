@@ -206,8 +206,7 @@ impl Config {
     /// (`~/.config/vimrs/extensions`).
     #[must_use]
     pub fn extensions_dir() -> Option<PathBuf> {
-        Self::default_path()
-            .and_then(|p| p.parent().map(|dir| dir.join("extensions")))
+        Self::default_path().and_then(|p| p.parent().map(|dir| dir.join("extensions")))
     }
 
     /// Returns the standard VS Code user extensions directory (`~/.vscode/extensions`), if `$HOME`

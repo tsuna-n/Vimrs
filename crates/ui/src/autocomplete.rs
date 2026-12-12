@@ -48,10 +48,10 @@ pub fn paint_autocomplete_popup(
     let popup_h = visible.len() as f32 * ITEM_HEIGHT + 8.0;
 
     // Place below cursor by default, flipping above if near the bottom edge.
-    let x = cursor_rect
-        .min
-        .x
-        .clamp(bounds.min.x + 6.0, (bounds.max.x - popup_w - 6.0).max(bounds.min.x + 6.0));
+    let x = cursor_rect.min.x.clamp(
+        bounds.min.x + 6.0,
+        (bounds.max.x - popup_w - 6.0).max(bounds.min.x + 6.0),
+    );
     let y = if cursor_rect.max.y + 4.0 + popup_h <= bounds.max.y {
         cursor_rect.max.y + 4.0
     } else {
@@ -65,8 +65,7 @@ pub fn paint_autocomplete_popup(
     // Subtle macOS layered shadow.
     for (expand, alpha) in [(6.0, 12_u8), (2.5, 22_u8)] {
         painter.rect_filled(
-            rect.expand(expand)
-                .translate(Vec2::new(0.0, expand * 0.4)),
+            rect.expand(expand).translate(Vec2::new(0.0, expand * 0.4)),
             CornerRadius::same(10),
             Color32::from_rgba_unmultiplied(0, 0, 0, alpha),
         );
@@ -128,10 +127,15 @@ pub fn paint_autocomplete_popup(
         }
 
         let cy = row_rect.center().y;
-        let badge_rect = Rect::from_center_size(Pos2::new(row_rect.min.x + 13.0, cy), Vec2::splat(16.0));
+        let badge_rect =
+            Rect::from_center_size(Pos2::new(row_rect.min.x + 13.0, cy), Vec2::splat(16.0));
         if let Some(swatch) = item.color_swatch {
             // Live Tailwind RGB color swatch!
-            clip.rect_filled(badge_rect.shrink(1.5), CornerRadius::same(4), to_color32(swatch));
+            clip.rect_filled(
+                badge_rect.shrink(1.5),
+                CornerRadius::same(4),
+                to_color32(swatch),
+            );
             clip.rect_stroke(
                 badge_rect.shrink(1.5),
                 CornerRadius::same(4),

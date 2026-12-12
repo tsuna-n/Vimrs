@@ -270,16 +270,43 @@ mod tests {
 
     #[test]
     fn leader_sequences_match_user_nvim_shortcuts() {
-        assert_eq!(match_leader_sequence("w"), LeaderStep::Matched(LeaderCommand::Save));
-        assert_eq!(match_leader_sequence("q"), LeaderStep::Matched(LeaderCommand::Quit));
+        assert_eq!(
+            match_leader_sequence("w"),
+            LeaderStep::Matched(LeaderCommand::Save)
+        );
+        assert_eq!(
+            match_leader_sequence("q"),
+            LeaderStep::Matched(LeaderCommand::Quit)
+        );
         assert_eq!(match_leader_sequence("d"), LeaderStep::Pending);
-        assert_eq!(match_leader_sequence("df"), LeaderStep::Matched(LeaderCommand::Search));
-        assert_eq!(match_leader_sequence("nh"), LeaderStep::Matched(LeaderCommand::NoHighlight));
-        assert_eq!(match_leader_sequence("bn"), LeaderStep::Matched(LeaderCommand::BufferNext));
-        assert_eq!(match_leader_sequence("bp"), LeaderStep::Matched(LeaderCommand::BufferPrev));
-        assert_eq!(match_leader_sequence("bd"), LeaderStep::Matched(LeaderCommand::BufferDelete));
-        assert_eq!(match_leader_sequence("sv"), LeaderStep::Matched(LeaderCommand::SplitVertical));
-        assert_eq!(match_leader_sequence("sh"), LeaderStep::Matched(LeaderCommand::SplitHorizontal));
+        assert_eq!(
+            match_leader_sequence("df"),
+            LeaderStep::Matched(LeaderCommand::Search)
+        );
+        assert_eq!(
+            match_leader_sequence("nh"),
+            LeaderStep::Matched(LeaderCommand::NoHighlight)
+        );
+        assert_eq!(
+            match_leader_sequence("bn"),
+            LeaderStep::Matched(LeaderCommand::BufferNext)
+        );
+        assert_eq!(
+            match_leader_sequence("bp"),
+            LeaderStep::Matched(LeaderCommand::BufferPrev)
+        );
+        assert_eq!(
+            match_leader_sequence("bd"),
+            LeaderStep::Matched(LeaderCommand::BufferDelete)
+        );
+        assert_eq!(
+            match_leader_sequence("sv"),
+            LeaderStep::Matched(LeaderCommand::SplitVertical)
+        );
+        assert_eq!(
+            match_leader_sequence("sh"),
+            LeaderStep::Matched(LeaderCommand::SplitHorizontal)
+        );
         assert_eq!(match_leader_sequence("xx"), LeaderStep::Cancelled);
     }
 }

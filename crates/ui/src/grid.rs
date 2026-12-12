@@ -745,7 +745,10 @@ pub fn scrollbar_thumb_rect(
     let thumb_y = track_top + progress * (track_h - thumb_h);
 
     let thumb = egui::Rect::from_min_size(
-        egui::Pos2::new(window_rect.max.x - SCROLLBAR_MARGIN - SCROLLBAR_WIDTH, thumb_y),
+        egui::Pos2::new(
+            window_rect.max.x - SCROLLBAR_MARGIN - SCROLLBAR_WIDTH,
+            thumb_y,
+        ),
         egui::Vec2::new(SCROLLBAR_WIDTH, thumb_h),
     );
     Some(snap_rect_to_pixels(thumb, pixels_per_point))
@@ -794,7 +797,9 @@ pub fn paint_window_and_cursor_rect(
     metrics: GridMetrics,
 ) -> Option<egui::Rect> {
     let spans = editor.highlights_for_window(window_id);
-    paint_window_with_spans(painter, rect, editor, window_id, is_active, metrics, &spans, None)
+    paint_window_with_spans(
+        painter, rect, editor, window_id, is_active, metrics, &spans, None,
+    )
 }
 
 /// Paints a single editor [`vimrs::Window`] using precomputed syntax `spans` (avoiding per-frame
@@ -1265,7 +1270,10 @@ pub fn paint_window_with_spans(
     }
 
     // 7. Calm beginner-friendly empty-scratch welcome hint (adapts to Standard vs Vim mode).
-    if is_active && buffer.path().is_none() && buffer.is_empty() && layout.text_rect.height() > 160.0
+    if is_active
+        && buffer.path().is_none()
+        && buffer.is_empty()
+        && layout.text_rect.height() > 160.0
     {
         let center = layout.text_rect.center();
         let whisper_title = default_fg.linear_multiply(0.55);
@@ -1276,7 +1284,8 @@ pub fn paint_window_with_spans(
         } else {
             "Start typing right away  ·  Ctrl+S Save  ·  Ctrl+F Find  ·  Ctrl+/ Comment"
         };
-        let extra = "F2 Files   ·   Ctrl+Shift+X VS Code Themes   ·   Ctrl+, Settings   ·   F1 Shortcuts";
+        let extra =
+            "F2 Files   ·   Ctrl+Shift+X VS Code Themes   ·   Ctrl+, Settings   ·   F1 Shortcuts";
         painter.text(
             egui::Pos2::new(center.x, center.y - 24.0),
             egui::Align2::CENTER_CENTER,
@@ -1473,7 +1482,10 @@ pub fn paint_multiline_ghost_text(
         (cursor_rect.min.y - card_h - 3.0).max(clip_rect.min.y + 4.0)
     };
     let card_rect = snap_rect_to_pixels(
-        egui::Rect::from_min_size(egui::Pos2::new(card_x, card_y), egui::Vec2::new(card_w, card_h)),
+        egui::Rect::from_min_size(
+            egui::Pos2::new(card_x, card_y),
+            egui::Vec2::new(card_w, card_h),
+        ),
         ppp,
     );
 
@@ -1924,14 +1936,10 @@ mod tests {
     fn inline_and_multiline_ghost_text_render_headlessly_in_dark_and_light() {
         let ctx = egui::Context::default();
         let clip = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(900.0, 500.0));
-        let cursor = egui::Rect::from_min_size(
-            egui::Pos2::new(120.0, 80.0),
-            egui::Vec2::new(8.5, 19.0),
-        );
-        let bottom_cursor = egui::Rect::from_min_size(
-            egui::Pos2::new(120.0, 470.0),
-            egui::Vec2::new(8.5, 19.0),
-        );
+        let cursor =
+            egui::Rect::from_min_size(egui::Pos2::new(120.0, 80.0), egui::Vec2::new(8.5, 19.0));
+        let bottom_cursor =
+            egui::Rect::from_min_size(egui::Pos2::new(120.0, 470.0), egui::Vec2::new(8.5, 19.0));
         let many_lines = [
             "fn compute(x: i32) -> i32 {",
             "    let a = x + 1;",
@@ -1963,7 +1971,14 @@ mod tests {
                 );
                 paint_multiline_ghost_text(&painter, clip, cursor, &many_lines, 14.0, &theme);
                 // Near bottom edge flips card above cursor cleanly without panicking.
-                paint_multiline_ghost_text(&painter, clip, bottom_cursor, &many_lines, 14.0, &theme);
+                paint_multiline_ghost_text(
+                    &painter,
+                    clip,
+                    bottom_cursor,
+                    &many_lines,
+                    14.0,
+                    &theme,
+                );
             });
             assert!(!output.shapes.is_empty());
         }

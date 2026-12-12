@@ -318,7 +318,11 @@ impl ExtensionsPanel {
     }
 
     fn uninstall_extension(&mut self, id: &str) -> ExtensionsAction {
-        let Some(ext) = self.installed.iter().find(|e| e.id == id && !e.from_vscode_dir) else {
+        let Some(ext) = self
+            .installed
+            .iter()
+            .find(|e| e.id == id && !e.from_vscode_dir)
+        else {
             return ExtensionsAction::None;
         };
         let dir = ext.install_dir.clone();
@@ -459,7 +463,10 @@ impl ExtensionsPanel {
         for (idx, (tab_kind, label)) in tabs.into_iter().enumerate() {
             let item_rect = snap_rect_to_pixels(
                 Rect::from_min_size(
-                    Pos2::new(seg_rect.min.x + idx as f32 * seg_w + 2.0, seg_rect.min.y + 2.0),
+                    Pos2::new(
+                        seg_rect.min.x + idx as f32 * seg_w + 2.0,
+                        seg_rect.min.y + 2.0,
+                    ),
                     Vec2::new(seg_w - 4.0, seg_rect.height() - 4.0),
                 ),
                 ppp,
@@ -553,7 +560,8 @@ impl ExtensionsPanel {
                 Stroke::new(1.0 / ppp, accent.linear_multiply(0.65)),
                 StrokeKind::Inside,
             );
-            let icon_rect = Rect::from_min_size(search_rect.min + Vec2::new(6.0, 4.0), Vec2::splat(24.0));
+            let icon_rect =
+                Rect::from_min_size(search_rect.min + Vec2::new(6.0, 4.0), Vec2::splat(24.0));
             paint_search_icon(painter, icon_rect, muted);
 
             let display_str = if self.search_query.is_empty() {
@@ -561,16 +569,27 @@ impl ExtensionsPanel {
             } else {
                 self.search_query.as_str()
             };
-            let text_col = if self.search_query.is_empty() { muted } else { fg };
+            let text_col = if self.search_query.is_empty() {
+                muted
+            } else {
+                fg
+            };
             let clip = painter.with_clip_rect(search_rect.shrink2(Vec2::new(32.0, 0.0)));
-            let galley = clip.layout_no_wrap(display_str.to_owned(), FontId::proportional(12.5), text_col);
-            let text_pos = Pos2::new(search_rect.min.x + 32.0, search_rect.center().y - galley.size().y * 0.5);
+            let galley =
+                clip.layout_no_wrap(display_str.to_owned(), FontId::proportional(12.5), text_col);
+            let text_pos = Pos2::new(
+                search_rect.min.x + 32.0,
+                search_rect.center().y - galley.size().y * 0.5,
+            );
             let text_w = galley.size().x;
             clip.galley(text_pos, galley, text_col);
             if !self.search_query.is_empty() {
                 let cx = snap_to_pixel(text_pos.x + text_w + 1.5, ppp);
                 painter.rect_filled(
-                    Rect::from_min_size(Pos2::new(cx, search_rect.center().y - 7.5), Vec2::new(1.8, 15.0)),
+                    Rect::from_min_size(
+                        Pos2::new(cx, search_rect.center().y - 7.5),
+                        Vec2::new(1.8, 15.0),
+                    ),
                     CornerRadius::same(1),
                     accent,
                 );
@@ -640,7 +659,9 @@ impl ExtensionsPanel {
                     );
                 } else {
                     let row_h = 66.0;
-                    let max_scroll = (self.marketplace_results.len() as f32 * row_h - list_rect.height()).max(0.0);
+                    let max_scroll = (self.marketplace_results.len() as f32 * row_h
+                        - list_rect.height())
+                    .max(0.0);
                     self.scroll_offset = self.scroll_offset.clamp(0.0, max_scroll);
 
                     for (idx, entry) in self.marketplace_results.iter().enumerate() {
@@ -814,14 +835,22 @@ impl ExtensionsPanel {
                                 | "ecmel.vscode-html-css"
                         );
                         let badge = if !ext.themes.is_empty() {
-                            format!("{} · v{} · {} theme(s)", ext.id, ext.version, ext.themes.len())
+                            format!(
+                                "{} · v{} · {} theme(s)",
+                                ext.id,
+                                ext.version,
+                                ext.themes.len()
+                            )
                         } else if has_native_web {
                             format!(
                                 "{} · v{} · Native Web/Tailwind/Auto-Tag Engine Active",
                                 ext.id, ext.version
                             )
                         } else if ext.has_js_runtime {
-                            format!("{} · v{} · VSIX (JS host disabled for low RAM)", ext.id, ext.version)
+                            format!(
+                                "{} · v{} · VSIX (JS host disabled for low RAM)",
+                                ext.id, ext.version
+                            )
                         } else {
                             format!("{} · v{} · Declarative VSIX", ext.id, ext.version)
                         };
@@ -860,9 +889,13 @@ impl ExtensionsPanel {
                                 if chip_hovered { 0x40 } else { 0x22 },
                             );
                             list_painter.rect_filled(chip_rect, CornerRadius::same(5), chip_bg);
-                            let chip_clip = list_painter.with_clip_rect(chip_rect.shrink2(Vec2::new(5.0, 0.0)));
+                            let chip_clip =
+                                list_painter.with_clip_rect(chip_rect.shrink2(Vec2::new(5.0, 0.0)));
                             chip_clip.galley(
-                                Pos2::new(chip_rect.min.x + 6.0, chip_rect.center().y - chip_galley.size().y * 0.5),
+                                Pos2::new(
+                                    chip_rect.min.x + 6.0,
+                                    chip_rect.center().y - chip_galley.size().y * 0.5,
+                                ),
                                 chip_galley,
                                 accent,
                             );
@@ -956,7 +989,8 @@ impl ExtensionsPanel {
         if let Some((path, label, ui_theme)) = apply_theme_request {
             match load_vscode_theme_file(&path, Some(&label), Some(&ui_theme)) {
                 Ok(loaded) => {
-                    self.status_banner = Some((format!("Applied theme \"{}\"", loaded.name), false));
+                    self.status_banner =
+                        Some((format!("Applied theme \"{}\"", loaded.name), false));
                     action = ExtensionsAction::ApplyTheme(loaded);
                 }
                 Err(err) => {

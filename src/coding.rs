@@ -244,11 +244,18 @@ pub fn build_toggle_comment_transaction(
             }
         }
     } else {
-        let insert_col = if min_indent == usize::MAX { 0 } else { min_indent };
+        let insert_col = if min_indent == usize::MAX {
+            0
+        } else {
+            min_indent
+        };
         let rep = format!("{prefix} ");
         let add_cols = grapheme_count(&rep);
         for (line_idx, _, _) in non_empty_lines {
-            edits.push(Edit::insert(Position::new(line_idx, insert_col), rep.clone()));
+            edits.push(Edit::insert(
+                Position::new(line_idx, insert_col),
+                rep.clone(),
+            ));
             if line_idx == cursor_before.line {
                 cursor_col_delta = add_cols as isize;
             }
