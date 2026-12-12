@@ -1493,14 +1493,24 @@ impl TeamRoom {
                         ParallelTaskResult::StoppedAll
                     }
                     res = tokio::time::timeout(timeout, executor.execute_turn_streaming(&agent, &prompt, chunk_tx)) => {
-                        if let Some(h) = fwd_handle {
-                            let _ = h.await;
-                        }
                         match res {
-                            Ok(Ok(text)) => ParallelTaskResult::Replied(text),
-                            Ok(Err(err)) => ParallelTaskResult::Error(err.to_string()),
+                            Ok(Ok(text)) => {
+                                if let Some(h) = fwd_handle {
+                                    let _ = h.await;
+                                }
+                                ParallelTaskResult::Replied(text)
+                            }
+                            Ok(Err(err)) => {
+                                if let Some(h) = fwd_handle {
+                                    let _ = h.await;
+                                }
+                                ParallelTaskResult::Error(err.to_string())
+                            }
                             Err(_) => {
                                 executor.cancel_agent(&agent);
+                                if let Some(h) = fwd_handle {
+                                    h.abort();
+                                }
                                 ParallelTaskResult::TimedOut
                             }
                         }
@@ -1654,12 +1664,12 @@ impl TeamRoom {
             }
             res = tokio::time::timeout(timeout, executor.execute_turn_streaming(agent, prompt, chunk_tx)) => res,
         };
-        if let Some(h) = fwd_handle {
-            let _ = h.await;
-        }
 
         match outcome {
             Ok(Ok(text)) => {
+                if let Some(h) = fwd_handle {
+                    let _ = h.await;
+                }
                 let role = self
                     .team
                     .find_member(agent)
@@ -1697,6 +1707,9 @@ impl TeamRoom {
                 TurnOutcome::Replied(text)
             }
             Ok(Err(err)) => {
+                if let Some(h) = fwd_handle {
+                    let _ = h.await;
+                }
                 emit(
                     event_tx,
                     RoomEvent::GuardBlocked {
@@ -1710,6 +1723,9 @@ impl TeamRoom {
             }
             Err(_) => {
                 executor.cancel_agent(agent);
+                if let Some(h) = fwd_handle {
+                    h.abort();
+                }
                 emit(
                     event_tx,
                     RoomEvent::AgentTimedOut {
@@ -2506,5 +2522,114 @@ members = ["codex", "opencode"]
             Some(RoomEvent::TurnChunk { ref channel, ref agent, ref text_delta })
                 if channel == "general" && agent == "agy" && text_delta == "hello"
         ));
+    }
+
+    struct HungStreamingExecutor {
+        held_senders: Mutex<Vec<mpsc::Sender<String>>>,
+        cancelled_agents: Mutex<Vec<String>>,
+    }
+
+    impl TurnExecutor for HungStreamingExecutor {
+        fn execute_turn<'a>(
+            &'a self,
+            agent_name: &'a str,
+            prompt: &'a str,
+        ) -> BoxFuture<'a, Result<String, AgentsError>> {
+            self.execute_turn_streaming(agent_name, prompt, None)
+        }
+
+        fn execute_turn_streaming<'a>(
+            &'a self,
+            _agent_name: &'a str,
+            _prompt: &'a str,
+            chunk_tx: Option<mpsc::Sender<String>>,
+        ) -> BoxFuture<'a, Result<String, AgentsError>> {
+            // Retain `chunk_tx` past timeout to simulate an ACP session whose driver task
+            // still owns a clone of `chunk_tx` when `per_agent_timeout` fires.
+            if let Some(tx) = chunk_tx {
+                self.held_senders.lock().expect("lock senders").push(tx);
+            }
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok("never".to_string())
+            })
+        }
+
+        fn cancel_agent(&self, agent_name: &str) {
+            self.cancelled_agents
+                .lock()
+                .expect("lock cancelled")
+                .push(agent_name.to_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_timeout_aborts_forwarder_without_deadlocking_in_single_and_parallel_modes() {
+        let mut team = test_team();
+        team.limits.per_agent_timeout_secs = 1;
+
+        // 1. Single-turn path (`Chat` mode -> `execute_single_turn`).
+        let mut room_chat = TeamRoom::new(team.clone(), default_compliance());
+        let exec_chat = HungStreamingExecutor {
+            held_senders: Mutex::new(Vec::new()),
+            cancelled_agents: Mutex::new(Vec::new()),
+        };
+        let (tx1, _rx1) = mpsc::channel(16);
+        let started = tokio::time::Instant::now();
+        let res1 = tokio::time::timeout(
+            Duration::from_secs(3),
+            room_chat.send_user_message(
+                "general",
+                "tsuna",
+                "@codex hang",
+                Some(TeamMode::Chat),
+                &exec_chat,
+                Some(&tx1),
+            ),
+        )
+        .await
+        .expect("single-turn timeout must not deadlock waiting on held chunk_tx")
+        .expect("run finishes");
+        assert!(matches!(
+            res1.outcome,
+            RunOutcome::StoppedByLoopGuard(LoopGuardViolation::AgentTimedOut { ref agent, .. })
+                if agent == "codex"
+        ));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(exec_chat
+            .cancelled_agents
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|a| a == "codex"));
+
+        // 2. Parallel fan-out path (`Parallel` mode -> `run_parallel_mode`).
+        let mut room_par = TeamRoom::new(team, default_compliance());
+        let exec_par = HungStreamingExecutor {
+            held_senders: Mutex::new(Vec::new()),
+            cancelled_agents: Mutex::new(Vec::new()),
+        };
+        let (tx2, _rx2) = mpsc::channel(16);
+        let started_par = tokio::time::Instant::now();
+        let res2 = tokio::time::timeout(
+            Duration::from_secs(3),
+            room_par.send_user_message(
+                "general",
+                "tsuna",
+                "@codex @agy hang",
+                Some(TeamMode::Parallel),
+                &exec_par,
+                Some(&tx2),
+            ),
+        )
+        .await
+        .expect("parallel timeout must not deadlock waiting on held chunk_tx")
+        .expect("run finishes");
+        assert!(matches!(
+            res2.outcome,
+            RunOutcome::StoppedByLoopGuard(LoopGuardViolation::AgentTimedOut { .. })
+        ));
+        assert!(started_par.elapsed() < Duration::from_secs(3));
+        assert!(exec_par.cancelled_agents.lock().expect("lock").len() >= 2);
     }
 }
