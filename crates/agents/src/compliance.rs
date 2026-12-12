@@ -87,6 +87,30 @@ impl OfficialProvider {
         }
     }
 
+    /// Default CLI subcommand/flags needed to start this official binary as an ACP stdio server.
+    ///
+    /// Used automatically when an [`AgentSpec`] or [`crate::TeamMember`] leaves `args` empty.
+    #[must_use]
+    pub const fn default_acp_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Agy => &["acp"],
+            Self::OpenCode => &["acp"],
+            Self::Codex => &["--acp"],
+            Self::Claude => &["acp"],
+        }
+    }
+
+    /// Default Safe Mode compliant authentication mode for automated ACP orchestration.
+    #[must_use]
+    pub const fn default_safe_auth(self) -> AuthMode {
+        match self {
+            Self::Codex => AuthMode::ChatGpt,
+            Self::Agy => AuthMode::Google,
+            Self::Claude => AuthMode::ApiKey,
+            Self::OpenCode => AuthMode::Other,
+        }
+    }
+
     /// Matches an executable filename against the strict official binary allowlist.
     ///
     /// On Windows, an optional `.exe` suffix is accepted; on all platforms, any
@@ -683,6 +707,13 @@ pub fn verify_command_name(
     }
 
     Ok(detected)
+}
+
+/// Fast, synchronous `PATH` probe checking whether `provider`'s official binary exists and
+/// is executable on disk (does not spawn any subprocess).
+#[must_use]
+pub fn probe_binary_on_path(provider: OfficialProvider) -> Option<PathBuf> {
+    resolve_executable_path(provider.binary_name()).ok()
 }
 
 /// Resolves an already allowlist-checked command to an executable path on disk.

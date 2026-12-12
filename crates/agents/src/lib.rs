@@ -16,12 +16,15 @@
 #![warn(missing_docs)]
 
 pub mod acp;
+pub mod assist;
 pub mod compliance;
 pub mod config;
 pub mod error;
 pub mod mcp;
 pub mod persistence;
+pub mod presets;
 pub mod router;
+pub mod skills;
 pub mod team;
 pub mod worktree;
 
@@ -30,12 +33,18 @@ pub use acp::{
     PermissionDecision, PermissionRequestEvent, PromptTurnResult, DEFAULT_EVENT_CHANNEL_CAPACITY,
     DEFAULT_PERMISSION_CHANNEL_CAPACITY,
 };
+pub use assist::{
+    build_code_action_prompt, build_inline_completion_prompt, compute_simple_diff,
+    extract_primary_code_block, parse_assist_response, AcpAssistExecutor, AssistEvent,
+    AssistExecutor, AssistRequest, AssistResponse, CodeActionKind, CodeAssistEngine, CodeContext,
+    DiffLine, InlineCompletionRequest, InlineCompletionResult,
+};
 pub use compliance::{
-    is_sensitive_env_key, redact_sensitive_text, redacted_env_map, verify_command_name,
-    ApprovedLaunch, AuthMode, BinaryVerifier, Clock, ComplianceGuard, LoginCommand,
-    OfficialProvider, OsBinaryVerifier, PauseReason, PolicyDecision, PolicyRule, PolicyStatus,
-    PolicyTable, ProviderRateConfig, RateGuard, RateGuardDefaults, RateGuardSnapshot, RatePermit,
-    SystemClock, VerifiedBinary, DEFAULT_POLICIES_TOML, MAX_IDLE_AUTO_PAUSE_SECS,
+    is_sensitive_env_key, probe_binary_on_path, redact_sensitive_text, redacted_env_map,
+    verify_command_name, ApprovedLaunch, AuthMode, BinaryVerifier, Clock, ComplianceGuard,
+    LoginCommand, OfficialProvider, OsBinaryVerifier, PauseReason, PolicyDecision, PolicyRule,
+    PolicyStatus, PolicyTable, ProviderRateConfig, RateGuard, RateGuardDefaults, RateGuardSnapshot,
+    RatePermit, SystemClock, VerifiedBinary, DEFAULT_POLICIES_TOML, MAX_IDLE_AUTO_PAUSE_SECS,
 };
 pub use config::{vimrs_config_dir, AgentSpec, AgentsConfig, DEFAULT_AGENT_COLOR};
 pub use error::{AgentsError, ComplianceError, RateGuardBlock};
@@ -48,10 +57,21 @@ pub use persistence::{
     LoadedChannelLog, PersistedAuthorKind, PersistedMessage, SavedAgentSession, SessionStore,
     TeamSessionManifest, SESSIONS_RELATIVE_DIR,
 };
+pub use presets::{
+    build_preset_team, default_member_for_provider, preferred_assist_provider,
+    probe_installed_providers_fast, probe_installed_providers_verified, DetectedProvider,
+    TeamPresetId,
+};
 pub use router::{
-    resolve_mentions, AcpSessionPool, ChannelContext, LoopGuard, LoopGuardViolation,
-    ManagedAgentPool, MentionResolution, MessageAuthor, RoomEvent, RoomMessage, RunOutcome,
-    RunSummary, StopController, StopSignal, TeamRoom, TurnExecutor, THAI_ALL_MENTION,
+    agent_event_to_turn_chunk, resolve_mentions, AcpSessionPool, ChannelContext, LoopGuard,
+    LoopGuardViolation, ManagedAgentPool, MentionResolution, MessageAuthor, PromptExtras,
+    RoomEvent, RoomMessage, RunOutcome, RunSummary, StopController, StopSignal, TeamRoom,
+    TurnExecutor, THAI_ALL_MENTION,
+};
+pub use skills::{
+    autocomplete_slash, parse_skill_markdown, parse_slash_command, render_skill_injection, Skill,
+    SkillDiscoveryReport, SkillMeta, SkillRegistry, SkillScope, SlashCommand, SlashCompletion,
+    SlashCompletionKind, MAX_SKILL_BODY_BYTES, MAX_SKILL_FILE_BYTES,
 };
 pub use team::{
     builtin_role_aliases, eq_mention_token, is_lead_role, ChannelConfig, MemberComplianceReport,

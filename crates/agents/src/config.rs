@@ -101,6 +101,36 @@ impl From<RawAgentSpec> for AgentSpec {
 }
 
 impl AgentSpec {
+    /// Returns the explicit or binary-inferred [`OfficialProvider`], if recognized.
+    #[must_use]
+    pub fn inferred_provider(&self) -> Option<OfficialProvider> {
+        self.provider.or_else(|| {
+            Path::new(&self.command)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(OfficialProvider::from_binary_name)
+        })
+    }
+
+    /// Returns the effective CLI arguments passed when launching this agent.
+    ///
+    /// If `self.args` is non-empty, returns it verbatim; otherwise falls back to
+    /// [`OfficialProvider::default_acp_args`] so empty-args configs connect to ACP cleanly.
+    #[must_use]
+    pub fn effective_args(&self) -> Vec<String> {
+        if !self.args.is_empty() {
+            return self.args.clone();
+        }
+        self.inferred_provider()
+            .map(|p| {
+                p.default_acp_args()
+                    .iter()
+                    .map(|arg| (*arg).to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Validates static configuration fields (non-empty name, valid `#RRGGBB` color).
     ///
     /// Note: Compliance checks (official binary allowlist, policy table, `--version`,
@@ -311,6 +341,9 @@ color = "#6366F1"
 
         let agy = cfg.find_by_name("agy").expect("agy present");
         assert_eq!(agy.auth, AuthMode::Google);
+        assert!(agy.args.is_empty());
+        assert_eq!(agy.effective_args(), vec!["acp"]);
+        assert_eq!(codex.effective_args(), vec!["--acp"]);
     }
 
     #[test]

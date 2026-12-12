@@ -197,6 +197,7 @@ pub struct PromptTurnResult {
 enum SessionCommand {
     Prompt {
         text: String,
+        chunk_tx: Option<mpsc::Sender<String>>,
         reply_tx: oneshot::Sender<Result<PromptTurnResult, AgentsError>>,
     },
     Shutdown,
@@ -320,6 +321,9 @@ impl AcpSession {
         let active_turn_text: Arc<std::sync::Mutex<Option<String>>> =
             Arc::new(std::sync::Mutex::new(None));
         let notif_turn_text = Arc::clone(&active_turn_text);
+        let active_chunk_tx: Arc<std::sync::Mutex<Option<mpsc::Sender<String>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let notif_chunk_tx = Arc::clone(&active_chunk_tx);
 
         let task_agent_name = agent_name.clone();
         let exit_agent_name = agent_name.clone();
@@ -340,11 +344,22 @@ impl AcpSession {
                     async move |notification: SessionNotification, _cx| {
                         if let SessionUpdate::AgentMessageChunk(chunk) = &notification.update {
                             if let ContentBlock::Text(text) = &chunk.content {
-                                let mut buf = notif_turn_text
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                if let Some(acc) = buf.as_mut() {
-                                    acc.push_str(&text.text);
+                                {
+                                    let mut buf = notif_turn_text
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if let Some(acc) = buf.as_mut() {
+                                        acc.push_str(&text.text);
+                                    }
+                                }
+                                if !text.text.is_empty() {
+                                    let chunk_sender = notif_chunk_tx
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .clone();
+                                    if let Some(tx) = chunk_sender {
+                                        let _ = tx.send(text.text.clone()).await;
+                                    }
                                 }
                             }
                         }
@@ -493,18 +508,34 @@ impl AcpSession {
                     // 3. Idle-zero-CPU command loop for session/prompt & shutdown.
                     while let Some(cmd) = cmd_rx.recv().await {
                         match cmd {
-                            SessionCommand::Prompt { text, reply_tx } => {
+                            SessionCommand::Prompt {
+                                text,
+                                chunk_tx,
+                                reply_tx,
+                            } => {
                                 {
                                     let mut buf = active_turn_text
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     *buf = Some(String::new());
                                 }
+                                {
+                                    let mut sink = active_chunk_tx
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    *sink = chunk_tx;
+                                }
                                 let prompt_req = PromptRequest::new(
                                     session_id.clone(),
                                     vec![ContentBlock::Text(TextContent::new(text))],
                                 );
                                 let outcome = connection.send_request(prompt_req).block_task().await;
+                                {
+                                    let mut sink = active_chunk_tx
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    *sink = None;
+                                }
                                 let collected_text = active_turn_text
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -622,10 +653,26 @@ impl AcpSession {
         &self,
         prompt: impl Into<String>,
     ) -> Result<PromptTurnResult, AgentsError> {
+        self.send_prompt_streaming(prompt, None).await
+    }
+
+    /// Sends an ACP `session/prompt` turn, forwarding incremental `AgentMessageChunk` text
+    /// deltas into `chunk_tx` in real time while also returning the full [`PromptTurnResult`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentsError::SessionClosed`] if the agent has exited, or
+    /// [`AgentsError::Protocol`] if the agent returned a JSON-RPC error.
+    pub async fn send_prompt_streaming(
+        &self,
+        prompt: impl Into<String>,
+        chunk_tx: Option<mpsc::Sender<String>>,
+    ) -> Result<PromptTurnResult, AgentsError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .send(SessionCommand::Prompt {
                 text: prompt.into(),
+                chunk_tx,
                 reply_tx,
             })
             .await
@@ -742,11 +789,26 @@ impl ManagedAgent {
         &self,
         prompt: impl Into<String>,
     ) -> Result<PromptTurnResult, AgentsError> {
+        self.send_prompt_streaming(prompt, None).await
+    }
+
+    /// Sends a prompt guarded by the mandatory [`RateGuard`], streaming live text chunks into
+    /// `chunk_tx` and returning both [`StopReason`] and the concatenated response text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentsError::RateLimited`] if Safe Mode Rate Guard blocks dispatch, or
+    /// [`AgentsError::Protocol`] / [`AgentsError::SessionClosed`] on ACP failures.
+    pub async fn send_prompt_streaming(
+        &self,
+        prompt: impl Into<String>,
+        chunk_tx: Option<mpsc::Sender<String>>,
+    ) -> Result<PromptTurnResult, AgentsError> {
         let provider = self.approved.binary.provider;
         let limits = &self.approved.rate_limits;
         let _permit = self.rate_guard.try_acquire(provider, limits)?;
 
-        match self.session.send_prompt_with_text(prompt).await {
+        match self.session.send_prompt_streaming(prompt, chunk_tx).await {
             Ok(result) => {
                 self.rate_guard.record_success(provider);
                 Ok(result)
@@ -877,9 +939,10 @@ impl AgentManager {
     ) -> Result<ManagedAgent, AgentsError> {
         spec.validate_syntax()?;
         let approved = self.compliance.authorize_launch(spec).await?;
+        let effective_args = spec.effective_args();
 
         let mut cmd = Command::new(&approved.binary.resolved_path);
-        cmd.args(&spec.args)
+        cmd.args(&effective_args)
             .envs(&spec.env)
             .current_dir(&cwd)
             .stdin(Stdio::piped())

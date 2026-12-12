@@ -1064,6 +1064,80 @@ impl Editor {
         self.replace_selection_or_insert(&normalized);
     }
 
+    /// Returns the active selected text and its half-open buffer [`Range`], supporting both
+    /// Vim Visual selections and Standard/mouse selections.
+    #[must_use]
+    pub fn selected_text_and_range(&self) -> Option<(String, Range)> {
+        let sel = self.visual_selection()?;
+        let buf = self.active_buffer();
+        let range = selection_to_half_open_range(buf, sel);
+        let start_byte = buf.pos_to_byte(range.start);
+        let end_byte = buf.pos_to_byte(range.end);
+        let text = buf.rope().byte_slice(start_byte..end_byte).to_string();
+        Some((text, range))
+    }
+
+    /// Replaces `range` in the active buffer with `text` as a single atomic [`Transaction`],
+    /// so a single `u` / `Ctrl+Z` cleanly undoes the entire AI code replacement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EditorError::Core`] if `range` is out of bounds for the active buffer.
+    pub fn replace_range(&mut self, range: Range, text: &str) -> Result<Position, EditorError> {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let buf_idx = self.active_buffer_index();
+        let win_idx = self.active_window_index();
+        let cursor_before = self.windows[win_idx].cursor.pos;
+        let cursor_after = position_after_insert(range.start, &normalized);
+
+        self.standard_selection = None;
+        if matches!(self.modal.mode(), Mode::Visual(_)) {
+            self.modal.set_mode(if self.config.editor.vim_mode {
+                Mode::Normal
+            } else {
+                Mode::Insert
+            });
+        }
+
+        let tx = Transaction::single(
+            Edit::replace(range, normalized),
+            cursor_before,
+            cursor_after,
+        );
+        let applied_pos = self.buffers[buf_idx].apply(tx)?;
+        let allow_eol = !self.config.editor.vim_mode || matches!(self.modal.mode(), Mode::Insert);
+        let ts = self.config.editor.tabstop.max(1);
+        let clamped = self.buffers[buf_idx].clamp_position(applied_pos, allow_eol);
+        self.windows[win_idx].cursor.pos = clamped;
+        self.windows[win_idx].cursor.desired_col = self.buffers[buf_idx].visual_col(clamped, ts);
+        let buf_id = self.buffers[buf_idx].id();
+        let active_id = self.active_window;
+        let version = self.buffers[buf_idx].version();
+        self.clamp_windows_for_buffer(buf_id, Some(active_id));
+        self.ensure_active_cursor_visible();
+        self.emit_event(&EditorEvent::BufferChanged {
+            buffer_id: buf_id,
+            version,
+        });
+        Ok(clamped)
+    }
+
+    /// Inserts `text` on a new line directly below 0-based `line` as a single atomic
+    /// [`Transaction`], so a single `u` / `Ctrl+Z` cleanly undoes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EditorError::Core`] if the underlying buffer edit fails.
+    pub fn insert_below_line(&mut self, line: usize, text: &str) -> Result<Position, EditorError> {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let buf_idx = self.active_buffer_index();
+        let target_line = line.min(self.buffers[buf_idx].len_lines().saturating_sub(1));
+        let end_col = self.buffers[buf_idx].line_grapheme_len(target_line);
+        let insert_pos = Position::new(target_line, end_col);
+        let payload = format!("\n{normalized}");
+        self.replace_range(Range::new(insert_pos, insert_pos), &payload)
+    }
+
     /// Clears any active mouse / Standard-mode selection.
     pub fn clear_selection(&mut self) {
         self.standard_selection = None;
@@ -3414,5 +3488,46 @@ mod tests {
         ed.handle_key(KeyEvent::char('x')).expect("rename tag");
         assert_eq!(ed.active_buffer().line_text(0).unwrap(), "<divx>");
         assert_eq!(ed.active_buffer().line_text(2).unwrap(), "</divx>");
+    }
+
+    #[test]
+    fn selected_text_replace_range_and_insert_below_line_are_atomic_and_undoable() {
+        let mut ed = Editor::with_text("fn add(a: i32, b: i32) -> i32 {\n    a - b\n}");
+        assert!(ed.selected_text_and_range().is_none());
+
+        // Select line 1 (`    a - b`) in Vim Visual Line mode (`jV`).
+        ed.handle_keys("jV").expect("visual line select");
+        let (selected, range) = ed
+            .selected_text_and_range()
+            .expect("visual selection returned");
+        assert_eq!(selected, "    a - b");
+
+        // Replace selected range atomically and verify single `undo_active` restores original.
+        ed.replace_range(range, "    a + b")
+            .expect("replace range");
+        assert_eq!(
+            ed.active_buffer().text(),
+            "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}"
+        );
+        assert_eq!(ed.mode(), Mode::Normal);
+
+        ed.undo_active();
+        assert_eq!(
+            ed.active_buffer().text(),
+            "fn add(a: i32, b: i32) -> i32 {\n    a - b\n}"
+        );
+
+        // Insert a test block below the final line and undo cleanly in one step.
+        ed.insert_below_line(2, "// inserted by AI\nfn test_add() {}")
+            .expect("insert below line");
+        assert_eq!(
+            ed.active_buffer().text(),
+            "fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n// inserted by AI\nfn test_add() {}"
+        );
+        ed.undo_active();
+        assert_eq!(
+            ed.active_buffer().text(),
+            "fn add(a: i32, b: i32) -> i32 {\n    a - b\n}"
+        );
     }
 }

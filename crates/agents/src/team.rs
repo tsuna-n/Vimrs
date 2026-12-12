@@ -372,6 +372,36 @@ impl From<RawTeamMember> for TeamMember {
 }
 
 impl TeamMember {
+    /// Returns the explicit or command-inferred [`OfficialProvider`], if recognized.
+    #[must_use]
+    pub fn inferred_provider(&self) -> Option<OfficialProvider> {
+        self.provider.or_else(|| {
+            Path::new(&self.command)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(OfficialProvider::from_binary_name)
+        })
+    }
+
+    /// Returns the effective CLI arguments passed when launching this member.
+    ///
+    /// If `self.args` is non-empty, returns it verbatim; otherwise falls back to
+    /// [`OfficialProvider::default_acp_args`] so empty-args team TOMLs speak ACP automatically.
+    #[must_use]
+    pub fn effective_args(&self) -> Vec<String> {
+        if !self.args.is_empty() {
+            return self.args.clone();
+        }
+        self.inferred_provider()
+            .map(|p| {
+                p.default_acp_args()
+                    .iter()
+                    .map(|arg| (*arg).to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Converts this team member into a Phase 1 [`AgentSpec`] for [`crate::AgentManager`].
     #[must_use]
     pub fn to_agent_spec(&self) -> AgentSpec {
@@ -380,7 +410,7 @@ impl TeamMember {
             provider: self.provider,
             auth: self.auth,
             command: self.command.clone(),
-            args: self.args.clone(),
+            args: self.effective_args(),
             env: self.env.clone(),
             color: self.color.clone(),
         }
