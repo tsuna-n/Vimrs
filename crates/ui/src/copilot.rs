@@ -71,6 +71,150 @@ pub struct CopilotSuggestion {
     pub extra_lines: usize,
 }
 
+impl CopilotSuggestion {
+    /// Constructs a [`CopilotSuggestion`] from raw `insert_text`, computing line preview metadata.
+    ///
+    /// Returns `None` if `insert_text` is empty.
+    #[must_use]
+    pub fn from_insert_text(
+        buffer_id: BufferId,
+        version: u64,
+        cursor: Position,
+        insert_text: String,
+    ) -> Option<Self> {
+        if insert_text.is_empty() {
+            return None;
+        }
+        let (first_line_preview, extra_lines) = compute_preview_metadata(&insert_text);
+        Some(Self {
+            buffer_id,
+            version,
+            cursor,
+            insert_text,
+            first_line_preview,
+            extra_lines,
+        })
+    }
+
+    /// Returns all lines of this suggestion for single-line or multi-line ghost-text rendering.
+    #[must_use]
+    pub fn ghost_preview_lines(&self) -> Vec<&str> {
+        if self.insert_text.is_empty() {
+            Vec::new()
+        } else {
+            self.insert_text.split('\n').collect()
+        }
+    }
+
+    /// Consumes and returns the next word/token chunk from this suggestion, updating the
+    /// remaining preview text, cursor anchor, and expected buffer version.
+    ///
+    /// Returns `None` when no text remains.
+    pub fn take_next_word(&mut self) -> Option<String> {
+        let (chunk, remainder) = next_word_chunk(&self.insert_text)?;
+        let accepted = chunk.to_owned();
+        let remaining = remainder.to_owned();
+
+        // Advance anchor cursor across any accepted graphemes / newlines.
+        let normalized = accepted.replace("\r\n", "\n").replace('\r', "\n");
+        let mut line = self.cursor.line;
+        let mut col = self.cursor.col_grapheme;
+        for part in normalized.split_inclusive('\n') {
+            if let Some(before_nl) = part.strip_suffix('\n') {
+                let _ = before_nl;
+                line = line.saturating_add(1);
+                col = 0;
+            } else {
+                col = col.saturating_add(part.chars().count());
+            }
+        }
+        self.cursor = Position::new(line, col);
+        self.version = self.version.saturating_add(1);
+        self.insert_text = remaining;
+        let (first, extra) = compute_preview_metadata(&self.insert_text);
+        self.first_line_preview = first;
+        self.extra_lines = extra;
+
+        Some(accepted)
+    }
+}
+
+/// Splits `text` into `(accepted_next_word_chunk, remaining_text)` for partial inline accept
+/// (`Alt+→`).
+///
+/// Consumes leading horizontal spaces (or a single leading newline plus indentation) together with
+/// the next contiguous identifier or punctuation token so every partial accept visibly advances.
+#[must_use]
+pub fn next_word_chunk(text: &str) -> Option<(&str, &str)> {
+    if text.is_empty() {
+        return None;
+    }
+
+    let mut idx = 0usize;
+    let bytes = text.as_bytes();
+
+    // Handle a single leading newline (CRLF or LF) plus following horizontal indentation.
+    if text.starts_with("\r\n") {
+        idx = 2;
+        while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
+            idx += 1;
+        }
+        if idx >= bytes.len() || matches!(bytes[idx], b'\n' | b'\r') {
+            return Some(text.split_at(idx));
+        }
+    } else if text.starts_with('\n') {
+        idx = 1;
+        while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
+            idx += 1;
+        }
+        if idx >= bytes.len() || matches!(bytes[idx], b'\n' | b'\r') {
+            return Some(text.split_at(idx));
+        }
+    } else {
+        // Consume leading horizontal whitespace on the current line.
+        while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
+            idx += 1;
+        }
+        if idx >= bytes.len() || matches!(bytes[idx], b'\n' | b'\r') {
+            return Some(text.split_at(idx));
+        }
+    }
+
+    let rest = &text[idx..];
+    let first = rest.chars().next()?;
+    let is_word_char = |c: char| c.is_alphanumeric() || c == '_';
+
+    if is_word_char(first) {
+        for ch in rest.chars() {
+            if is_word_char(ch) {
+                idx += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    } else {
+        for ch in rest.chars() {
+            if !is_word_char(ch) && !ch.is_whitespace() {
+                idx += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+
+    Some(text.split_at(idx))
+}
+
+fn compute_preview_metadata(insert_text: &str) -> (String, usize) {
+    if insert_text.is_empty() {
+        return (String::new(), 0);
+    }
+    let mut parts = insert_text.split('\n');
+    let first_line_preview = parts.next().unwrap_or("").to_owned();
+    let extra_lines = parts.count();
+    (first_line_preview, extra_lines)
+}
+
 #[derive(Debug)]
 struct PendingQuery {
     buffer_id: BufferId,
@@ -159,6 +303,40 @@ impl CopilotClient {
     /// Clears the current ghost-text suggestion (e.g. on `Esc` or accept).
     pub fn dismiss(&mut self) {
         self.suggestion = None;
+    }
+
+    /// Returns all preview lines of the current suggestion (empty if no suggestion is cached).
+    #[must_use]
+    pub fn ghost_preview_lines(&self) -> Vec<&str> {
+        self.suggestion
+            .as_ref()
+            .map_or_else(Vec::new, CopilotSuggestion::ghost_preview_lines)
+    }
+
+    /// Partially accepts the next word/token from the current ghost suggestion (`Alt+→`),
+    /// advancing the remaining ghost text cleanly or clearing it when exhausted.
+    pub fn accept_next_word(&mut self) -> Option<String> {
+        let accepted = self.suggestion.as_mut()?.take_next_word()?;
+        if self
+            .suggestion
+            .as_ref()
+            .is_some_and(|s| s.insert_text.is_empty())
+        {
+            self.suggestion = None;
+        }
+        Some(accepted)
+    }
+
+    /// Re-anchors the remaining ghost suggestion to the exact `(buffer_id, version, cursor)`
+    /// reported by the editor after inserting a partial word chunk.
+    pub fn reanchor_suggestion(&mut self, buffer_id: BufferId, version: u64, cursor: Position) {
+        if let Some(s) = self.suggestion.as_mut() {
+            if s.buffer_id == buffer_id {
+                s.version = version;
+                s.cursor = cursor;
+                self.last_requested_key = Some((buffer_id, version, cursor));
+            }
+        }
     }
 
     /// Ensures the background `copilot-language-server` matches `enabled`.
@@ -716,5 +894,65 @@ mod tests {
         let mut cursor = BufReader::new(wire.as_slice());
         let decoded = read_lsp_message(&mut cursor).unwrap();
         assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn ghost_preview_lines_and_partial_word_accept_preserve_full_text() {
+        let full = "fn sum(a: i32, b: i32) -> i32 {\n    a + b\n}";
+        let sug = CopilotSuggestion::from_insert_text(
+            BufferId(1),
+            10,
+            Position::new(4, 0),
+            full.to_owned(),
+        )
+        .expect("non-empty suggestion");
+
+        assert_eq!(
+            sug.ghost_preview_lines(),
+            vec!["fn sum(a: i32, b: i32) -> i32 {", "    a + b", "}"]
+        );
+        assert_eq!(sug.first_line_preview, "fn sum(a: i32, b: i32) -> i32 {");
+        assert_eq!(sug.extra_lines, 2);
+
+        let mut client = CopilotClient::new();
+        client.suggestion = Some(sug);
+        assert_eq!(client.ghost_preview_lines().len(), 3);
+
+        let first = client.accept_next_word().expect("first word");
+        assert_eq!(first, "fn");
+        let second = client.accept_next_word().expect("second word");
+        assert_eq!(second, " sum");
+
+        let mut reconstructed = format!("{first}{second}");
+        while let Some(chunk) = client.accept_next_word() {
+            reconstructed.push_str(&chunk);
+        }
+        assert_eq!(reconstructed, full);
+        assert!(client.ghost_preview_lines().is_empty());
+    }
+
+    #[test]
+    fn partial_word_accept_handles_newlines_unicode_and_reanchor() {
+        let full = "let ชื่อ = \"hi\";\n\nreturn ชื่อ;";
+        let mut client = CopilotClient::new();
+        client.suggestion = CopilotSuggestion::from_insert_text(
+            BufferId(2),
+            1,
+            Position::new(0, 0),
+            full.to_owned(),
+        );
+
+        let first = client.accept_next_word().expect("first chunk");
+        assert_eq!(first, "let");
+        client.reanchor_suggestion(BufferId(2), 5, Position::new(0, 3));
+        assert!(client
+            .active_suggestion(BufferId(2), 5, Position::new(0, 3))
+            .is_some());
+
+        let mut reconstructed = first;
+        while let Some(chunk) = client.accept_next_word() {
+            reconstructed.push_str(&chunk);
+        }
+        assert_eq!(reconstructed, full);
     }
 }
