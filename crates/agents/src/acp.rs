@@ -203,6 +203,43 @@ enum SessionCommand {
     Shutdown,
 }
 
+/// Configuration options for establishing an [`AcpSession`] over async byte streams.
+#[derive(Clone, Debug)]
+pub struct AcpSessionOptions {
+    /// Working directory passed to ACP `session/new` or `session/load`.
+    pub cwd: PathBuf,
+    /// Optional MCP server descriptors injected into the ACP session.
+    pub mcp_servers: Vec<McpServer>,
+    /// Optional previous ACP session ID to resume via `session/load` (falling back to `session/new`).
+    pub resume_session_id: Option<String>,
+}
+
+impl AcpSessionOptions {
+    /// Creates default [`AcpSessionOptions`] for `cwd` with no MCP servers or resumed session.
+    #[must_use]
+    pub const fn new(cwd: PathBuf) -> Self {
+        Self {
+            cwd,
+            mcp_servers: Vec::new(),
+            resume_session_id: None,
+        }
+    }
+
+    /// Attaches MCP server descriptors to inject into the ACP session.
+    #[must_use]
+    pub fn with_mcp_servers(mut self, mcp_servers: Vec<McpServer>) -> Self {
+        self.mcp_servers = mcp_servers;
+        self
+    }
+
+    /// Sets an optional previous session ID to resume via ACP `session/load`.
+    #[must_use]
+    pub fn with_resume_session_id(mut self, resume_session_id: Option<String>) -> Self {
+        self.resume_session_id = resume_session_id;
+        self
+    }
+}
+
 /// Active ACP v1 client session running over async byte streams.
 ///
 /// Consumes **0% CPU when idle** (parks on `tokio::sync::mpsc::Receiver::recv` and
@@ -279,34 +316,29 @@ impl AcpSession {
         W: AsyncWrite + Send + 'static,
         R: AsyncRead + Send + 'static,
     {
-        Self::connect_streams_resuming(
+        Self::connect_streams_with_options(
             agent_name,
             writer,
             reader,
-            cwd,
-            mcp_servers,
-            None,
+            AcpSessionOptions::new(cwd).with_mcp_servers(mcp_servers),
             event_tx,
             permission_tx,
         )
         .await
     }
 
-    /// Connects an ACP v1 client over `writer` and `reader`, injecting `mcp_servers` and
-    /// attempting ACP `session/load` when `resume_session_id` is `Some` and the agent
-    /// advertises `load_session`, falling back gracefully to `session/new`.
+    /// Connects an ACP v1 client over `writer` and `reader` using [`AcpSessionOptions`]
+    /// (working directory, optional `mcp_servers`, and optional `resume_session_id` via ACP
+    /// `session/load` when supported by the agent, falling back gracefully to `session/new`).
     ///
     /// # Errors
     ///
     /// Returns [`AgentsError`] if the ACP `initialize` or session setup fails or times out.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn connect_streams_resuming<W, R>(
+    pub async fn connect_streams_with_options<W, R>(
         agent_name: impl Into<String>,
         writer: W,
         reader: R,
-        cwd: PathBuf,
-        mcp_servers: Vec<McpServer>,
-        resume_session_id: Option<String>,
+        options: AcpSessionOptions,
         event_tx: mpsc::Sender<AgentEvent>,
         permission_tx: mpsc::Sender<PermissionRequestEvent>,
     ) -> Result<Self, AgentsError>
@@ -314,6 +346,11 @@ impl AcpSession {
         W: AsyncWrite + Send + 'static,
         R: AsyncRead + Send + 'static,
     {
+        let AcpSessionOptions {
+            cwd,
+            mcp_servers,
+            resume_session_id,
+        } = options;
         let agent_name = agent_name.into();
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(32);
         let (cancel_tx, mut cancel_rx) = mpsc::channel::<()>(8);
@@ -454,25 +491,21 @@ impl AcpSession {
                             .await;
                         (loaded_id, true)
                     } else {
-                        let new_session_req =
-                            NewSessionRequest::new(cwd).mcp_servers(mcp_servers);
-                        let session_resp = match connection
-                            .send_request(new_session_req)
-                            .block_task()
-                            .await
-                        {
-                            Ok(resp) => resp,
-                            Err(err) => {
-                                if let Some(tx) = ready_tx_inner
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .take()
-                                {
-                                    let _ = tx.send(Err(AgentsError::from(err.clone())));
+                        let new_session_req = NewSessionRequest::new(cwd).mcp_servers(mcp_servers);
+                        let session_resp =
+                            match connection.send_request(new_session_req).block_task().await {
+                                Ok(resp) => resp,
+                                Err(err) => {
+                                    if let Some(tx) = ready_tx_inner
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .take()
+                                    {
+                                        let _ = tx.send(Err(AgentsError::from(err.clone())));
+                                    }
+                                    return Err(err);
                                 }
-                                return Err(err);
-                            }
-                        };
+                            };
                         let _ = event_tx
                             .send(AgentEvent::SessionCreated {
                                 agent_name: task_agent_name.clone(),
@@ -505,10 +538,9 @@ impl AcpSession {
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 *sink = None;
                             }
-                            let _ = cancel_cx
-                                .send_notification(CancelNotification::new(
-                                    cancel_session_id.clone(),
-                                ));
+                            let _ = cancel_cx.send_notification(CancelNotification::new(
+                                cancel_session_id.clone(),
+                            ));
                         }
                         Ok(())
                     });
@@ -537,7 +569,8 @@ impl AcpSession {
                                     session_id.clone(),
                                     vec![ContentBlock::Text(TextContent::new(text))],
                                 );
-                                let outcome = connection.send_request(prompt_req).block_task().await;
+                                let outcome =
+                                    connection.send_request(prompt_req).block_task().await;
                                 {
                                     let mut sink = active_chunk_tx
                                         .lock()
@@ -983,13 +1016,14 @@ impl AgentManager {
             })
         });
 
-        let session = match AcpSession::connect_streams_resuming(
+        let session_options = AcpSessionOptions::new(cwd)
+            .with_mcp_servers(mcp_servers)
+            .with_resume_session_id(resume_session_id);
+        let session = match AcpSession::connect_streams_with_options(
             spec.name.clone(),
             stdin.compat_write(),
             stdout.compat(),
-            cwd,
-            mcp_servers,
-            resume_session_id,
+            session_options,
             event_tx.clone(),
             permission_tx,
         )
@@ -1039,7 +1073,11 @@ mod tests {
                     "Allow always",
                     PermissionOptionKind::AllowAlways,
                 ),
-                PermissionOption::new("reject-once", "Reject once", PermissionOptionKind::RejectOnce),
+                PermissionOption::new(
+                    "reject-once",
+                    "Reject once",
+                    PermissionOptionKind::RejectOnce,
+                ),
             ],
         )
     }

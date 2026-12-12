@@ -411,7 +411,9 @@ fn json_tool_result(value: &impl Serialize) -> Result<CallToolResult, McpError> 
 #[tool_router]
 impl RoomMcpServer {
     /// Lists all configured AI team members, their roles, Safe Mode eligibility, and claimed files.
-    #[tool(description = "List agents in the current AI team, their roles, Safe Mode compliance status, and claimed files")]
+    #[tool(
+        description = "List agents in the current AI team, their roles, Safe Mode compliance status, and claimed files"
+    )]
     async fn list_agents(&self) -> Result<CallToolResult, McpError> {
         let (team_name, mode, entries) = {
             let team = self
@@ -450,7 +452,9 @@ impl RoomMcpServer {
     }
 
     /// Asks another compliant agent a question while enforcing self-delegation, depth, and compliance guards.
-    #[tool(description = "Ask another compliant agent in the team a question (enforces Safe Mode compliance and delegation depth <= 3)")]
+    #[tool(
+        description = "Ask another compliant agent in the team a question (enforces Safe Mode compliance and delegation depth <= 3)"
+    )]
     async fn ask_agent(
         &self,
         Parameters(params): Parameters<AskAgentParams>,
@@ -592,10 +596,7 @@ impl RoomMcpServer {
         Parameters(params): Parameters<PostToRoomParams>,
     ) -> Result<CallToolResult, McpError> {
         if params.message.trim().is_empty() {
-            return Err(McpError::invalid_params(
-                "message must not be empty",
-                None,
-            ));
+            return Err(McpError::invalid_params("message must not be empty", None));
         }
 
         let channel = params
@@ -731,7 +732,9 @@ impl RoomMcpServer {
     }
 
     /// Releases advisory file locks previously claimed by the calling agent.
-    #[tool(description = "Release advisory file locks owned by the calling agent (omit paths to release all)")]
+    #[tool(
+        description = "Release advisory file locks owned by the calling agent (omit paths to release all)"
+    )]
     async fn release_files(
         &self,
         Parameters(params): Parameters<ReleaseFilesParams>,
@@ -1113,7 +1116,10 @@ name = "review"
                 }),
             ))
             .await;
-        assert!(ask_blocked.is_err(), "claude-sub must be blocked via MCP ask_agent");
+        assert!(
+            ask_blocked.is_err(),
+            "claude-sub must be blocked via MCP ask_agent"
+        );
 
         // Blocked by max delegation depth (> 3).
         let ask_too_deep = client
@@ -1127,7 +1133,10 @@ name = "review"
                 }),
             ))
             .await;
-        assert!(ask_too_deep.is_err(), "depth 4 must be blocked via MCP ask_agent");
+        assert!(
+            ask_too_deep.is_err(),
+            "depth 4 must be blocked via MCP ask_agent"
+        );
 
         // Blocked by self-delegation guard.
         let ask_self = client
@@ -1140,7 +1149,10 @@ name = "review"
                 }),
             ))
             .await;
-        assert!(ask_self.is_err(), "self-delegation must be blocked via MCP ask_agent");
+        assert!(
+            ask_self.is_err(),
+            "self-delegation must be blocked via MCP ask_agent"
+        );
 
         let _ = client.cancel().await;
         host.shutdown();

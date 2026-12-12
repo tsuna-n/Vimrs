@@ -284,9 +284,12 @@ fn windows_config_dir(appdata: Option<&OsStr>, userprofile: Option<&OsStr>) -> O
     if let Some(dir) = appdata.filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(dir).join("vimrs"));
     }
-    userprofile
-        .filter(|h| !h.is_empty())
-        .map(|h| PathBuf::from(h).join("AppData").join("Roaming").join("vimrs"))
+    userprofile.filter(|h| !h.is_empty()).map(|h| {
+        PathBuf::from(h)
+            .join("AppData")
+            .join("Roaming")
+            .join("vimrs")
+    })
 }
 
 #[cfg(test)]
@@ -330,7 +333,9 @@ color = "#6366F1"
         assert_eq!(codex.args, vec!["--acp"]);
         assert_eq!(codex.color, "#10B981");
 
-        let claude = cfg.find_by_name("CLAUDE-API").expect("case-insensitive lookup");
+        let claude = cfg
+            .find_by_name("CLAUDE-API")
+            .expect("case-insensitive lookup");
         assert_eq!(claude.provider, Some(OfficialProvider::Claude));
         assert_eq!(claude.auth, AuthMode::ApiKey);
 

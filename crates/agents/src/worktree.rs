@@ -165,9 +165,8 @@ impl WorktreeManager {
         worktree: &AgentWorktree,
         force: bool,
     ) -> Result<(), AgentsError> {
-        let repo_root = Self::find_repo_root(workspace_path).ok_or_else(|| {
-            AgentsError::Config("not inside a Git repository".to_string())
-        })?;
+        let repo_root = Self::find_repo_root(workspace_path)
+            .ok_or_else(|| AgentsError::Config("not inside a Git repository".to_string()))?;
 
         let mut cmd = Command::new("git");
         cmd.arg("-C").arg(&repo_root).args(["worktree", "remove"]);

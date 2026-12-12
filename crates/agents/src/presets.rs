@@ -15,6 +15,49 @@ use crate::compliance::{
 };
 use crate::team::{ChannelConfig, SafetyLevel, TeamConfig, TeamMember, TeamMode};
 
+/// High-level readiness classification for a [`DetectedProvider`], suitable for UI badges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProviderReadiness {
+    /// Binary is installed, policy-allowed, and required environment variables are configured.
+    Ready,
+    /// Binary is installed and policy-allowed, but a required API key env var is missing/empty.
+    NeedsApiKey,
+    /// Binary is installed, but `(provider, recommended_auth)` is blocked by Safe Mode policy.
+    PolicyBlocked,
+    /// Official CLI binary was not found on `PATH`.
+    NotInstalled,
+}
+
+impl ProviderReadiness {
+    /// Short human-readable badge label for UI status pills (zero emojis).
+    #[must_use]
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::Ready => "Ready",
+            Self::NeedsApiKey => "Needs API Key",
+            Self::PolicyBlocked => "Blocked",
+            Self::NotInstalled => "Not found",
+        }
+    }
+}
+
+/// Returns the environment variable required for `(provider, auth)` in Safe Mode, if any.
+///
+/// Safe Mode never reads OAuth tokens, cookies, or credential files on disk; this check only
+/// applies to explicit `AuthMode::ApiKey` configurations where the official CLI reads an API
+/// key from the process environment.
+#[must_use]
+pub const fn required_env_var_for_auth(
+    provider: OfficialProvider,
+    auth: AuthMode,
+) -> Option<&'static str> {
+    match (provider, auth) {
+        (OfficialProvider::Claude, AuthMode::ApiKey) => Some("ANTHROPIC_API_KEY"),
+        (OfficialProvider::Codex, AuthMode::ApiKey) => Some("OPENAI_API_KEY"),
+        _ => None,
+    }
+}
+
 /// Runtime detection and Safe Mode compliance summary for one official AI CLI provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetectedProvider {
@@ -30,6 +73,11 @@ pub struct DetectedProvider {
     pub recommended_auth: AuthMode,
     /// `true` if `(provider, recommended_auth)` is permitted by `policies.toml`.
     pub policy_allowed: bool,
+    /// `true` if all environment credentials required by `(provider, recommended_auth)`
+    /// (such as `ANTHROPIC_API_KEY` for `Claude` with `AuthMode::ApiKey`) are non-empty.
+    ///
+    /// Never reads, stores, or logs secret values — checks presence and non-emptiness only.
+    pub env_ready: bool,
     /// Human-readable Safe Mode policy or environment note.
     pub policy_note: String,
     /// Official interactive CLI login command for terminal auth.
@@ -37,10 +85,68 @@ pub struct DetectedProvider {
 }
 
 impl DetectedProvider {
-    /// Returns `true` if this provider is installed on disk and allowed in ACP orchestration.
+    /// Returns `true` if this provider is installed on disk, allowed by Safe Mode policy,
+    /// and has any required API key environment variables configured.
     #[must_use]
     pub const fn is_ready_for_orchestration(&self) -> bool {
-        self.installed && self.policy_allowed
+        self.installed && self.policy_allowed && self.env_ready
+    }
+
+    /// Returns `true` if this provider is installed and policy-allowed, but missing a required
+    /// API key environment variable (for example `ANTHROPIC_API_KEY` for `claude` + `api_key`).
+    #[must_use]
+    pub const fn needs_api_key(&self) -> bool {
+        self.installed && self.policy_allowed && !self.env_ready
+    }
+
+    /// Returns the environment variable required for `(provider, recommended_auth)`, if any.
+    #[must_use]
+    pub const fn required_env_var(&self) -> Option<&'static str> {
+        required_env_var_for_auth(self.provider, self.recommended_auth)
+    }
+
+    /// Classifies this provider into a [`ProviderReadiness`] state for UI badges and tooltips.
+    #[must_use]
+    pub const fn readiness(&self) -> ProviderReadiness {
+        if !self.installed {
+            ProviderReadiness::NotInstalled
+        } else if !self.policy_allowed {
+            ProviderReadiness::PolicyBlocked
+        } else if !self.env_ready {
+            ProviderReadiness::NeedsApiKey
+        } else {
+            ProviderReadiness::Ready
+        }
+    }
+
+    /// Concise status badge label (`"Ready"`, `"Needs API Key"`, `"Blocked"`, or `"Not found"`).
+    #[must_use]
+    pub const fn status_label(&self) -> &'static str {
+        self.readiness().badge_label()
+    }
+
+    /// Human-readable explanation when this provider is not ready, or `None` when ready.
+    #[must_use]
+    pub fn readiness_reason(&self) -> Option<String> {
+        match self.readiness() {
+            ProviderReadiness::Ready => None,
+            ProviderReadiness::NotInstalled => Some(format!(
+                "Official '{}' CLI binary not found on PATH.",
+                self.provider.binary_name()
+            )),
+            ProviderReadiness::PolicyBlocked => Some(self.policy_note.clone()),
+            ProviderReadiness::NeedsApiKey => {
+                if let Some(env_var) = self.required_env_var() {
+                    Some(format!(
+                        "Set {env_var} in the environment to use {} ({}) in orchestration.",
+                        self.provider.display_name(),
+                        self.recommended_auth
+                    ))
+                } else {
+                    Some("Required API key environment variable is not set.".to_string())
+                }
+            }
+        }
     }
 }
 
@@ -259,6 +365,13 @@ pub fn build_preset_team(
     }
 }
 
+fn env_var_is_non_empty(key: &str) -> bool {
+    std::env::var_os(key).is_some_and(|val| {
+        val.to_str()
+            .map_or(!val.is_empty(), |text| !text.trim().is_empty())
+    })
+}
+
 fn build_detected_provider(
     guard: &ComplianceGuard,
     provider: OfficialProvider,
@@ -266,6 +379,27 @@ fn build_detected_provider(
     binary_path: Option<PathBuf>,
     version: Option<String>,
 ) -> DetectedProvider {
+    build_detected_provider_with_env(
+        guard,
+        provider,
+        installed,
+        binary_path,
+        version,
+        env_var_is_non_empty,
+    )
+}
+
+fn build_detected_provider_with_env<F>(
+    guard: &ComplianceGuard,
+    provider: OfficialProvider,
+    installed: bool,
+    binary_path: Option<PathBuf>,
+    version: Option<String>,
+    env_is_non_empty: F,
+) -> DetectedProvider
+where
+    F: Fn(&str) -> bool,
+{
     let recommended_auth = provider.default_safe_auth();
     let decision = guard.evaluate_policy(provider, recommended_auth);
     let policy_allowed = decision.is_allowed();
@@ -276,11 +410,14 @@ fn build_detected_provider(
         | PolicyDecision::Blocked { reason, .. } => reason,
     };
 
-    if provider == OfficialProvider::Claude
-        && recommended_auth == AuthMode::ApiKey
-        && std::env::var_os("ANTHROPIC_API_KEY").is_none_or(|v| v.is_empty())
-    {
-        policy_note.push_str(" (requires ANTHROPIC_API_KEY in environment)");
+    let required_env = required_env_var_for_auth(provider, recommended_auth);
+    let env_ready = required_env.is_none_or(&env_is_non_empty);
+    if let Some(env_var) = required_env {
+        if !env_ready {
+            policy_note.push_str(&format!(
+                " (Needs API Key: requires {env_var} in environment)"
+            ));
+        }
     }
 
     DetectedProvider {
@@ -290,6 +427,7 @@ fn build_detected_provider(
         version,
         recommended_auth,
         policy_allowed,
+        env_ready,
         policy_note,
         login_command: provider.login_command(),
     }
@@ -314,16 +452,10 @@ fn ordered_ready_providers(detected: &[DetectedProvider]) -> Vec<OfficialProvide
     ready
 }
 
-fn build_members_for_preset(
-    preset: TeamPresetId,
-    ready: &[OfficialProvider],
-) -> Vec<TeamMember> {
+fn build_members_for_preset(preset: TeamPresetId, ready: &[OfficialProvider]) -> Vec<TeamMember> {
     match preset {
         TeamPresetId::QuickSolo => {
-            let provider = ready
-                .first()
-                .copied()
-                .unwrap_or(OfficialProvider::Agy);
+            let provider = ready.first().copied().unwrap_or(OfficialProvider::Agy);
             vec![default_member_for_provider(provider, "lead", true)]
         }
         TeamPresetId::SmartAuto => match ready {
@@ -375,7 +507,9 @@ fn build_members_for_preset(
                     false,
                 ),
             ],
-            many => assign_roles_to_providers(many, &["debugger", "reviewer", "tester", "architect"]),
+            many => {
+                assign_roles_to_providers(many, &["debugger", "reviewer", "tester", "architect"])
+            }
         },
         TeamPresetId::ParallelBrainstorm => match ready {
             [] => vec![
@@ -413,10 +547,7 @@ fn build_members_for_preset(
     }
 }
 
-fn assign_roles_to_providers(
-    providers: &[OfficialProvider],
-    roles: &[&str],
-) -> Vec<TeamMember> {
+fn assign_roles_to_providers(providers: &[OfficialProvider], roles: &[&str]) -> Vec<TeamMember> {
     providers
         .iter()
         .enumerate()
@@ -503,6 +634,7 @@ mod tests {
                     version: is_inst.then(|| format!("{} 1.0.0", provider.binary_name())),
                     recommended_auth: provider.default_safe_auth(),
                     policy_allowed: true,
+                    env_ready: true,
                     policy_note: "Allowed".to_string(),
                     login_command: provider.login_command(),
                 }
@@ -568,10 +700,7 @@ mod tests {
         assert_eq!(squad.members.len(), 4);
         assert_eq!(squad.limits, SafetyLevel::Strict.recommended_limits());
         assert_eq!(
-            squad
-                .find_member("codex")
-                .expect("codex present")
-                .args,
+            squad.find_member("codex").expect("codex present").args,
             vec!["--acp"]
         );
     }
@@ -587,6 +716,181 @@ mod tests {
                 "default safe auth for {} should be policy-allowed",
                 d.provider
             );
+            if d.provider != OfficialProvider::Claude {
+                assert!(
+                    d.env_ready,
+                    "default interactive auth for {} should not require an API key env var",
+                    d.provider
+                );
+            }
         }
+    }
+
+    #[test]
+    fn claude_env_ready_checks_anthropic_api_key_without_leaking_value() {
+        let guard = ComplianceGuard::new(PolicyTable::bundled_default().expect("policies"));
+
+        // Installed `claude` WITHOUT `ANTHROPIC_API_KEY` -> env_ready == false, NeedsApiKey.
+        let missing = build_detected_provider_with_env(
+            &guard,
+            OfficialProvider::Claude,
+            true,
+            Some(PathBuf::from("/usr/local/bin/claude")),
+            Some("claude 1.0.0".to_string()),
+            |_| false,
+        );
+        assert!(missing.installed);
+        assert!(missing.policy_allowed);
+        assert!(!missing.env_ready);
+        assert!(!missing.is_ready_for_orchestration());
+        assert!(missing.needs_api_key());
+        assert_eq!(missing.readiness(), ProviderReadiness::NeedsApiKey);
+        assert_eq!(missing.status_label(), "Needs API Key");
+        assert_eq!(missing.required_env_var(), Some("ANTHROPIC_API_KEY"));
+        assert!(missing.policy_note.contains("ANTHROPIC_API_KEY"));
+        assert!(missing
+            .readiness_reason()
+            .expect("reason present")
+            .contains("ANTHROPIC_API_KEY"));
+
+        // Installed `claude` WITH non-empty `ANTHROPIC_API_KEY` -> env_ready == true, Ready.
+        let configured = build_detected_provider_with_env(
+            &guard,
+            OfficialProvider::Claude,
+            true,
+            Some(PathBuf::from("/usr/local/bin/claude")),
+            Some("claude 1.0.0".to_string()),
+            |key| key == "ANTHROPIC_API_KEY",
+        );
+        assert!(configured.env_ready);
+        assert!(configured.is_ready_for_orchestration());
+        assert!(!configured.needs_api_key());
+        assert_eq!(configured.readiness(), ProviderReadiness::Ready);
+        assert_eq!(configured.status_label(), "Ready");
+        assert_eq!(configured.readiness_reason(), None);
+        assert!(!configured.policy_note.contains("Needs API Key"));
+
+        // Uninstalled `claude` without key -> NotInstalled (not NeedsApiKey).
+        let not_installed = build_detected_provider_with_env(
+            &guard,
+            OfficialProvider::Claude,
+            false,
+            None,
+            None,
+            |_| false,
+        );
+        assert!(!not_installed.env_ready);
+        assert!(!not_installed.is_ready_for_orchestration());
+        assert!(!not_installed.needs_api_key());
+        assert_eq!(not_installed.readiness(), ProviderReadiness::NotInstalled);
+        assert_eq!(not_installed.status_label(), "Not found");
+
+        // Policy-blocked installed provider -> PolicyBlocked ("Blocked").
+        let mut policy_blocked = configured.clone();
+        policy_blocked.policy_allowed = false;
+        assert!(!policy_blocked.is_ready_for_orchestration());
+        assert!(!policy_blocked.needs_api_key());
+        assert_eq!(policy_blocked.readiness(), ProviderReadiness::PolicyBlocked);
+        assert_eq!(policy_blocked.status_label(), "Blocked");
+        assert!(policy_blocked.readiness_reason().is_some());
+
+        // Verify env var mapping across all official providers & auth modes.
+        assert_eq!(
+            required_env_var_for_auth(OfficialProvider::Claude, AuthMode::ApiKey),
+            Some("ANTHROPIC_API_KEY")
+        );
+        assert_eq!(
+            required_env_var_for_auth(OfficialProvider::Codex, AuthMode::ApiKey),
+            Some("OPENAI_API_KEY")
+        );
+        assert_eq!(
+            required_env_var_for_auth(OfficialProvider::Codex, AuthMode::ChatGpt),
+            None
+        );
+        assert_eq!(
+            required_env_var_for_auth(OfficialProvider::Agy, AuthMode::Google),
+            None
+        );
+        assert_eq!(
+            required_env_var_for_auth(OfficialProvider::OpenCode, AuthMode::Other),
+            None
+        );
+    }
+
+    #[test]
+    fn smart_auto_and_assist_skip_installed_providers_missing_api_key() {
+        // agy + opencode ready, claude installed but missing ANTHROPIC_API_KEY.
+        let mut detected = mock_detected(&[
+            OfficialProvider::Agy,
+            OfficialProvider::OpenCode,
+            OfficialProvider::Claude,
+        ]);
+        for entry in &mut detected {
+            if entry.provider == OfficialProvider::Claude {
+                entry.env_ready = false;
+            }
+        }
+
+        let smart = build_preset_team(TeamPresetId::SmartAuto, &detected, SafetyLevel::Standard);
+        smart.validate().expect("smart team validates");
+        let names: Vec<&str> = smart.members.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["agy", "opencode"]);
+        assert!(
+            smart
+                .members
+                .iter()
+                .all(|m| m.provider != Some(OfficialProvider::Claude)),
+            "SmartAuto must skip installed claude when ANTHROPIC_API_KEY is missing"
+        );
+        assert_eq!(
+            preferred_assist_provider(&detected),
+            Some(OfficialProvider::Agy)
+        );
+
+        // When ONLY claude is installed and missing ANTHROPIC_API_KEY -> 0 ready providers.
+        let mut claude_only_unconfigured = mock_detected(&[OfficialProvider::Claude]);
+        for entry in &mut claude_only_unconfigured {
+            if entry.provider == OfficialProvider::Claude {
+                entry.env_ready = false;
+            }
+        }
+        assert_eq!(preferred_assist_provider(&claude_only_unconfigured), None);
+        let fallback_smart = build_preset_team(
+            TeamPresetId::SmartAuto,
+            &claude_only_unconfigured,
+            SafetyLevel::Standard,
+        );
+        assert!(
+            fallback_smart
+                .members
+                .iter()
+                .all(|m| m.provider != Some(OfficialProvider::Claude)),
+            "SmartAuto must not auto-include unconfigured claude even when it is the only installed CLI"
+        );
+
+        // Once ANTHROPIC_API_KEY is configured (`env_ready == true`), SmartAuto & Assist include claude!
+        for entry in &mut detected {
+            if entry.provider == OfficialProvider::Claude {
+                entry.env_ready = true;
+            }
+        }
+        let smart_with_key =
+            build_preset_team(TeamPresetId::SmartAuto, &detected, SafetyLevel::Standard);
+        let names_with_key: Vec<&str> = smart_with_key
+            .members
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect();
+        assert_eq!(names_with_key, vec!["agy", "opencode", "claude"]);
+
+        for entry in &mut claude_only_unconfigured {
+            if entry.provider == OfficialProvider::Claude {
+                entry.env_ready = true;
+            }
+        }
+        assert_eq!(
+            preferred_assist_provider(&claude_only_unconfigured),
+            Some(OfficialProvider::Claude)
+        );
     }
 }
