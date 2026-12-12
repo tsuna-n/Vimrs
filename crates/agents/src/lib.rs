@@ -29,9 +29,9 @@ pub mod team;
 pub mod worktree;
 
 pub use acp::{
-    resolve_permission_response, AcpSession, AgentEvent, AgentManager, ManagedAgent,
-    PermissionDecision, PermissionRequestEvent, PromptTurnResult, DEFAULT_EVENT_CHANNEL_CAPACITY,
-    DEFAULT_PERMISSION_CHANNEL_CAPACITY,
+    resolve_permission_response, AcpSession, AcpSessionOptions, AgentEvent, AgentManager,
+    ManagedAgent, PermissionDecision, PermissionRequestEvent, PromptTurnResult,
+    DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_PERMISSION_CHANNEL_CAPACITY,
 };
 pub use assist::{
     build_code_action_prompt, build_inline_completion_prompt, compute_simple_diff,
@@ -59,17 +59,18 @@ pub use persistence::{
 };
 pub use presets::{
     build_preset_team, default_member_for_provider, preferred_assist_provider,
-    probe_installed_providers_fast, probe_installed_providers_verified, DetectedProvider,
-    TeamPresetId,
+    probe_installed_providers_fast, probe_installed_providers_verified, required_env_var_for_auth,
+    DetectedProvider, ProviderReadiness, TeamPresetId,
 };
 pub use router::{
     agent_event_to_turn_chunk, resolve_mentions, AcpSessionPool, ChannelContext, LoopGuard,
     LoopGuardViolation, ManagedAgentPool, MentionResolution, MessageAuthor, PromptExtras,
     RoomEvent, RoomMessage, RunOutcome, RunSummary, StopController, StopSignal, TeamRoom,
-    TurnExecutor, THAI_ALL_MENTION,
+    TurnExecutor, UserMessageRequest, THAI_ALL_MENTION,
 };
 pub use skills::{
-    autocomplete_slash, parse_skill_markdown, parse_slash_command, render_skill_injection, Skill,
+    active_slash_token, autocomplete_slash, parse_embedded_skill_invocation, parse_skill_markdown,
+    parse_slash_command, render_skill_injection, ParsedSkillInvocation, Skill,
     SkillDiscoveryReport, SkillMeta, SkillRegistry, SkillScope, SlashCommand, SlashCompletion,
     SlashCompletionKind, MAX_SKILL_BODY_BYTES, MAX_SKILL_FILE_BYTES,
 };

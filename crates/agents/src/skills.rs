@@ -2,8 +2,8 @@
 //! routing, and prompt injection for Vimrs AI Team & Code Assist.
 //!
 //! # Discovery Precedence (Highest -> Lowest)
-//! 1. Workspace roots: `<ws>/.agents/skills`, `<ws>/.claude/skills`, `<ws>/.gemini/skills`,
-//!    `<ws>/.codex/skills`
+//! 1. Workspace roots: `<ws>/.agents/skills`, `<ws>/skills`, `<ws>/.claude/skills`,
+//!    `<ws>/.gemini/skills`, `<ws>/.codex/skills`, `<ws>/.opencode/skills`
 //! 2. User global roots: `~/.agents/skills`, `~/.claude/skills`, `~/.gemini/skills`,
 //!    `~/.gemini/config/skills`, `~/.codex/skills`, `~/.opencode/skills`,
 //!    `~/.config/opencode/skills`
@@ -164,14 +164,18 @@ impl SkillRegistry {
 
     /// Returns the default skill discovery roots ordered from highest to lowest precedence.
     #[must_use]
-    pub fn default_search_roots(workspace_root: Option<&Path>) -> Vec<(SkillScope, String, PathBuf)> {
+    pub fn default_search_roots(
+        workspace_root: Option<&Path>,
+    ) -> Vec<(SkillScope, String, PathBuf)> {
         let mut roots = Vec::new();
         if let Some(ws) = workspace_root {
             for rel in [
                 ".agents/skills",
+                "skills",
                 ".claude/skills",
                 ".gemini/skills",
                 ".codex/skills",
+                ".opencode/skills",
             ] {
                 roots.push((SkillScope::Workspace, rel.to_string(), ws.join(rel)));
             }
@@ -185,7 +189,10 @@ impl SkillRegistry {
                 ("~/.gemini/config/skills", &[".gemini", "config", "skills"]),
                 ("~/.codex/skills", &[".codex", "skills"]),
                 ("~/.opencode/skills", &[".opencode", "skills"]),
-                ("~/.config/opencode/skills", &[".config", "opencode", "skills"]),
+                (
+                    "~/.config/opencode/skills",
+                    &[".config", "opencode", "skills"],
+                ),
             ];
             for (label, parts) in user_entries {
                 let mut path = home.clone();
@@ -279,9 +286,7 @@ impl SkillRegistry {
             }
         }
 
-        report
-            .skills
-            .sort_by_key(|a| a.meta.name.to_lowercase());
+        report.skills.sort_by_key(|a| a.meta.name.to_lowercase());
         report
     }
 
@@ -427,21 +432,223 @@ pub enum SlashCommand {
 }
 
 const BUILTIN_SLASH_SPECS: [(&str, &str, Option<&str>); 7] = [
-    ("mode", "Switch team mode (chat, lead, debate, parallel)", Some("<chat|lead|debate|parallel>")),
-    ("connect", "Connect all agents or a specific member", Some("[agent]")),
+    (
+        "mode",
+        "Switch team mode (chat, lead, debate, parallel)",
+        Some("<chat|lead|debate|parallel>"),
+    ),
+    (
+        "connect",
+        "Connect all agents or a specific member",
+        Some("[agent]"),
+    ),
     ("stop", "Stop all active agent turns immediately", None),
     ("clear", "Clear messages in the current channel", None),
     ("skills", "Browse and reload local SKILL.md skills", None),
-    ("skill", "Invoke a local skill by name", Some("<name> [args]")),
+    (
+        "skill",
+        "Invoke a local skill by name",
+        Some("<name> [args]"),
+    ),
     ("help", "Show available slash commands and @mentions", None),
 ];
 
-/// Parses a `/...` composer command against built-in commands and `registry`.
+/// Parsed local skill invocation, supporting both plain `/<skill> [args]` and
+/// mention-targeted `@agent [@agent2 ...] /<skill> [args]` syntax.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedSkillInvocation {
+    /// Verbatim leading `@mention` prefix (e.g. `"@codex"`, `"@coder @reviewer"`),
+    /// or empty when the input started directly with `/`.
+    pub mention_prefix: String,
+    /// Individual cleaned leading `@mention` tokens in order (e.g. `["@codex"]`).
+    pub leading_mentions: Vec<String>,
+    /// Canonical skill name from [`SkillRegistry`].
+    pub skill_name: String,
+    /// User arguments following the `/<skill>` token (trimmed).
+    pub args: String,
+}
+
+impl ParsedSkillInvocation {
+    /// Returns `true` if one or more leading `@mentions` targeted specific agent(s).
+    #[must_use]
+    pub fn has_leading_mentions(&self) -> bool {
+        !self.leading_mentions.is_empty()
+    }
+
+    /// Formats the message text for [`crate::TeamRoom`] dispatch, preserving any leading
+    /// `@mentions` so target routing sends the skill strictly to the mentioned agent(s).
+    #[must_use]
+    pub fn dispatch_text(&self) -> String {
+        let body = if self.args.is_empty() {
+            format!(
+                "Apply local skill /{} to the current request.",
+                self.skill_name
+            )
+        } else {
+            self.args.clone()
+        };
+        if self.mention_prefix.is_empty() {
+            body
+        } else {
+            format!("{} {body}", self.mention_prefix)
+        }
+    }
+
+    /// Renders this invocation's `<skill ...>` prompt injection block from `registry`,
+    /// using only the clean user arguments (without duplicating leading `@mentions`).
+    #[must_use]
+    pub fn render_injection(&self, registry: &SkillRegistry) -> Option<String> {
+        let skill = registry.get(&self.skill_name)?;
+        Some(render_skill_injection(&[skill], &self.args))
+    }
+}
+
+/// Parses either a plain `/<skill> [args]` (or `/skill <name> [args]`) or an embedded
+/// mention-targeted `@agent [@agent2 ...] /<skill> [args]` invocation against `registry`.
 ///
-/// Returns `None` if `input` does not start with `/` (normal chat message).
+/// Only matches known skills registered in `registry` when preceded by leading `@mentions`,
+/// so URLs (`https://example.com/at-review`), Unix paths (`/usr/bin/env`), scoped package
+/// names (`@types/node`), and non-leading slashes (`@codex check /at-review`) are never
+/// falsely interpreted as skill invocations.
+#[must_use]
+pub fn parse_embedded_skill_invocation(
+    input: &str,
+    registry: &SkillRegistry,
+) -> Option<ParsedSkillInvocation> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (after_mentions_idx, leading_mentions) = scan_leading_mentions(trimmed);
+    let mention_prefix = trimmed[..after_mentions_idx].trim_end().to_string();
+    let remainder = &trimmed[after_mentions_idx..];
+
+    // If leading `@mentions` were present, require whitespace between the last mention and `/`.
+    if !leading_mentions.is_empty() {
+        let ws_len = remainder.len() - remainder.trim_start().len();
+        if ws_len == 0 {
+            return None;
+        }
+    }
+
+    let slash_part = remainder.trim_start();
+    let rest = slash_part.strip_prefix('/')?;
+    if rest.is_empty() {
+        return None;
+    }
+
+    let (cmd_raw, args_raw) = split_first_token(rest);
+    if cmd_raw.is_empty() || cmd_raw.contains('/') {
+        return None;
+    }
+    let cmd_lower = cmd_raw.to_ascii_lowercase();
+    let args = args_raw.trim();
+
+    if cmd_lower == "skill" {
+        if args.is_empty() {
+            return None;
+        }
+        let (skill_tok, skill_args) = split_first_token(args);
+        if skill_tok.is_empty() || skill_tok.contains('/') {
+            return None;
+        }
+        let skill = registry.get(skill_tok)?;
+        return Some(ParsedSkillInvocation {
+            mention_prefix,
+            leading_mentions,
+            skill_name: skill.meta.name.clone(),
+            args: skill_args.trim().to_string(),
+        });
+    }
+
+    // For plain `/...` lines (no leading mentions), built-in commands take precedence so
+    // `/mode debate`, `/stop`, `/clear`, `/connect`, `/skills`, `/help` are not shadowed.
+    if leading_mentions.is_empty() {
+        match cmd_lower.as_str() {
+            "stop" | "clear" | "skills" | "help" | "connect" => return None,
+            "mode" if parse_team_mode_token(args).is_some() => return None,
+            _ => {}
+        }
+    }
+
+    let skill = registry.get(cmd_raw)?;
+    Some(ParsedSkillInvocation {
+        mention_prefix,
+        leading_mentions,
+        skill_name: skill.meta.name.clone(),
+        args: args.to_string(),
+    })
+}
+
+/// Locates an active `/...` token being typed at the end of `input`, either at the start
+/// of the line (`"/at-r"`) or immediately after one or more leading `@mentions`
+/// (`"@codex /at-r"`, `"@coder @reviewer /"`).
+///
+/// Returns `Some((slash_byte_offset, token_after_slash, after_mentions))` while the user
+/// is still typing the command/skill token (no whitespace or nested `/` after `/`), or
+/// `None` otherwise.
+#[must_use]
+pub fn active_slash_token(input: &str) -> Option<(usize, &str, bool)> {
+    let leading_ws = input.len() - input.trim_start().len();
+    let trimmed_start = &input[leading_ws..];
+
+    if let Some(after_slash) = trimmed_start.strip_prefix('/') {
+        if !after_slash.chars().any(char::is_whitespace) && !after_slash.contains('/') {
+            return Some((leading_ws, after_slash, false));
+        }
+        return None;
+    }
+
+    if trimmed_start.starts_with('@') {
+        let (after_mentions_idx, mentions) = scan_leading_mentions(trimmed_start);
+        if mentions.is_empty() {
+            return None;
+        }
+        let remainder = &trimmed_start[after_mentions_idx..];
+        let ws_len = remainder.len() - remainder.trim_start().len();
+        if ws_len == 0 {
+            return None;
+        }
+        let candidate = &remainder[ws_len..];
+        if let Some(after_slash) = candidate.strip_prefix('/') {
+            if !after_slash.chars().any(char::is_whitespace) && !after_slash.contains('/') {
+                let slash_idx = leading_ws + after_mentions_idx + ws_len;
+                return Some((slash_idx, after_slash, true));
+            }
+        }
+    }
+
+    None
+}
+
+/// Parses a `/...` composer command or mention-targeted `@agent /<skill> [args]` invocation
+/// against built-in commands and `registry`.
+///
+/// - Plain `/...` lines parse built-in commands (`/mode`, `/connect`, `/stop`, `/clear`,
+///   `/skills`, `/skill`, `/help`), registered local skills (`/<skill-name>`), or
+///   [`SlashCommand::Unknown`].
+/// - Leading `@mention` lines (e.g. `@codex /at-review check this diff`) match registered
+///   local skills via [`parse_embedded_skill_invocation`] and preserve the leading `@mentions`
+///   inside [`SlashCommand::InvokeSkill::args`] so target routing is never lost. Unrecognized
+///   tokens or paths/URLs after `@mentions` return `None` (normal chat message).
+/// - Returns `None` for normal chat messages.
 #[must_use]
 pub fn parse_slash_command(input: &str, registry: &SkillRegistry) -> Option<SlashCommand> {
     let trimmed = input.trim();
+    if trimmed.starts_with('@') {
+        let inv = parse_embedded_skill_invocation(trimmed, registry)?;
+        let preserved_args = if inv.args.is_empty() {
+            inv.mention_prefix
+        } else {
+            format!("{} {}", inv.mention_prefix, inv.args)
+        };
+        return Some(SlashCommand::InvokeSkill {
+            name: inv.skill_name,
+            args: preserved_args,
+        });
+    }
+
     let rest = trimmed.strip_prefix('/')?;
     if rest.is_empty() {
         return None;
@@ -596,7 +803,11 @@ pub fn parse_skill_markdown(
 
     if let Some(fm) = frontmatter {
         let parsed = parse_frontmatter_map(fm);
-        name = parsed.scalars.get("name").cloned().filter(|s| !s.trim().is_empty());
+        name = parsed
+            .scalars
+            .get("name")
+            .cloned()
+            .filter(|s| !s.trim().is_empty());
         if let Some(desc) = parsed.scalars.get("description") {
             description = desc.trim().to_string();
         }
@@ -703,7 +914,13 @@ fn read_and_parse_skill_file(
         ));
     }
     let raw = fs::read_to_string(skill_file).map_err(|err| format!("read error: {err}"))?;
-    parse_skill_markdown(&raw, fallback_name, scope, source_label, skill_file.to_path_buf())
+    parse_skill_markdown(
+        &raw,
+        fallback_name,
+        scope,
+        source_label,
+        skill_file.to_path_buf(),
+    )
 }
 
 fn user_home_dir() -> Option<PathBuf> {
@@ -726,6 +943,41 @@ fn split_first_token(s: &str) -> (&str, &str) {
         Some(idx) => (&s[..idx], &s[idx..]),
         None => (s, ""),
     }
+}
+
+fn scan_leading_mentions(s: &str) -> (usize, Vec<String>) {
+    let mut cursor = 0usize;
+    let mut mentions = Vec::new();
+
+    loop {
+        let rest = &s[cursor..];
+        let ws_len = rest.len() - rest.trim_start().len();
+        let after_ws = &rest[ws_len..];
+        if !after_ws.starts_with('@') {
+            break;
+        }
+        let (tok, _) = split_first_token(after_ws);
+        if !is_valid_leading_mention_token(tok) {
+            break;
+        }
+        let cleaned = tok.trim_end_matches([',', ':', ';', '.', '!', '?']);
+        mentions.push(cleaned.to_string());
+        cursor += ws_len + tok.len();
+    }
+
+    (cursor, mentions)
+}
+
+fn is_valid_leading_mention_token(tok: &str) -> bool {
+    let Some(handle) = tok.strip_prefix('@') else {
+        return false;
+    };
+    let core = handle.trim_end_matches([',', ':', ';', '.', '!', '?']);
+    if core.is_empty() || core.contains('/') || core.contains('@') {
+        return false;
+    }
+    core.chars()
+        .any(|c| c.is_alphanumeric() || c == '_' || c == '-' || !c.is_ascii())
 }
 
 fn parse_team_mode_token(token: &str) -> Option<TeamMode> {
@@ -1068,7 +1320,11 @@ Run `<skill-dir>/scripts/check.py` first.
         );
         assert_eq!(reach.meta.version.as_deref(), Some("1.6.1"));
         assert_eq!(
-            reach.meta.metadata.get("opencode/slash").map(String::as_str),
+            reach
+                .meta
+                .metadata
+                .get("opencode/slash")
+                .map(String::as_str),
             Some("true")
         );
         assert!(reach
@@ -1205,7 +1461,10 @@ Body instructions
             Some(SlashCommand::Connect(Some("agy".to_string())))
         );
         assert_eq!(parse_slash_command("/stop", &reg), Some(SlashCommand::Stop));
-        assert_eq!(parse_slash_command("/clear", &reg), Some(SlashCommand::Clear));
+        assert_eq!(
+            parse_slash_command("/clear", &reg),
+            Some(SlashCommand::Clear)
+        );
         assert_eq!(
             parse_slash_command("/at-commit th", &reg),
             Some(SlashCommand::InvokeSkill {
@@ -1228,8 +1487,12 @@ Body instructions
         assert_eq!(ac[0].kind, SlashCompletionKind::Skill);
 
         let all_ac = autocomplete_slash("/", &reg);
-        assert!(all_ac.iter().any(|c| c.command == "mode" && c.kind == SlashCompletionKind::Builtin));
-        assert!(all_ac.iter().any(|c| c.command == "at-commit" && c.kind == SlashCompletionKind::Skill));
+        assert!(all_ac
+            .iter()
+            .any(|c| c.command == "mode" && c.kind == SlashCompletionKind::Builtin));
+        assert!(all_ac
+            .iter()
+            .any(|c| c.command == "at-commit" && c.kind == SlashCompletionKind::Skill));
 
         let s = reg.get("at-commit").expect("at-commit");
         let injected = render_skill_injection(&[s], "Thai commit message");
@@ -1244,5 +1507,197 @@ Body instructions
         let truncated = truncate_utf8_bytes(&big, MAX_SKILL_BODY_BYTES);
         assert!(truncated.contains("[skill body truncated"));
         assert!(truncated.len() < big.len());
+    }
+
+    #[test]
+    fn default_search_roots_cover_workspace_skills_and_global_dirs_deterministically() {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        let roots = SkillRegistry::default_search_roots(Some(ws.path()));
+        let labels: Vec<&str> = roots.iter().map(|(_, label, _)| label.as_str()).collect();
+
+        // Workspace roots take highest precedence, including both `.agents/skills` and `skills`.
+        assert_eq!(labels[0], ".agents/skills");
+        assert_eq!(labels[1], "skills");
+        assert!(labels.contains(&".claude/skills"));
+        assert!(labels.contains(&".gemini/skills"));
+        assert!(labels.contains(&".codex/skills"));
+        assert!(labels.contains(&".opencode/skills"));
+
+        // Global user roots appear after workspace roots (when HOME/USERPROFILE is set).
+        if user_home_dir().is_some() {
+            assert!(labels.contains(&"~/.agents/skills"));
+            assert!(labels.contains(&"~/.gemini/config/skills"));
+            assert!(labels.contains(&"~/.claude/skills"));
+            assert!(labels.contains(&"~/.codex/skills"));
+            assert!(labels.contains(&"~/.opencode/skills"));
+            assert!(labels.contains(&"~/.config/opencode/skills"));
+
+            let ws_pos = labels.iter().position(|l| *l == "skills").expect("skills");
+            let user_pos = labels
+                .iter()
+                .position(|l| *l == "~/.agents/skills")
+                .expect("user agents skills");
+            assert!(ws_pos < user_pos);
+        }
+
+        // Verify a skill placed under `<ws>/skills/<name>/SKILL.md` is discovered cleanly,
+        // and `.agents/skills` takes precedence over `skills` on duplicate names.
+        let ws_plain_skills = ws.path().join("skills/repo-helper");
+        let ws_agents_override = ws.path().join(".agents/skills/shared-skill");
+        let ws_plain_shadowed = ws.path().join("skills/shared-skill");
+        fs::create_dir_all(&ws_plain_skills).expect("mkdir ws skills");
+        fs::create_dir_all(&ws_agents_override).expect("mkdir ws .agents/skills");
+        fs::create_dir_all(&ws_plain_shadowed).expect("mkdir ws skills shadowed");
+        fs::write(
+            ws_plain_skills.join("SKILL.md"),
+            "---\nname: repo-helper\ndescription: Workspace skills dir test\n---\nHelper instructions",
+        )
+        .expect("write ws skill");
+        fs::write(
+            ws_agents_override.join("SKILL.md"),
+            "---\nname: shared-skill\ndescription: From .agents/skills\n---\nPreferred",
+        )
+        .expect("write override skill");
+        fs::write(
+            ws_plain_shadowed.join("SKILL.md"),
+            "---\nname: shared-skill\ndescription: From skills\n---\nShadowed",
+        )
+        .expect("write shadowed skill");
+        let ws_only_roots: Vec<_> = roots
+            .into_iter()
+            .filter(|(scope, _, _)| *scope == SkillScope::Workspace)
+            .collect();
+        let reg = SkillRegistry::from_report(SkillRegistry::discover_with_roots(&ws_only_roots));
+        let found = reg.get("repo-helper").expect("repo-helper discovered");
+        assert_eq!(found.meta.scope, SkillScope::Workspace);
+        assert_eq!(found.meta.source_label, "skills");
+        let shared = reg.get("shared-skill").expect("shared-skill discovered");
+        assert_eq!(shared.meta.source_label, ".agents/skills");
+        assert_eq!(shared.meta.description, "From .agents/skills");
+    }
+
+    #[test]
+    fn parses_embedded_skill_after_single_and_multiple_mentions_and_rejects_paths_and_urls() {
+        let skill_review = parse_skill_markdown(
+            "---\nname: at-review\ndescription: Code review\n---\nReview the diff.",
+            "at-review",
+            SkillScope::User,
+            "~/.agents/skills".to_string(),
+            PathBuf::from("/skills/at-review/SKILL.md"),
+        )
+        .expect("review skill");
+        let skill_simplify = parse_skill_markdown(
+            "---\nname: at-simplify\ndescription: Simplify code\n---\nSimplify carefully.",
+            "at-simplify",
+            SkillScope::User,
+            "~/.agents/skills".to_string(),
+            PathBuf::from("/skills/at-simplify/SKILL.md"),
+        )
+        .expect("simplify skill");
+        let reg = SkillRegistry::from_report(SkillDiscoveryReport {
+            skills: vec![skill_review, skill_simplify],
+            scanned_roots: Vec::new(),
+            warnings: Vec::new(),
+        });
+
+        // 1. Single leading mention + embedded `/skill` + args.
+        let single = parse_embedded_skill_invocation("@codex /at-review check this diff", &reg)
+            .expect("single targeted skill");
+        assert_eq!(single.mention_prefix, "@codex");
+        assert_eq!(single.leading_mentions, vec!["@codex"]);
+        assert_eq!(single.skill_name, "at-review");
+        assert_eq!(single.args, "check this diff");
+        assert!(single.has_leading_mentions());
+        assert_eq!(single.dispatch_text(), "@codex check this diff");
+
+        // `parse_slash_command` preserves the leading mention inside args!
+        assert_eq!(
+            parse_slash_command("@codex /at-review check this diff", &reg),
+            Some(SlashCommand::InvokeSkill {
+                name: "at-review".to_string(),
+                args: "@codex check this diff".to_string(),
+            })
+        );
+
+        // 2. Multiple leading mentions (including punctuation & no trailing args).
+        let multi = parse_embedded_skill_invocation("@coder @reviewer /at-simplify", &reg)
+            .expect("multi targeted skill");
+        assert_eq!(multi.mention_prefix, "@coder @reviewer");
+        assert_eq!(multi.leading_mentions, vec!["@coder", "@reviewer"]);
+        assert_eq!(multi.skill_name, "at-simplify");
+        assert_eq!(multi.args, "");
+        assert_eq!(
+            multi.dispatch_text(),
+            "@coder @reviewer Apply local skill /at-simplify to the current request."
+        );
+        assert_eq!(
+            parse_slash_command("@coder @reviewer /at-simplify", &reg),
+            Some(SlashCommand::InvokeSkill {
+                name: "at-simplify".to_string(),
+                args: "@coder @reviewer".to_string(),
+            })
+        );
+
+        // 3. Explicit `/skill <name> [args]` after leading Thai/punctuated mentions.
+        let thai_explicit =
+            parse_embedded_skill_invocation("@หัวหน้า, @นักพัฒนา: /skill at-review ตรวจโค้ด", &reg)
+                .expect("thai targeted explicit /skill");
+        assert_eq!(thai_explicit.mention_prefix, "@หัวหน้า, @นักพัฒนา:");
+        assert_eq!(thai_explicit.leading_mentions, vec!["@หัวหน้า", "@นักพัฒนา"]);
+        assert_eq!(thai_explicit.skill_name, "at-review");
+        assert_eq!(thai_explicit.args, "ตรวจโค้ด");
+        assert_eq!(thai_explicit.dispatch_text(), "@หัวหน้า, @นักพัฒนา: ตรวจโค้ด");
+
+        // 4. Plain `/skill args` continues working identically.
+        let plain =
+            parse_embedded_skill_invocation("/at-review check main.rs", &reg).expect("plain skill");
+        assert_eq!(plain.mention_prefix, "");
+        assert!(plain.leading_mentions.is_empty());
+        assert!(!plain.has_leading_mentions());
+        assert_eq!(plain.skill_name, "at-review");
+        assert_eq!(plain.args, "check main.rs");
+        assert_eq!(plain.dispatch_text(), "check main.rs");
+
+        // 5. Edge cases: URLs, file paths, npm scoped packages, non-leading slashes, unknown tokens.
+        for non_skill in [
+            "@codex check https://example.com/at-review",
+            "@codex https://example.com/at-review",
+            "@codex inspect crates/agents/src/skills.rs",
+            "@codex check /usr/local/bin/at-review",
+            "@codex /etc/hosts",
+            "@codex /at-review/subpath",
+            "@codex /nonexistent-skill foo",
+            "@codex check /at-review now",
+            "hello @codex /at-review",
+            "@types/node /at-review",
+            "@codex/at-review",
+            "@ /at-review",
+            "user@example.com /at-review",
+            "@codex /",
+        ] {
+            assert_eq!(
+                parse_embedded_skill_invocation(non_skill, &reg),
+                None,
+                "must NOT falsely parse '{non_skill}' as a skill invocation"
+            );
+            assert_eq!(
+                parse_slash_command(non_skill, &reg),
+                None,
+                "parse_slash_command must treat '{non_skill}' as normal chat text"
+            );
+        }
+
+        // 6. Active slash token detection for composer autocomplete after leading `@mentions`.
+        assert_eq!(active_slash_token("/at-r"), Some((0, "at-r", false)));
+        assert_eq!(active_slash_token("@codex /at-r"), Some((7, "at-r", true)));
+        assert_eq!(
+            active_slash_token("@coder @reviewer /"),
+            Some((17, "", true))
+        );
+        assert_eq!(active_slash_token("@codex /at-review args"), None);
+        assert_eq!(active_slash_token("@codex /usr/bin"), None);
+        assert_eq!(active_slash_token("@codex https://a.b/c"), None);
+        assert_eq!(active_slash_token("@codex check /at-r"), None);
+        assert_eq!(active_slash_token("@types/node"), None);
     }
 }

@@ -404,11 +404,7 @@ impl AcpAssistExecutor {
     /// Creates a lazy [`AcpAssistExecutor`] targeting `provider` with its default ACP arguments
     /// and Safe Mode authentication mode.
     #[must_use]
-    pub fn new(
-        provider: OfficialProvider,
-        cwd: PathBuf,
-        compliance: Arc<ComplianceGuard>,
-    ) -> Self {
+    pub fn new(provider: OfficialProvider, cwd: PathBuf, compliance: Arc<ComplianceGuard>) -> Self {
         let args: Vec<String> = provider
             .default_acp_args()
             .iter()
@@ -428,11 +424,7 @@ impl AcpAssistExecutor {
 
     /// Creates a lazy [`AcpAssistExecutor`] from an explicit [`AgentSpec`].
     #[must_use]
-    pub fn from_spec(
-        spec: AgentSpec,
-        cwd: PathBuf,
-        compliance: Arc<ComplianceGuard>,
-    ) -> Self {
+    pub fn from_spec(spec: AgentSpec, cwd: PathBuf, compliance: Arc<ComplianceGuard>) -> Self {
         Self {
             spec,
             cwd,
@@ -454,9 +446,7 @@ impl AcpAssistExecutor {
 
         // Drain ACP event notifications so the bounded event channel never backpressures;
         // streaming text chunks are delivered directly via `ManagedAgent::send_prompt_streaming`.
-        tokio::spawn(async move {
-            while event_rx.recv().await.is_some() {}
-        });
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
 
         // Code Assist runs read-only: reject unsolicited tool execution requests immediately
         // so inline actions never stall or modify files without user diff approval.
@@ -631,9 +621,7 @@ impl CodeAssistEngine {
             let handle = tokio::spawn(async move {
                 while let Some(delta) = cr.recv().await {
                     if !delta.is_empty() {
-                        let _ = out_tx
-                            .send(AssistEvent::Chunk { request_id, delta })
-                            .await;
+                        let _ = out_tx.send(AssistEvent::Chunk { request_id, delta }).await;
                     }
                 }
             });

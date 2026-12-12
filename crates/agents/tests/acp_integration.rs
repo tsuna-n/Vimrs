@@ -294,7 +294,12 @@ async fn agent_manager_compliance_guard_blocks_mock_and_noncompliant_specs() {
         color: "#EC4899".to_string(),
     };
     let err = manager
-        .spawn_agent(&oc_claude_sub, cwd.clone(), event_tx.clone(), perm_tx.clone())
+        .spawn_agent(
+            &oc_claude_sub,
+            cwd.clone(),
+            event_tx.clone(),
+            perm_tx.clone(),
+        )
         .await
         .expect_err("opencode+claude_subscription must be blocked");
     assert!(matches!(
@@ -380,11 +385,20 @@ reason = "Test policy for verified official shim."
         .spawn_agent(&spec, cwd, event_tx, perm_tx)
         .await
         .expect("verified codex shim should spawn");
-    assert_eq!(agent.approved_launch().binary.provider, OfficialProvider::Codex);
-    assert_eq!(agent.approved_launch().binary.version_output, "mock-acp-agent 0.1.0");
+    assert_eq!(
+        agent.approved_launch().binary.provider,
+        OfficialProvider::Codex
+    );
+    assert_eq!(
+        agent.approved_launch().binary.version_output,
+        "mock-acp-agent 0.1.0"
+    );
 
     // Round 1 succeeds.
-    let stop1 = agent.send_prompt("round 1").await.expect("round 1 succeeds");
+    let stop1 = agent
+        .send_prompt("round 1")
+        .await
+        .expect("round 1 succeeds");
     assert_eq!(stop1, StopReason::EndTurn);
 
     // Round 2 is blocked by mandatory RateGuard human checkpoint (checkpoint_every = 1).
@@ -678,20 +692,22 @@ async fn acp_session_load_resumes_saved_session_from_manifest_and_restores_jsonl
     let (event_tx, mut event_rx) = mpsc::channel(DEFAULT_EVENT_CHANNEL_CAPACITY);
     let (perm_tx, _perm_rx) = mpsc::channel(DEFAULT_PERMISSION_CHANNEL_CAPACITY);
 
-    let session = AcpSession::connect_streams_resuming(
+    let session = AcpSession::connect_streams_with_options(
         "codex",
         stdin.compat_write(),
         stdout.compat(),
-        workspace.path().to_path_buf(),
-        Vec::new(),
-        Some(prev_id),
+        vimrs_agents::AcpSessionOptions::new(workspace.path().to_path_buf())
+            .with_resume_session_id(Some(prev_id)),
         event_tx,
         perm_tx,
     )
     .await
     .expect("resume ACP session via session/load");
 
-    assert!(session.was_resumed(), "expected true ACP session/load resume");
+    assert!(
+        session.was_resumed(),
+        "expected true ACP session/load resume"
+    );
     assert_eq!(session.session_id(), "saved-session-777");
 
     // Confirm SessionResumed event was streamed.

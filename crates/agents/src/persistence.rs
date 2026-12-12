@@ -225,11 +225,7 @@ impl SessionStore {
     /// # Errors
     ///
     /// Returns [`AgentsError::Config`] if `team_name` or `channel` contains unsafe path segments.
-    pub fn channel_log_path(
-        &self,
-        team_name: &str,
-        channel: &str,
-    ) -> Result<PathBuf, AgentsError> {
+    pub fn channel_log_path(&self, team_name: &str, channel: &str) -> Result<PathBuf, AgentsError> {
         validate_safe_slug(team_name, "team_name")?;
         let norm_ch = channel.trim().trim_start_matches('#');
         validate_safe_slug(norm_ch, "channel")?;
@@ -412,7 +408,12 @@ impl SessionStore {
         let mut ctx = ChannelContext::new(norm_ch.to_string(), max_messages_in_ram);
         for persisted in &loaded.messages {
             let room_msg = persisted.to_room_message();
-            ctx.push(room_msg.author, room_msg.content, room_msg.depth, room_msg.round);
+            ctx.push(
+                room_msg.author,
+                room_msg.content,
+                room_msg.depth,
+                room_msg.round,
+            );
         }
         Ok((ctx, loaded))
     }
@@ -443,14 +444,19 @@ impl SessionStore {
     /// # Errors
     ///
     /// Returns [`AgentsError`] if the file exists but cannot be read or parsed.
-    pub fn load_manifest(&self, team_name: &str) -> Result<Option<TeamSessionManifest>, AgentsError> {
+    pub fn load_manifest(
+        &self,
+        team_name: &str,
+    ) -> Result<Option<TeamSessionManifest>, AgentsError> {
         let path = self.manifest_path(team_name)?;
         if !path.exists() {
             return Ok(None);
         }
         let raw = fs::read_to_string(&path)?;
         let manifest: TeamSessionManifest = serde_json::from_str(&raw).map_err(|err| {
-            AgentsError::Config(format!("invalid session_state.json for '{team_name}': {err}"))
+            AgentsError::Config(format!(
+                "invalid session_state.json for '{team_name}': {err}"
+            ))
         })?;
         Ok(Some(manifest))
     }
@@ -519,7 +525,10 @@ mod tests {
         let log_path = store
             .channel_log_path("web-squad", "general")
             .expect("log path");
-        let mut f = OpenOptions::new().append(true).open(&log_path).expect("open");
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .expect("open");
         writeln!(f, "{{partial-corrupt-line").expect("write corrupt line");
 
         // Verify raw file on disk NEVER contains the secret token.
