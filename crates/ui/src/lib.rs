@@ -19,12 +19,14 @@ pub mod extensions;
 pub mod grid;
 pub mod icons;
 pub mod input;
+pub mod markdown;
 pub mod overlay;
 pub mod runcode;
 pub mod settings;
 pub mod sidebar;
 pub mod statusline;
 pub mod topbar;
+pub mod ui_theme;
 pub mod watcher;
 
 pub use app::VimrsApp;
