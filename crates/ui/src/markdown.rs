@@ -6,12 +6,72 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex};
 
 use egui::text::LayoutJob;
 use egui::{Color32, CornerRadius, FontFamily, FontId, Margin, Stroke, TextFormat, Vec2};
+use lru::LruCache;
 
 use crate::icons::{paint_copy_icon, paint_insert_icon};
 use crate::ui_theme::{icon_button, with_alpha, AiPalette};
+
+/// Bounded LRU capacity for parsed Markdown AST blocks cached across UI frames.
+const MARKDOWN_AST_CACHE_CAP: usize = 256;
+
+type MarkdownAstLru = LruCache<(u64, u64), Arc<Vec<MarkdownBlock>>>;
+
+#[derive(Clone)]
+struct MarkdownAstCache {
+    inner: Arc<Mutex<MarkdownAstLru>>,
+}
+
+impl MarkdownAstCache {
+    fn for_ctx(ctx: &egui::Context) -> Self {
+        let id = egui::Id::new("vimrs_markdown_ast_cache_v1");
+        ctx.data_mut(|d| {
+            if let Some(existing) = d.get_temp::<Self>(id) {
+                return existing;
+            }
+            let cap = NonZeroUsize::new(MARKDOWN_AST_CACHE_CAP).unwrap_or(NonZeroUsize::MIN);
+            let fresh = Self {
+                inner: Arc::new(Mutex::new(LruCache::new(cap))),
+            };
+            d.insert_temp(id, fresh.clone());
+            fresh
+        })
+    }
+}
+
+fn hash_str_with_len(text: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    text.len().hash(&mut h);
+    text.hash(&mut h);
+    h.finish()
+}
+
+/// Parses Markdown content with a bounded 256-entry `LruCache<(salt_hash, text_hash), Arc<Vec<MarkdownBlock>>>`
+/// stored in `ctx` so 60ms streaming ticks reuse cached AST blocks in O(1).
+#[must_use]
+pub fn parse_markdown_cached(
+    ctx: &egui::Context,
+    salt_hash: u64,
+    text: &str,
+) -> Arc<Vec<MarkdownBlock>> {
+    let text_hash = hash_str_with_len(text);
+    let key = (salt_hash, text_hash);
+    let cache = MarkdownAstCache::for_ctx(ctx);
+    if let Ok(mut guard) = cache.inner.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return Arc::clone(hit);
+        }
+    }
+    let parsed = Arc::new(parse_markdown(text));
+    if let Ok(mut guard) = cache.inner.lock() {
+        guard.put(key, Arc::clone(&parsed));
+    }
+    parsed
+}
 
 /// Interactive action emitted from a rendered Markdown code block.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -384,10 +444,13 @@ pub fn render_markdown(
     text: &str,
     palette: &AiPalette,
 ) -> Option<MarkdownAction> {
-    let blocks = parse_markdown(text);
+    let mut salt_hasher = DefaultHasher::new();
+    id_salt.hash(&mut salt_hasher);
+    let salt_hash = salt_hasher.finish();
+    let blocks = parse_markdown_cached(ui.ctx(), salt_hash, text);
     let mut action: Option<MarkdownAction> = None;
 
-    ui.push_id(id_salt, |ui| {
+    ui.push_id(salt_hash, |ui| {
         ui.spacing_mut().item_spacing.y = 5.0;
 
         for (idx, block) in blocks.iter().enumerate() {

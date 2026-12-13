@@ -5,12 +5,17 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Stroke, Vec2};
+use tokio::sync::mpsc;
 use vimrs::config::Theme;
 
 use crate::grid::{snap_rect_to_pixels, snap_to_pixel, to_color32};
 use crate::icons::{paint_chevron_icon, paint_file_icon, paint_folder_icon, paint_plus_icon};
+use crate::worker_pool::UiWorkerPool;
+
+const SIDEBAR_WORKER_CAP: usize = 8;
 
 /// Default width of the collapsible sidebar in logical pixels.
 pub const SIDEBAR_WIDTH: f32 = 224.0;
@@ -50,7 +55,8 @@ pub enum SidebarAction {
     NewFile,
 }
 
-/// Stateful, lazy-loaded file explorer sidebar.
+/// Stateful, lazy-loaded file explorer sidebar backed by the shared [`UiWorkerPool`] so
+/// directory reads never block UI frames.
 #[derive(Debug)]
 pub struct FileSidebar {
     root: PathBuf,
@@ -58,18 +64,48 @@ pub struct FileSidebar {
     rows: Vec<SidebarRow>,
     scroll_offset: f32,
     loaded: bool,
+    loading: bool,
+    generation: u64,
+    worker_pool: Option<Arc<UiWorkerPool>>,
+    wake_ctx: Option<egui::Context>,
+    tx: mpsc::Sender<(u64, Vec<SidebarRow>)>,
+    rx: mpsc::Receiver<(u64, Vec<SidebarRow>)>,
 }
 
 impl FileSidebar {
     /// Creates a new [`FileSidebar`] rooted at `root` without eagerly reading disk.
     #[must_use]
     pub fn new(root: PathBuf) -> Self {
+        let (tx, rx) = mpsc::channel(SIDEBAR_WORKER_CAP);
         Self {
             root,
             expanded_dirs: HashSet::new(),
             rows: Vec::new(),
             scroll_offset: 0.0,
             loaded: false,
+            loading: false,
+            generation: 0,
+            worker_pool: None,
+            wake_ctx: None,
+            tx,
+            rx,
+        }
+    }
+
+    /// Binds the shared bounded [`UiWorkerPool`] so directory traversals execute off the UI thread.
+    pub fn set_worker_pool(&mut self, pool: Arc<UiWorkerPool>, wake: egui::Context) {
+        self.worker_pool = Some(pool);
+        self.wake_ctx = Some(wake);
+    }
+
+    /// Drains any completed background directory snapshot into [`FileSidebar::rows`].
+    pub fn poll_worker(&mut self) {
+        while let Ok((gen, next_rows)) = self.rx.try_recv() {
+            if gen == self.generation {
+                self.rows = next_rows;
+                self.loaded = true;
+                self.loading = false;
+            }
         }
     }
 
@@ -79,19 +115,42 @@ impl FileSidebar {
         &self.root
     }
 
-    /// Ensures the visible row list has been loaded at least once (lazy init).
+    /// Ensures the visible row list has been scheduled/loaded at least once (lazy init).
     pub fn ensure_loaded(&mut self) {
-        if !self.loaded {
+        self.poll_worker();
+        if !self.loaded && !self.loading {
             self.refresh();
         }
     }
 
-    /// Re-reads the root directory and any currently expanded subdirectories.
+    /// Re-reads the root directory and any currently expanded subdirectories asynchronously when
+    /// a worker pool is attached (never blocking the UI frame loop).
     pub fn refresh(&mut self) {
+        if let Some(pool) = self.worker_pool.as_ref() {
+            self.generation = self.generation.saturating_add(1);
+            let gen = self.generation;
+            let root = self.root.clone();
+            let expanded = self.expanded_dirs.clone();
+            let tx = self.tx.clone();
+            let wake = self.wake_ctx.clone();
+            self.loading = true;
+            pool.spawn_blocking_io(move || {
+                let mut rows = Vec::new();
+                collect_dir_entries(&root, 0, &expanded, &mut rows);
+                let _ = tx.try_send((gen, rows));
+                if let Some(ctx) = wake {
+                    ctx.request_repaint();
+                }
+            });
+            return;
+        }
+
+        // Synchronous fallback only for headless unit tests without a worker pool.
         self.rows.clear();
         let root = self.root.clone();
-        self.append_dir_entries(&root, 0);
+        collect_dir_entries(&root, 0, &self.expanded_dirs, &mut self.rows);
         self.loaded = true;
+        self.loading = false;
     }
 
     /// Scrolls the sidebar vertically by `delta_px` (positive scrolls down).
@@ -106,6 +165,8 @@ impl FileSidebar {
         self.rows.clear();
         self.rows.shrink_to_fit();
         self.loaded = false;
+        self.loading = false;
+        self.generation = self.generation.saturating_add(1);
     }
 
     /// Paints the macOS-styled file sidebar inside `rect` and handles folder/file clicks.
@@ -300,43 +361,48 @@ impl FileSidebar {
 
         (action, hovering_clickable)
     }
+}
 
-    fn append_dir_entries(&mut self, dir: &Path, depth: usize) {
-        let Ok(read_dir) = std::fs::read_dir(dir) else {
-            return;
-        };
-        let mut entries: Vec<(bool, String, PathBuf)> = Vec::new();
-        for entry in read_dir.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if IGNORED_DIRS.contains(&name.as_str()) {
-                continue;
-            }
-            let path = entry.path();
-            let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
-            entries.push((is_dir, name, path));
-            if entries.len() >= MAX_ENTRIES_PER_DIR {
-                break;
-            }
+fn collect_dir_entries(
+    dir: &Path,
+    depth: usize,
+    expanded_dirs: &HashSet<PathBuf>,
+    out_rows: &mut Vec<SidebarRow>,
+) {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<(bool, String, PathBuf)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if IGNORED_DIRS.contains(&name.as_str()) {
+            continue;
         }
+        let path = entry.path();
+        let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+        entries.push((is_dir, name, path));
+        if entries.len() >= MAX_ENTRIES_PER_DIR {
+            break;
+        }
+    }
 
-        // Folders first, then case-insensitive alphabetical order (Finder style).
-        entries.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+    // Folders first, then case-insensitive alphabetical order (Finder style).
+    entries.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+    });
+
+    for (is_dir, name, path) in entries {
+        let expanded = is_dir && expanded_dirs.contains(&path);
+        out_rows.push(SidebarRow {
+            path: path.clone(),
+            name,
+            depth,
+            is_dir,
+            expanded,
         });
-
-        for (is_dir, name, path) in entries {
-            let expanded = is_dir && self.expanded_dirs.contains(&path);
-            self.rows.push(SidebarRow {
-                path: path.clone(),
-                name,
-                depth,
-                is_dir,
-                expanded,
-            });
-            if expanded && depth < 6 {
-                self.append_dir_entries(&path, depth + 1);
-            }
+        if expanded && depth < 6 {
+            collect_dir_entries(&path, depth + 1, expanded_dirs, out_rows);
         }
     }
 }

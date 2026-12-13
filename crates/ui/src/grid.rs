@@ -1,13 +1,26 @@
 //! Custom `egui::Painter` monospace grid renderer for editor windows, line numbers,
 //! syntax-highlighted text, visual selections, search highlights, and modal cursor shapes.
 
+use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex};
+
+use lru::LruCache;
 use vimrs::config::Color;
 use vimrs::core::grapheme::{grapheme_display_width, next_grapheme_boundary};
-use vimrs::core::{Buffer, Position, Selection, SelectionKind};
+use vimrs::core::{Buffer, BufferId, Position, Selection, SelectionKind};
 use vimrs::ex::SearchMatch;
 use vimrs::modal::CursorShape;
 use vimrs::syntax::Span;
 use vimrs::{Editor, Window, WindowId};
+
+/// Maximum UTF-8 bytes materialized for a single line in the grid renderer (bounds UI RAM on multi-MB lines).
+const MAX_GRID_LINE_BYTES: usize = 16 * 1024;
+
+/// Bounded LRU row-layout cache capacity across visible editor viewports.
+const GRID_ROW_CACHE_CAP: usize = 512;
 
 /// Left horizontal padding in logical pixels between the gutter divider and text column 0.
 const TEXT_LEFT_PADDING: f32 = 10.0;
@@ -802,6 +815,82 @@ pub fn paint_window_and_cursor_rect(
     )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct GridRowKey {
+    buffer_id: BufferId,
+    version: u64,
+    line_idx: usize,
+    subrow_idx: usize,
+    scroll_col: usize,
+    visible_cols: usize,
+    wrap: bool,
+    tabstop: usize,
+    font_size_bits: u32,
+    ppp_bits: u32,
+    default_fg: [u8; 4],
+    search_match_fg: [u8; 4],
+    skip_cursor_grapheme: Option<usize>,
+    spans_hash: u64,
+    matches_hash: u64,
+}
+
+#[derive(Clone)]
+struct CachedTextRun {
+    start_col: usize,
+    color: egui::Color32,
+    galley: Arc<egui::Galley>,
+}
+
+/// Bounded LRU row-shaping cache stored inside `egui` context temp data.
+#[derive(Clone)]
+struct GridRowCache {
+    inner: Arc<Mutex<LruCache<GridRowKey, Arc<Vec<CachedTextRun>>>>>,
+}
+
+impl GridRowCache {
+    fn for_ctx(ctx: &egui::Context) -> Self {
+        let id = egui::Id::new("vimrs_grid_row_cache_v1");
+        ctx.data_mut(|d| {
+            if let Some(existing) = d.get_temp::<Self>(id) {
+                return existing;
+            }
+            let cap = NonZeroUsize::new(GRID_ROW_CACHE_CAP).unwrap_or(NonZeroUsize::MIN);
+            let fresh = Self {
+                inner: Arc::new(Mutex::new(LruCache::new(cap))),
+            };
+            d.insert_temp(id, fresh.clone());
+            fresh
+        })
+    }
+}
+
+fn hash_line_spans(spans: &[(usize, usize, egui::Color32)]) -> u64 {
+    if spans.is_empty() {
+        return 0;
+    }
+    let mut h = DefaultHasher::new();
+    spans.len().hash(&mut h);
+    for &(s, e, c) in spans {
+        s.hash(&mut h);
+        e.hash(&mut h);
+        c.to_array().hash(&mut h);
+    }
+    h.finish()
+}
+
+fn hash_line_matches(matches: &[(usize, usize)]) -> u64 {
+    if matches.is_empty() {
+        return 0;
+    }
+    let mut h = DefaultHasher::new();
+    matches.len().hash(&mut h);
+    for &(s, e) in matches {
+        s.hash(&mut h);
+        e.hash(&mut h);
+    }
+    h.finish()
+}
+
 /// Paints a single editor [`vimrs::Window`] using precomputed syntax `spans` (avoiding per-frame
 /// tree-sitter re-queries and allocations when buffer content and scroll position are unchanged).
 #[must_use]
@@ -809,7 +898,7 @@ pub fn paint_window_and_cursor_rect(
 pub fn paint_window_with_spans(
     painter: &egui::Painter,
     rect: egui::Rect,
-    editor: &Editor,
+    editor: &mut Editor,
     window_id: WindowId,
     is_active: bool,
     metrics: GridMetrics,
@@ -911,6 +1000,12 @@ pub fn paint_window_with_spans(
 
     // Reusable ASCII run buffer across all visible lines to minimize per-frame heap allocations.
     let mut ascii_run = String::with_capacity(128);
+    let row_cache = GridRowCache::for_ctx(painter.ctx());
+    let buffer_id = buffer.id();
+    let buffer_version = buffer.version();
+    let effective_scroll_col = if config.wrap { 0 } else { window.scroll_col };
+    let font_size_bits = font_size.to_bits();
+    let ppp_bits = ppp.to_bits();
 
     let mut rendered_cursor_rect: Option<egui::Rect> = None;
     let mut visual_row = 0usize;
@@ -920,8 +1015,21 @@ pub fn paint_window_with_spans(
         let bucket_idx = line_idx - start_line;
         let line_spans = span_buckets.get(bucket_idx).map_or(&[][..], Vec::as_slice);
         let line_matches = match_buckets.get(bucket_idx).map_or(&[][..], Vec::as_slice);
+        let spans_hash = hash_line_spans(line_spans);
+        let matches_hash = hash_line_matches(line_matches);
 
-        let line_text = buffer.line_text(line_idx).unwrap_or_default();
+        let line_bytes = buffer.rope().line(line_idx).len_bytes();
+        let line_text: Cow<'_, str> = if line_bytes <= MAX_GRID_LINE_BYTES {
+            buffer
+                .borrow_line_without_newline(line_idx)
+                .unwrap_or(Cow::Borrowed(""))
+        } else {
+            Cow::Owned(
+                buffer
+                    .line_byte_window(line_idx, 0, MAX_GRID_LINE_BYTES)
+                    .unwrap_or_default(),
+            )
+        };
         let max_vcol = if config.wrap {
             None
         } else {
@@ -1028,7 +1136,7 @@ pub fn paint_window_with_spans(
                 }
             }
 
-            // 4. Visual selection & search match background highlights.
+            // 4. Visual selection & search match background highlights (coalesced horizontally per row).
             if line_sel == LineSelection::FullLine {
                 painter.rect_filled(row_rect, egui::CornerRadius::ZERO, selection_bg);
             }
@@ -1036,54 +1144,88 @@ pub fn paint_window_with_spans(
             let mut row_end_col = 0usize;
             let mut active_block_cursor_cell: Option<(&VisualCell<'_>, egui::Rect)> = None;
             let mut cursor_rect_on_row: Option<egui::Rect> = None;
+            let mut sel_run: Option<(usize, usize)> = None;
+            let mut match_run: Option<(usize, usize)> = None;
+            let mut bracket_rects: Vec<egui::Rect> = Vec::new();
+
+            let flush_bg_run = |run: Option<(usize, usize)>,
+                                corner: egui::CornerRadius,
+                                color: egui::Color32| {
+                if let Some((start_c, end_c)) = run {
+                    if end_c > start_c {
+                        let x = text_origin_x + start_c as f32 * metrics.cell_width;
+                        let w = (end_c - start_c) as f32 * metrics.cell_width;
+                        let run_rect = snap_rect_to_pixels(
+                            egui::Rect::from_min_size(
+                                egui::Pos2::new(x, row_y),
+                                egui::Vec2::new(w, metrics.cell_height),
+                            ),
+                            ppp,
+                        );
+                        painter.rect_filled(run_rect, corner, color);
+                    }
+                }
+            };
 
             for cell in row_cells {
                 let cell_w = cell.width.max(1);
                 row_end_col = row_end_col.max(cell.row_col + cell_w);
 
-                let cell_x = text_origin_x + cell.row_col as f32 * metrics.cell_width;
-                let cell_rect = snap_rect_to_pixels(
-                    egui::Rect::from_min_size(
-                        egui::Pos2::new(cell_x, row_y),
-                        egui::Vec2::new(cell_w as f32 * metrics.cell_width, metrics.cell_height),
-                    ),
-                    ppp,
-                );
-
                 if line_sel != LineSelection::None
                     && line_sel != LineSelection::FullLine
                     && line_sel.contains_cell(cell.grapheme_idx, cell.logical_vcol, cell_w)
                 {
-                    painter.rect_filled(cell_rect, egui::CornerRadius::ZERO, selection_bg);
+                    if let Some((_, ref mut end_col)) = sel_run {
+                        if *end_col == cell.row_col {
+                            *end_col = cell.row_col + cell_w;
+                        } else {
+                            flush_bg_run(sel_run.take(), egui::CornerRadius::ZERO, selection_bg);
+                            sel_run = Some((cell.row_col, cell.row_col + cell_w));
+                        }
+                    } else {
+                        sel_run = Some((cell.row_col, cell.row_col + cell_w));
+                    }
                 }
 
                 if is_in_search_match(line_matches, cell.grapheme_idx) {
-                    painter.rect_filled(cell_rect, egui::CornerRadius::same(2), search_match_bg);
+                    if let Some((_, ref mut end_col)) = match_run {
+                        if *end_col == cell.row_col {
+                            *end_col = cell.row_col + cell_w;
+                        } else {
+                            flush_bg_run(
+                                match_run.take(),
+                                egui::CornerRadius::same(2),
+                                search_match_bg,
+                            );
+                            match_run = Some((cell.row_col, cell.row_col + cell_w));
+                        }
+                    } else {
+                        match_run = Some((cell.row_col, cell.row_col + cell_w));
+                    }
                 }
 
                 // Matching bracket pair outline (`()`, `[]`, `{}`).
                 if let Some((b1, b2)) = matching_brackets {
                     let here = Position::new(line_idx, cell.grapheme_idx);
                     if here == b1 || here == b2 {
-                        let accent = to_color32(ui_colors.split_border_active);
-                        let fill = egui::Color32::from_rgba_unmultiplied(
-                            accent.r(),
-                            accent.g(),
-                            accent.b(),
-                            if is_light { 0x22 } else { 0x2A },
+                        let cell_x = text_origin_x + cell.row_col as f32 * metrics.cell_width;
+                        let cell_rect = snap_rect_to_pixels(
+                            egui::Rect::from_min_size(
+                                egui::Pos2::new(cell_x, row_y),
+                                egui::Vec2::new(
+                                    cell_w as f32 * metrics.cell_width,
+                                    metrics.cell_height,
+                                ),
+                            ),
+                            ppp,
                         );
-                        painter.rect_filled(cell_rect, egui::CornerRadius::same(3), fill);
-                        painter.rect_stroke(
-                            cell_rect,
-                            egui::CornerRadius::same(3),
-                            egui::Stroke::new(1.0_f32 / ppp, accent.linear_multiply(0.85)),
-                            egui::StrokeKind::Inside,
-                        );
+                        bracket_rects.push(cell_rect);
                     }
                 }
 
                 if is_cursor_line && cell.grapheme_idx == window.cursor.pos.col_grapheme {
                     cursor_painted_on_line = true;
+                    let cell_x = text_origin_x + cell.row_col as f32 * metrics.cell_width;
                     let cur_w = if cell.is_tab { 1 } else { cell_w };
                     let cur_cell_rect = snap_rect_to_pixels(
                         egui::Rect::from_min_size(
@@ -1100,98 +1242,174 @@ pub fn paint_window_with_spans(
                 }
             }
 
-            // Highlight EOL cell for multi-line Char visual selections (so empty/short lines show selection).
+            // Highlight EOL cell for multi-line Char visual selections (coalesced when contiguous).
             if subrow_idx == last_subrow_idx {
                 if let LineSelection::GraphemeRange {
                     include_eol: true, ..
                 } = line_sel
                 {
                     if row_end_col < layout.visible_cols {
-                        let eol_x = text_origin_x + row_end_col as f32 * metrics.cell_width;
-                        let eol_rect = snap_rect_to_pixels(
-                            egui::Rect::from_min_size(
-                                egui::Pos2::new(eol_x, row_y),
-                                egui::Vec2::new(metrics.cell_width, metrics.cell_height),
-                            ),
-                            ppp,
-                        );
-                        painter.rect_filled(eol_rect, egui::CornerRadius::ZERO, selection_bg);
+                        if let Some((_, ref mut end_col)) = sel_run {
+                            if *end_col == row_end_col {
+                                *end_col = row_end_col + 1;
+                            } else {
+                                flush_bg_run(
+                                    sel_run.take(),
+                                    egui::CornerRadius::ZERO,
+                                    selection_bg,
+                                );
+                                sel_run = Some((row_end_col, row_end_col + 1));
+                            }
+                        } else {
+                            sel_run = Some((row_end_col, row_end_col + 1));
+                        }
                     }
                 }
             }
 
-            // 5. Text glyphs: batch contiguous single-width ASCII runs with the same color,
-            //    and place non-ASCII graphemes (Thai combining clusters, CJK, emoji) at their
-            //    exact grid cell coordinate to prevent column drift.
-            ascii_run.clear();
-            let mut run_start_col = 0usize;
-            let mut run_next_col = 0usize;
-            let mut run_color = default_fg;
+            flush_bg_run(sel_run.take(), egui::CornerRadius::ZERO, selection_bg);
+            flush_bg_run(
+                match_run.take(),
+                egui::CornerRadius::same(2),
+                search_match_bg,
+            );
 
-            let flush_run = |run: &mut String, start_col: usize, color: egui::Color32| {
-                if run.is_empty() {
-                    return;
-                }
-                let x = text_origin_x + start_col as f32 * metrics.cell_width;
-                painter.text(
-                    egui::Pos2::new(x, row_center_y),
-                    egui::Align2::LEFT_CENTER,
-                    run.as_str(),
-                    font_id.clone(),
-                    color,
+            if !bracket_rects.is_empty() {
+                let accent = to_color32(ui_colors.split_border_active);
+                let fill = egui::Color32::from_rgba_unmultiplied(
+                    accent.r(),
+                    accent.g(),
+                    accent.b(),
+                    if is_light { 0x22 } else { 0x2A },
                 );
-                run.clear();
+                let stroke = egui::Stroke::new(1.0_f32 / ppp, accent.linear_multiply(0.85));
+                for cell_rect in bracket_rects {
+                    painter.rect_filled(cell_rect, egui::CornerRadius::same(3), fill);
+                    painter.rect_stroke(
+                        cell_rect,
+                        egui::CornerRadius::same(3),
+                        stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+
+            // 5. Text glyphs: reuse cached shaped `Galley` runs from bounded `GridRowCache`,
+            //    or build & cache contiguous ASCII runs + individual non-ASCII graphemes.
+            let skip_cursor_grapheme = active_block_cursor_cell.map(|(cur, _)| cur.grapheme_idx);
+            let row_key = GridRowKey {
+                buffer_id,
+                version: buffer_version,
+                line_idx,
+                subrow_idx,
+                scroll_col: effective_scroll_col,
+                visible_cols: layout.visible_cols,
+                wrap: config.wrap,
+                tabstop,
+                font_size_bits,
+                ppp_bits,
+                default_fg: default_fg.to_array(),
+                search_match_fg: search_match_fg.to_array(),
+                skip_cursor_grapheme,
+                spans_hash,
+                matches_hash,
             };
 
-            for cell in row_cells {
-                let is_under_block_cursor = active_block_cursor_cell
-                    .is_some_and(|(cur, _)| cur.grapheme_idx == cell.grapheme_idx);
-                if cell.is_tab || is_under_block_cursor {
-                    flush_run(&mut ascii_run, run_start_col, run_color);
-                    continue;
-                }
+            let cached_runs = row_cache
+                .inner
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.get(&row_key).cloned());
 
-                let fg = if is_in_search_match(line_matches, cell.grapheme_idx) {
-                    search_match_fg
-                } else {
-                    syntax_color_at(line_spans, cell.grapheme_idx, default_fg)
-                };
+            let runs = if let Some(hit) = cached_runs {
+                hit
+            } else {
+                let mut built: Vec<CachedTextRun> = Vec::with_capacity(8);
+                ascii_run.clear();
+                let mut run_start_col = 0usize;
+                let mut run_next_col = 0usize;
+                let mut run_color = default_fg;
 
-                let is_single_ascii = cell.width == 1
-                    && cell.text.len() == 1
-                    && cell.text.as_bytes()[0].is_ascii_graphic();
+                let push_ascii_run =
+                    |run: &mut String,
+                     start_col: usize,
+                     color: egui::Color32,
+                     out: &mut Vec<CachedTextRun>| {
+                        if run.is_empty() {
+                            return;
+                        }
+                        let owned = std::mem::take(run);
+                        let galley = painter.fonts(|f| {
+                            f.layout_no_wrap(owned, font_id.clone(), color)
+                        });
+                        out.push(CachedTextRun {
+                            start_col,
+                            color,
+                            galley,
+                        });
+                    };
 
-                if is_single_ascii {
-                    if ascii_run.is_empty() {
-                        run_start_col = cell.row_col;
-                        run_next_col = cell.row_col + 1;
-                        run_color = fg;
-                        ascii_run.push_str(cell.text);
-                    } else if fg == run_color && cell.row_col == run_next_col {
-                        ascii_run.push_str(cell.text);
-                        run_next_col += 1;
+                for cell in row_cells {
+                    let is_under_block_cursor = skip_cursor_grapheme == Some(cell.grapheme_idx);
+                    if cell.is_tab || is_under_block_cursor {
+                        push_ascii_run(&mut ascii_run, run_start_col, run_color, &mut built);
+                        continue;
+                    }
+
+                    let fg = if is_in_search_match(line_matches, cell.grapheme_idx) {
+                        search_match_fg
                     } else {
-                        flush_run(&mut ascii_run, run_start_col, run_color);
-                        run_start_col = cell.row_col;
-                        run_next_col = cell.row_col + 1;
-                        run_color = fg;
-                        ascii_run.push_str(cell.text);
-                    }
-                } else {
-                    flush_run(&mut ascii_run, run_start_col, run_color);
-                    if cell.text != " " {
-                        let x = text_origin_x + cell.row_col as f32 * metrics.cell_width;
-                        painter.text(
-                            egui::Pos2::new(x, row_center_y),
-                            egui::Align2::LEFT_CENTER,
-                            cell.text,
-                            font_id.clone(),
-                            fg,
-                        );
+                        syntax_color_at(line_spans, cell.grapheme_idx, default_fg)
+                    };
+
+                    let is_single_ascii = cell.width == 1
+                        && cell.text.len() == 1
+                        && cell.text.as_bytes()[0].is_ascii_graphic();
+
+                    if is_single_ascii {
+                        if ascii_run.is_empty() {
+                            run_start_col = cell.row_col;
+                            run_next_col = cell.row_col + 1;
+                            run_color = fg;
+                            ascii_run.push_str(cell.text);
+                        } else if fg == run_color && cell.row_col == run_next_col {
+                            ascii_run.push_str(cell.text);
+                            run_next_col += 1;
+                        } else {
+                            push_ascii_run(&mut ascii_run, run_start_col, run_color, &mut built);
+                            run_start_col = cell.row_col;
+                            run_next_col = cell.row_col + 1;
+                            run_color = fg;
+                            ascii_run.push_str(cell.text);
+                        }
+                    } else {
+                        push_ascii_run(&mut ascii_run, run_start_col, run_color, &mut built);
+                        if cell.text != " " {
+                            let galley = painter.fonts(|f| {
+                                f.layout_no_wrap(cell.text.to_owned(), font_id.clone(), fg)
+                            });
+                            built.push(CachedTextRun {
+                                start_col: cell.row_col,
+                                color: fg,
+                                galley,
+                            });
+                        }
                     }
                 }
+                push_ascii_run(&mut ascii_run, run_start_col, run_color, &mut built);
+
+                let arc = Arc::new(built);
+                if let Ok(mut guard) = row_cache.inner.lock() {
+                    guard.put(row_key, Arc::clone(&arc));
+                }
+                arc
+            };
+
+            for run in runs.iter() {
+                let x = text_origin_x + run.start_col as f32 * metrics.cell_width;
+                let y = row_center_y - run.galley.size().y * 0.5;
+                painter.galley(egui::Pos2::new(x, y), Arc::clone(&run.galley), run.color);
             }
-            flush_run(&mut ascii_run, run_start_col, run_color);
 
             // 6. Cursor on a cell inside this visual sub-row.
             if let Some((cur_cell, cur_rect)) = active_block_cursor_cell {

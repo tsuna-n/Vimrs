@@ -1,18 +1,29 @@
 //! Top-level `eframe::App` driving [`vimrs::Editor`] with a macOS-inspired, low-RAM UI.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use vimrs::config::{Config, Theme};
-use vimrs::core::{BufferId, Position};
+use lru::LruCache;
+use tokio::sync::mpsc;
+use vimrs::config::{find_installed_theme_by_name, Config, Theme};
+use vimrs::core::{BufferId, Position, Transaction};
+use vimrs::ex::{
+    read_file_streaming, write_rope_encoded_atomic, ExError, LoadedRopeFile, SearchMatch,
+    SubstituteResult, DEFAULT_MAX_OPEN_BYTES,
+};
 use vimrs::modal::{KeyCode, KeyEvent, Mode};
-use vimrs::syntax::Span;
+use vimrs::syntax::{LanguageId, Span};
 use vimrs::web_assist::CompletionItem;
-use vimrs::{Editor, UiPanelRequest, WindowId, WindowRect};
-use vimrs_agents::OfficialProvider;
+use vimrs::{AsyncIoRequest, Editor, SearchJumpMode, UiPanelRequest, WindowId, WindowRect};
+use vimrs_agents::{
+    atomic_write_text_file, AgentTelemetrySnapshot, DiagnosticSeverity, LspDiagnosticEntry,
+    OfficialProvider, StagedDiffStore, StopController,
+};
 
 use crate::agents_panel::ai_team_view::compute_docked_drawer_width;
 use crate::agents_panel::{AiTeamAction, AiTeamController, AiTeamOverlay};
@@ -33,9 +44,10 @@ use crate::icons::{
     paint_ai_team_icon, paint_copy_icon, paint_insert_icon, paint_search_icon, paint_send_icon,
     paint_settings_icon, paint_skill_icon, paint_sparkle_icon,
 };
+use crate::inline_diff::{paint_inline_diff_overlay, InlineDiffAction, InlineDiffRenderArgs};
 use crate::input::extract_key_events;
 use crate::overlay::paint_help_overlay;
-use crate::runcode::run_file_in_kitty;
+use crate::runcode::spawn_runcode_async;
 use crate::settings::{
     paint_settings_panel_tabbed, AiSettingsAction, AiSettingsState, SettingsAction, SettingsTab,
     SettingsView,
@@ -44,9 +56,12 @@ use crate::sidebar::{FileSidebar, SidebarAction, SIDEBAR_WIDTH};
 use crate::statusline::{
     paint_statusline_with_ai, AiAssistStatus, StatusBarAction, StatusBarAiAction, StatusLineView,
 };
+use crate::syntax_worker::SyntaxWorker;
+use crate::telemetry::{paint_live_telemetry_bar, TelemetryBarAction};
 use crate::topbar::{paint_topbar, TabItem, TopBarAction, TopBarInput, TOPBAR_HEIGHT};
 use crate::ui_theme::{apply_egui_theme_visuals, with_alpha, AiPalette};
 use crate::watcher::FileWatcher;
+use crate::worker_pool::UiWorkerPool;
 
 /// Default initial window width in logical pixels.
 const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
@@ -512,6 +527,12 @@ fn to_egui_rect(wr: WindowRect) -> egui::Rect {
     )
 }
 
+/// Bounded LRU window highlight cache capacity.
+const HIGHLIGHT_CACHE_CAP: usize = 64;
+
+/// Bounded background editor I/O / compute completion channel capacity.
+const IO_CHANNEL_CAP: usize = 64;
+
 /// Cache entry preventing redundant tree-sitter highlight queries on idle/hover frames.
 #[derive(Clone, Debug)]
 struct CachedHighlights {
@@ -519,7 +540,50 @@ struct CachedHighlights {
     version: u64,
     scroll_line: usize,
     visible_rows: usize,
-    spans: Vec<Span>,
+    spans: Arc<Vec<Span>>,
+}
+
+/// Completed background task results delivered to [`VimrsApp`] on the UI thread.
+enum EditorIoOutcome {
+    WriteComplete {
+        buffer_id: BufferId,
+        saved_version: u64,
+        dest: PathBuf,
+        mark_saved_on_copy: bool,
+        close_window_after: Option<bool>,
+        runcode_args: Option<Vec<String>>,
+        result: Result<(usize, Option<Config>), String>,
+    },
+    OpenComplete {
+        path: PathBuf,
+        force_reload: bool,
+        result: Result<Option<LoadedRopeFile>, ExError>,
+    },
+    ExternalReload {
+        path: PathBuf,
+        result: Result<Option<LoadedRopeFile>, ExError>,
+    },
+    ConfigSaved {
+        open_after: bool,
+        result: Result<(PathBuf, Option<LoadedRopeFile>), String>,
+    },
+    ConfigReloaded(Result<Option<(PathBuf, Config)>, String>),
+    ThemeLoaded {
+        name: String,
+        theme: Option<Theme>,
+    },
+    SearchComplete {
+        generation: u64,
+        buffer_id: BufferId,
+        version: u64,
+        jump_mode: SearchJumpMode,
+        result: Result<Option<SearchMatch>, ExError>,
+    },
+    SubstituteComplete {
+        buffer_id: BufferId,
+        version: u64,
+        result: Result<(Transaction, SubstituteResult), ExError>,
+    },
 }
 
 /// High-level GUI shortcut intercepted before forwarding remaining keys to Vim modal engine.
@@ -544,6 +608,12 @@ enum GuiShortcut {
     ToggleAiTeam,
     SendToAiTeam,
     TriggerInlineAssist,
+    AcceptDiffHunk,
+    RejectDiffHunk,
+    AcceptAllDiffs,
+    RejectAllDiffs,
+    NextDiffHunk,
+    PrevDiffHunk,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -612,6 +682,30 @@ fn extract_gui_shortcuts(
                 egui::Key::Backslash if modifiers.alt && !primary_mod && !modifiers.shift => {
                     Some(GuiShortcut::TriggerInlineAssist)
                 }
+                egui::Key::Y if modifiers.alt && !primary_mod && !modifiers.shift => {
+                    Some(GuiShortcut::AcceptDiffHunk)
+                }
+                egui::Key::N if modifiers.alt && !primary_mod && !modifiers.shift => {
+                    Some(GuiShortcut::RejectDiffHunk)
+                }
+                egui::Key::Y if primary_mod && modifiers.shift && !modifiers.alt => {
+                    Some(GuiShortcut::AcceptAllDiffs)
+                }
+                egui::Key::N if primary_mod && modifiers.shift && !modifiers.alt => {
+                    Some(GuiShortcut::RejectAllDiffs)
+                }
+                egui::Key::N if modifiers.alt && modifiers.shift && !primary_mod => {
+                    Some(GuiShortcut::RejectAllDiffs)
+                }
+                egui::Key::Y if modifiers.alt && modifiers.shift && !primary_mod => {
+                    Some(GuiShortcut::AcceptAllDiffs)
+                }
+                egui::Key::CloseBracket if modifiers.alt && !primary_mod && !modifiers.shift => {
+                    Some(GuiShortcut::NextDiffHunk)
+                }
+                egui::Key::OpenBracket if modifiers.alt && !primary_mod && !modifiers.shift => {
+                    Some(GuiShortcut::PrevDiffHunk)
+                }
                 egui::Key::P if primary_mod && modifiers.shift && !modifiers.alt => {
                     Some(GuiShortcut::OpenCommandPalette)
                 }
@@ -630,7 +724,7 @@ fn extract_gui_shortcuts(
                 egui::Key::T if primary_mod && modifiers.shift && !modifiers.alt => {
                     Some(GuiShortcut::ToggleTheme)
                 }
-                egui::Key::N if primary_mod && modifiers.shift && !modifiers.alt => {
+                egui::Key::N if !vim_mode && primary_mod && !modifiers.shift && !modifiers.alt => {
                     Some(GuiShortcut::NewBuffer)
                 }
                 egui::Key::W if primary_mod && modifiers.shift && !modifiers.alt => {
@@ -1012,8 +1106,17 @@ pub struct VimrsApp {
     workspace_root: PathBuf,
     watcher: Option<FileWatcher>,
     watched_paths: Vec<PathBuf>,
+    known_buffers: HashMap<BufferId, Option<PathBuf>>,
     last_title: String,
     last_egui_visuals_theme: Option<String>,
+    worker_pool: Option<Arc<UiWorkerPool>>,
+    syntax_worker: Option<SyntaxWorker>,
+    sidebar_pool_bound: bool,
+    io_tx: mpsc::Sender<EditorIoOutcome>,
+    io_rx: mpsc::Receiver<EditorIoOutcome>,
+    runcode_tx: mpsc::Sender<Result<String, String>>,
+    runcode_rx: mpsc::Receiver<Result<String, String>>,
+    search_generation: Arc<AtomicU64>,
     sidebar: FileSidebar,
     sidebar_open: bool,
     active_modal: ActiveModal,
@@ -1023,6 +1126,8 @@ pub struct VimrsApp {
     copilot: CopilotClient,
     code_assist: CodeAssistController,
     ai_team: AiTeamController,
+    staged_diffs: Arc<RwLock<StagedDiffStore>>,
+    single_agent_stop: Arc<StopController>,
     local_inline_suggestion: Option<CopilotSuggestion>,
     local_inline_pending: Option<(BufferId, u64, Position, Instant)>,
     local_inline_requested_key: Option<(BufferId, u64, Position)>,
@@ -1037,13 +1142,13 @@ pub struct VimrsApp {
     dragging_scrollbar: Option<WindowId>,
     dragging_selection: Option<(WindowId, Position)>,
     metrics_cache: Option<(u32, u32, GridMetrics)>,
-    highlight_cache: HashMap<WindowId, CachedHighlights>,
+    highlight_cache: LruCache<WindowId, CachedHighlights>,
 }
 
 impl VimrsApp {
     /// Creates a new [`VimrsApp`] wrapping an already-initialized [`Editor`].
     #[must_use]
-    pub fn new(editor: Editor) -> Self {
+    pub fn new(mut editor: Editor) -> Self {
         let workspace_root = editor
             .buffers()
             .iter()
@@ -1052,15 +1157,51 @@ impl VimrsApp {
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
 
-        let mut ai_team = AiTeamController::new(workspace_root.clone());
+        // Route all heavy Editor file I/O, search, substitute, config, and theme operations to UiWorkerPool.
+        editor.set_async_io_deferred(true);
+
+        let worker_pool = UiWorkerPool::new().ok().map(Arc::new);
+        let syntax_worker = worker_pool.as_ref().map(|p| SyntaxWorker::new(Arc::clone(p)));
+        let (io_tx, io_rx) = mpsc::channel(IO_CHANNEL_CAP);
+        let (runcode_tx, runcode_rx) = mpsc::channel(16);
+
+        let security_policy = editor.config().security_policy();
+        let enterprise_config = editor.config().enterprise.clone();
+        let staged_diffs = Arc::new(RwLock::new(StagedDiffStore::new()));
+        let single_agent_stop = Arc::new(StopController::new());
+
+        let mut ai_team = if let Some(pool) = &worker_pool {
+            AiTeamController::new_with_pool(workspace_root.clone(), Arc::clone(pool))
+        } else {
+            AiTeamController::new(workspace_root.clone())
+        };
         ai_team.set_docked(editor.config().editor.ai_drawer_docked);
         ai_team.set_drawer_width(editor.config().editor.ai_drawer_width);
         ai_team.set_auto_connect(editor.config().editor.ai_team_auto_connect);
+        ai_team.set_security_and_enterprise(security_policy.clone(), enterprise_config);
+        ai_team.set_staged_diffs(Arc::clone(&staged_diffs));
+        ai_team.set_stop_controller(Arc::clone(&single_agent_stop));
 
         let mut code_assist = CodeAssistController::with_compliance(
             Some(workspace_root.clone()),
             ai_team.compliance_guard(),
         );
+        code_assist.set_security_policy(Some(workspace_root.clone()), security_policy.clone());
+        if let Some(pool) = &worker_pool {
+            code_assist.set_worker_pool(Arc::clone(pool));
+        }
+
+        let mut extensions = ExtensionsPanel::new();
+        if let Some(pool) = &worker_pool {
+            extensions.set_worker_pool(Arc::clone(pool));
+        }
+
+        let mut copilot = CopilotClient::new();
+        copilot.set_security_policy(Some(workspace_root.clone()), security_policy);
+        if let Some(pool) = &worker_pool {
+            copilot.set_worker_pool(Arc::clone(pool));
+        }
+
         let mut ai_settings = AiSettingsState::from_editor_config(&editor.config().editor);
         code_assist.set_preferred_provider_name(ai_settings.local_cli_provider.as_deref());
         ai_settings.available_providers = code_assist.ready_provider_names();
@@ -1075,22 +1216,40 @@ impl VimrsApp {
             .len()
             .max(code_assist.skills_count());
 
+        let known_buffers = editor
+            .buffers()
+            .iter()
+            .map(|b| (b.id(), b.path().map(PathBuf::from)))
+            .collect();
+        let hl_cap = NonZeroUsize::new(HIGHLIGHT_CACHE_CAP).unwrap_or(NonZeroUsize::MIN);
+
         Self {
             editor,
             workspace_root: workspace_root.clone(),
             watcher: None,
             watched_paths: Vec::new(),
+            known_buffers,
             last_title: String::new(),
             last_egui_visuals_theme: None,
+            worker_pool,
+            syntax_worker,
+            sidebar_pool_bound: false,
+            io_tx,
+            io_rx,
+            runcode_tx,
+            runcode_rx,
+            search_generation: Arc::new(AtomicU64::new(0)),
             sidebar: FileSidebar::new(workspace_root),
             sidebar_open: true,
             active_modal: ActiveModal::None,
             settings_tab: SettingsTab::Editor,
             ai_settings,
-            extensions: ExtensionsPanel::new(),
-            copilot: CopilotClient::new(),
+            extensions,
+            copilot,
             code_assist,
             ai_team,
+            staged_diffs,
+            single_agent_stop,
             local_inline_suggestion: None,
             local_inline_pending: None,
             local_inline_requested_key: None,
@@ -1104,7 +1263,7 @@ impl VimrsApp {
             dragging_scrollbar: None,
             dragging_selection: None,
             metrics_cache: None,
-            highlight_cache: HashMap::new(),
+            highlight_cache: LruCache::new(hl_cap),
         }
     }
 
@@ -1121,9 +1280,17 @@ impl VimrsApp {
     ///
     /// Returns an error if window creation or event-loop startup fails.
     pub fn run(files: Vec<PathBuf>) -> Result<()> {
-        let mut config = Config::load_default();
-        let has_user_config = Config::default_path().is_some_and(|p| p.exists());
-        if has_user_config {
+        let startup_workspace = files
+            .first()
+            .and_then(|p| if p.is_dir() { Some(p.clone()) } else { p.parent().map(Path::to_path_buf) })
+            .or_else(|| std::env::current_dir().ok());
+        let mut config = Config::load_layered(startup_workspace.as_deref());
+        let has_user_or_project_config = Config::default_path().is_some_and(|p| p.exists())
+            || startup_workspace
+                .as_deref()
+                .and_then(Config::discover_project_config)
+                .is_some();
+        if has_user_or_project_config {
             config.theme = config.resolved_theme();
         } else {
             // Default GUI look: beginner-friendly macOS Dark coding editor out of the box.
@@ -1219,7 +1386,12 @@ impl VimrsApp {
         m
     }
 
-    fn spans_for_window(&mut self, win_id: WindowId, visible_rows: usize) -> Vec<Span> {
+    fn spans_for_window(
+        &mut self,
+        win_id: WindowId,
+        visible_rows: usize,
+        ctx: &egui::Context,
+    ) -> Arc<Vec<Span>> {
         let meta = self
             .editor
             .windows()
@@ -1230,7 +1402,7 @@ impl VimrsApp {
                 Some((w.buffer_id, buf.version(), w.scroll_line))
             });
         let Some((buffer_id, version, scroll_line)) = meta else {
-            return Vec::new();
+            return Arc::new(Vec::new());
         };
 
         if let Some(cached) = self.highlight_cache.get(&win_id) {
@@ -1239,22 +1411,47 @@ impl VimrsApp {
                 && cached.scroll_line == scroll_line
                 && cached.visible_rows == visible_rows
             {
-                return cached.spans.clone();
+                return Arc::clone(&cached.spans);
             }
         }
 
-        let spans = self.editor.highlights_for_window(win_id);
-        self.highlight_cache.insert(
+        // Fast non-blocking check (PlainText, lexical languages, oversized files, synced trees).
+        if let Some(spans) = self.editor.highlights_for_window_cached_only(win_id) {
+            let arc = Arc::new(spans);
+            self.highlight_cache.put(
+                win_id,
+                CachedHighlights {
+                    buffer_id,
+                    version,
+                    scroll_line,
+                    visible_rows,
+                    spans: Arc::clone(&arc),
+                },
+            );
+            return arc;
+        }
+
+        // Schedule off-thread debounced Tree-sitter parse + return instant visible-rows lexical fallback.
+        if let (Some(sw), Some(buf)) = (self.syntax_worker.as_mut(), self.editor.buffer(buffer_id))
+        {
+            let lang = buf
+                .path()
+                .map_or(LanguageId::PlainText, LanguageId::from_path);
+            sw.schedule(win_id, buf, lang, scroll_line, visible_rows, ctx);
+        }
+
+        let provisional = Arc::new(self.editor.visible_lexical_fallback(win_id));
+        self.highlight_cache.put(
             win_id,
             CachedHighlights {
                 buffer_id,
                 version,
                 scroll_line,
                 visible_rows,
-                spans: spans.clone(),
+                spans: Arc::clone(&provisional),
             },
         );
-        spans
+        provisional
     }
 
     fn toggle_theme(&mut self) {
@@ -1374,9 +1571,17 @@ impl VimrsApp {
 
     fn apply_ai_prefs_from_editor_config(&mut self) {
         let ed_cfg = self.editor.config().editor.clone();
+        let security_policy = self.editor.config().security_policy();
+        let enterprise_config = self.editor.config().enterprise.clone();
         self.ai_team.set_docked(ed_cfg.ai_drawer_docked);
         self.ai_team.set_drawer_width(ed_cfg.ai_drawer_width);
         self.ai_team.set_auto_connect(ed_cfg.ai_team_auto_connect);
+        self.ai_team
+            .set_security_and_enterprise(security_policy.clone(), enterprise_config);
+        self.code_assist
+            .set_security_policy(Some(self.workspace_root.clone()), security_policy.clone());
+        self.copilot
+            .set_security_policy(Some(self.workspace_root.clone()), security_policy);
         self.ai_settings.inline_ghost_text = ed_cfg.ai_inline_ghost_text;
         self.ai_settings.copilot_lsp = ed_cfg.copilot_enabled;
         self.ai_settings.local_cli_provider = ed_cfg.ai_local_cli_provider.clone();
@@ -1787,25 +1992,12 @@ impl VimrsApp {
             return;
         }
         if self.is_copilot_ready_or_busy() {
-            let buf = self.editor.active_buffer();
-            let bid = buf.id();
-            let bver = buf.version();
-            let cpos = self.editor.active_window().cursor.pos;
             let lang = self.editor.active_language();
             let ts = self.editor.config().editor.tabstop;
             let et = self.editor.config().editor.expandtab;
-            let path_opt = buf.path().map(PathBuf::from);
-            self.copilot.schedule_if_needed(
-                bid,
-                bver,
-                cpos,
-                path_opt.as_deref(),
-                lang,
-                || self.editor.active_buffer().text(),
-                ts,
-                et,
-                ctx,
-            );
+            let cpos = self.editor.active_window().cursor.pos;
+            let buf = self.editor.active_buffer();
+            self.copilot.schedule_if_needed(buf, cpos, lang, ts, et, ctx);
         } else if !self.trigger_local_inline_now(ctx) {
             self.editor.notify_info(
                 "No inline AI provider available (install Copilot LSP or an official local CLI)",
@@ -1878,7 +2070,7 @@ impl VimrsApp {
         if !self.ai_settings.selection_quick_chip {
             return None;
         }
-        let (_, range) = self.editor.selected_text_and_range()?;
+        let range = self.editor.selected_range()?;
         let start_line = range.start.line;
         let end_line = if range.end.col_grapheme == 0 && range.end.line > range.start.line {
             range.end.line.saturating_sub(1)
@@ -1975,19 +2167,279 @@ impl VimrsApp {
             GuiShortcut::TriggerInlineAssist => {
                 self.trigger_inline_assist(ctx);
             }
+            GuiShortcut::AcceptDiffHunk => {
+                self.accept_active_buffer_hunk_near_cursor(ctx);
+            }
+            GuiShortcut::RejectDiffHunk => {
+                self.reject_active_buffer_hunk_near_cursor();
+            }
+            GuiShortcut::AcceptAllDiffs => {
+                self.accept_all_staged_diffs(ctx);
+            }
+            GuiShortcut::RejectAllDiffs => {
+                let has_staged = !self
+                    .staged_diffs
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty();
+                if has_staged {
+                    self.reject_all_staged_diffs();
+                } else {
+                    let _ = self.editor.new_scratch_buffer();
+                }
+            }
+            GuiShortcut::NextDiffHunk => {
+                self.jump_staged_hunk(true);
+            }
+            GuiShortcut::PrevDiffHunk => {
+                self.jump_staged_hunk(false);
+            }
+        }
+    }
+
+    fn is_any_agent_task_active(&self) -> bool {
+        self.ai_team.is_task_running() || self.code_assist.is_busy()
+    }
+
+    fn live_telemetry_snapshot(&self) -> AgentTelemetrySnapshot {
+        self.ai_team.live_telemetry()
+    }
+
+    fn abort_active_agent_task(&mut self) {
+        self.single_agent_stop.stop_all();
+        self.ai_team.stop_all();
+        self.code_assist.cancel_inline();
+        if self.code_assist.is_busy() {
+            self.code_assist.close();
+        }
+        self.editor.notify_info("Aborted active AI agent task");
+    }
+
+    fn persist_approved_file_atomic(&mut self, path: PathBuf, content: String, ctx: &egui::Context) {
+        if let Some(w) = &mut self.watcher {
+            w.mark_internal_write(&path);
+        }
+        if let Some(pool) = &self.worker_pool {
+            let wake = ctx.clone();
+            let repo_map = self.ai_team.repo_map();
+            let ws_root = self.workspace_root.clone();
+            let policy = self.editor.config().security_policy();
+            pool.spawn_blocking_io_supervised("atomic-diff-commit", move || {
+                match atomic_write_text_file(&path, &content) {
+                    Ok(()) => {
+                        let _ = repo_map.on_file_modified(&ws_root, &path, None, &policy);
+                    }
+                    Err(err) => {
+                        tracing::error!(path = %path.display(), error = %err, "atomic diff commit failed");
+                    }
+                }
+                wake.request_repaint();
+            });
+        } else if let Err(err) = atomic_write_text_file(&path, &content) {
+            self.editor
+                .notify_error(format!("Failed to write accepted diff: {err}"));
+        } else {
+            self.ai_team.notify_file_modified(path);
+        }
+    }
+
+    fn accept_staged_hunk(&mut self, path: &Path, hunk_id: u64, ctx: &egui::Context) {
+        let outcome = {
+            let mut store = self
+                .staged_diffs
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store.accept_hunk(path, hunk_id)
+        };
+        match outcome {
+            Ok(res) => {
+                if let Some(committed) = res.committed_text {
+                    let _ = self.editor.replace_buffer_text_by_path(&res.path, &committed);
+                    if res.remaining_hunks == 0 {
+                        self.persist_approved_file_atomic(res.path.clone(), committed, ctx);
+                        self.editor.notify_info(format!(
+                            "Accepted final hunk in {} (saved atomically)",
+                            res.display_path
+                        ));
+                    } else {
+                        self.editor.notify_info(format!(
+                            "Accepted hunk in {} ({} remaining)",
+                            res.display_path, res.remaining_hunks
+                        ));
+                    }
+                }
+            }
+            Err(err) => self.editor.notify_error(err.to_string()),
+        }
+    }
+
+    fn reject_staged_hunk(&mut self, path: &Path, hunk_id: u64) {
+        let outcome = {
+            let mut store = self
+                .staged_diffs
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store.reject_hunk(path, hunk_id)
+        };
+        match outcome {
+            Ok(res) => {
+                self.editor.notify_info(format!(
+                    "Rejected hunk in {} ({} remaining)",
+                    res.display_path, res.remaining_hunks
+                ));
+            }
+            Err(err) => self.editor.notify_error(err.to_string()),
+        }
+    }
+
+    fn accept_active_buffer_hunk_near_cursor(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.editor.active_buffer().path().map(Path::to_path_buf) else {
+            return;
+        };
+        let cursor_line = self.editor.active_window().cursor.pos.line;
+        let target = {
+            let store = self
+                .staged_diffs
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store
+                .get(&path)
+                .and_then(|f| f.hunk_near_line(cursor_line).map(|h| (f.path.clone(), h.id)))
+        };
+        if let Some((file_path, hunk_id)) = target {
+            self.accept_staged_hunk(&file_path, hunk_id, ctx);
+        }
+    }
+
+    fn reject_active_buffer_hunk_near_cursor(&mut self) {
+        let Some(path) = self.editor.active_buffer().path().map(Path::to_path_buf) else {
+            return;
+        };
+        let cursor_line = self.editor.active_window().cursor.pos.line;
+        let target = {
+            let store = self
+                .staged_diffs
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store
+                .get(&path)
+                .and_then(|f| f.hunk_near_line(cursor_line).map(|h| (f.path.clone(), h.id)))
+        };
+        if let Some((file_path, hunk_id)) = target {
+            self.reject_staged_hunk(&file_path, hunk_id);
+        }
+    }
+
+    fn accept_all_staged_diffs(&mut self, ctx: &egui::Context) {
+        let approved = {
+            let mut store = self
+                .staged_diffs
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store.accept_all_files()
+        };
+        if approved.is_empty() {
+            return;
+        }
+        let count = approved.len();
+        for edit in approved {
+            let _ = self
+                .editor
+                .replace_buffer_text_by_path(&edit.path, &edit.content);
+            self.persist_approved_file_atomic(edit.path, edit.content, ctx);
+        }
+        self.editor.notify_info(format!(
+            "Accepted all staged diffs ({count} file{}) atomically",
+            if count == 1 { "" } else { "s" }
+        ));
+    }
+
+    fn reject_all_staged_diffs(&mut self) {
+        let count = {
+            let mut store = self
+                .staged_diffs
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store.reject_all_files()
+        };
+        if count > 0 {
+            self.editor.notify_info(format!(
+                "Rejected and rolled back all staged diffs ({count} file{})",
+                if count == 1 { "" } else { "s" }
+            ));
+        }
+    }
+
+    fn jump_staged_hunk(&mut self, forward: bool) {
+        let Some(path) = self.editor.active_buffer().path().map(Path::to_path_buf) else {
+            return;
+        };
+        let cursor_line = self.editor.active_window().cursor.pos.line;
+        let next_line = {
+            let store = self
+                .staged_diffs
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store.get(&path).and_then(|file| {
+                if file.hunks.is_empty() {
+                    return None;
+                }
+                if forward {
+                    file.hunks
+                        .iter()
+                        .find(|h| h.old_start_line > cursor_line)
+                        .or_else(|| file.hunks.first())
+                        .map(|h| h.old_start_line)
+                } else {
+                    file.hunks
+                        .iter()
+                        .rev()
+                        .find(|h| h.old_start_line < cursor_line)
+                        .or_else(|| file.hunks.last())
+                        .map(|h| h.old_start_line)
+                }
+            })
+        };
+        if let Some(line) = next_line {
+            let win_id = self.editor.active_window_id();
+            self.editor.set_cursor_in_window(win_id, Position::new(line, 0));
         }
     }
 
     fn sync_watched_buffers(&mut self) {
+        let current_buffers: HashMap<BufferId, Option<PathBuf>> = self
+            .editor
+            .buffers()
+            .iter()
+            .map(|b| (b.id(), b.path().map(PathBuf::from)))
+            .collect();
+
+        // Notify Copilot (textDocument/didClose), AI Team LSP diagnostics cache, and SyntaxWorker when buffers close.
+        for (old_id, old_path) in &self.known_buffers {
+            if !current_buffers.contains_key(old_id) {
+                self.copilot.close_buffer(*old_id, old_path.as_deref());
+                if let Some(path) = old_path.as_deref() {
+                    self.ai_team.clear_lsp_diagnostics(path);
+                }
+                if let Some(sw) = &mut self.syntax_worker {
+                    sw.invalidate_buffer(*old_id);
+                }
+            }
+        }
+        self.known_buffers = current_buffers;
+
         let Some(watcher) = self.watcher.as_mut() else {
             return;
         };
         let buffer_paths: Vec<PathBuf> = self
-            .editor
-            .buffers()
-            .iter()
-            .filter_map(|buf| buf.path().map(PathBuf::from))
+            .known_buffers
+            .values()
+            .filter_map(Clone::clone)
             .collect();
+        let open_set: HashSet<&PathBuf> = buffer_paths.iter().collect();
+
+        self.watched_paths.retain(|p| open_set.contains(p));
+        watcher.prune_to_open_paths(&buffer_paths);
 
         for path in buffer_paths {
             if !self.watched_paths.contains(&path) {
@@ -2004,19 +2456,447 @@ impl VimrsApp {
         }
     }
 
-    fn poll_file_watcher(&mut self) {
+    fn poll_file_watcher(&mut self, ctx: &egui::Context) {
         self.sync_watched_buffers();
         let changed_paths = match self.watcher.as_mut() {
             Some(watcher) => watcher.drain_changed_paths(),
             None => return,
         };
+        if changed_paths.is_empty() {
+            return;
+        }
         for path in changed_paths {
-            if let Err(err) = self.editor.reload_file_if_clean(&path) {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %err,
-                    "failed to reload externally modified file"
-                );
+            // Incrementally refresh or evict `path` inside WorkspaceRepoMap off the UI thread
+            // (`notify_file_modified` checks `path.exists()` inside the worker and evicts removed paths).
+            self.ai_team.notify_file_modified(path.clone());
+
+            let is_clean_open = self.editor.buffers().iter().any(|b| {
+                !b.is_dirty()
+                    && b.path().is_some_and(|p| {
+                        p == path
+                            || p.canonicalize()
+                                .ok()
+                                .zip(path.canonicalize().ok())
+                                .is_some_and(|(a, b)| a == b)
+                    })
+            });
+            if !is_clean_open {
+                continue;
+            }
+            if let Some(pool) = &self.worker_pool {
+                let tx = self.io_tx.clone();
+                let wake = ctx.clone();
+                let reload_path = path.clone();
+                pool.spawn_blocking_io(move || {
+                    if !reload_path.exists() {
+                        return;
+                    }
+                    let result = read_file_streaming(&reload_path, DEFAULT_MAX_OPEN_BYTES).map(Some);
+                    let _ = tx.try_send(EditorIoOutcome::ExternalReload {
+                        path: reload_path,
+                        result,
+                    });
+                    wake.request_repaint();
+                });
+            } else if path.exists() {
+                if let Err(err) = self.editor.reload_file_if_clean(&path) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to reload externally modified file"
+                    );
+                }
+            }
+        }
+    }
+
+    fn poll_background_io(&mut self, ctx: &egui::Context) {
+        self.sidebar.poll_worker();
+
+        if let Some(pool) = &self.worker_pool {
+            for failure in pool.drain_failures() {
+                self.editor.notify_error(format!(
+                    "Background task '{}' recovered from error: {}",
+                    failure.task_name, failure.message
+                ));
+            }
+        }
+
+        if let Some(sw) = &mut self.syntax_worker {
+            for res in sw.poll() {
+                let still_matching = self.editor.windows().iter().any(|w| {
+                    w.id == res.window_id
+                        && w.buffer_id == res.buffer_id
+                        && w.scroll_line == res.scroll_line
+                        && self
+                            .editor
+                            .buffer(res.buffer_id)
+                            .is_some_and(|b| b.version() == res.version)
+                });
+                if still_matching {
+                    self.highlight_cache.put(
+                        res.window_id,
+                        CachedHighlights {
+                            buffer_id: res.buffer_id,
+                            version: res.version,
+                            scroll_line: res.scroll_line,
+                            visible_rows: res.visible_rows,
+                            spans: res.spans,
+                        },
+                    );
+                }
+            }
+        }
+
+        while let Ok(outcome) = self.io_rx.try_recv() {
+            match outcome {
+                EditorIoOutcome::WriteComplete {
+                    buffer_id,
+                    saved_version,
+                    dest,
+                    mark_saved_on_copy,
+                    close_window_after,
+                    runcode_args,
+                    result,
+                } => {
+                    if result.is_ok() {
+                        if let Some(w) = &mut self.watcher {
+                            w.mark_internal_write(&dest);
+                        }
+                        self.ai_team.notify_file_modified(dest.clone());
+                    }
+                    let config_reloaded = result
+                        .as_ref()
+                        .is_ok_and(|(_, cfg_opt)| cfg_opt.is_some());
+                    self.editor.complete_async_write(
+                        buffer_id,
+                        saved_version,
+                        dest,
+                        mark_saved_on_copy,
+                        close_window_after,
+                        runcode_args,
+                        result,
+                    );
+                    if config_reloaded {
+                        self.apply_ai_prefs_from_editor_config();
+                    }
+                    if let UiPanelRequest::Runcode(args) = self.editor.take_ui_request() {
+                        self.execute_runcode(&args, ctx);
+                    }
+                    self.sync_watched_buffers();
+                }
+                EditorIoOutcome::OpenComplete {
+                    path,
+                    force_reload,
+                    result,
+                } => {
+                    self.editor.complete_async_open(&path, force_reload, result);
+                    self.sync_watched_buffers();
+                }
+                EditorIoOutcome::ExternalReload { path, result } => {
+                    if let Ok(Some(loaded)) = result {
+                        let _ = self.editor.complete_async_reload_if_clean(&path, loaded);
+                    }
+                }
+                EditorIoOutcome::ConfigSaved { open_after, result } => match result {
+                    Ok((path, loaded_opt)) => {
+                        if open_after {
+                            self.editor
+                                .complete_async_open(&path, false, Ok(loaded_opt));
+                            self.editor
+                                .notify_info(format!("Editing {} (:w auto-reloads)", path.display()));
+                            self.sync_watched_buffers();
+                        } else {
+                            self.editor
+                                .notify_info(format!("Config saved to {}", path.display()));
+                        }
+                    }
+                    Err(err) => self.editor.notify_error(format!("Config failed: {err}")),
+                },
+                EditorIoOutcome::ConfigReloaded(result) => {
+                    self.editor.complete_async_config_reload(result);
+                    self.apply_ai_prefs_from_editor_config();
+                }
+                EditorIoOutcome::ThemeLoaded { name, theme } => {
+                    self.editor.complete_async_theme(&name, theme);
+                }
+                EditorIoOutcome::SearchComplete {
+                    generation,
+                    buffer_id,
+                    version,
+                    jump_mode,
+                    result,
+                } => {
+                    if generation == self.search_generation.load(Ordering::Acquire) {
+                        match result {
+                            Ok(matched) => self.editor.complete_async_search(
+                                buffer_id, version, jump_mode, matched, None,
+                            ),
+                            Err(err) => self.editor.complete_async_search(
+                                buffer_id,
+                                version,
+                                jump_mode,
+                                None,
+                                Some(err.to_string()),
+                            ),
+                        }
+                    }
+                }
+                EditorIoOutcome::SubstituteComplete {
+                    buffer_id,
+                    version,
+                    result,
+                } => {
+                    self.editor
+                        .complete_async_substitute(buffer_id, version, result);
+                }
+            }
+        }
+
+        while let Ok(res) = self.runcode_rx.try_recv() {
+            match res {
+                Ok(msg) => self.editor.notify_info(msg),
+                Err(err) => self.editor.notify_error(err),
+            }
+        }
+
+        let assist_changed = self.code_assist.poll_background();
+        let team_skills_changed = self.ai_team.take_skills_dirty();
+        if assist_changed || team_skills_changed {
+            self.sync_ai_settings_snapshot();
+        }
+    }
+
+    fn dispatch_async_io_requests(&mut self, ctx: &egui::Context) {
+        let requests = self.editor.take_async_io_requests();
+        if requests.is_empty() {
+            return;
+        }
+        let Some(pool) = &self.worker_pool else {
+            return;
+        };
+
+        for req in requests {
+            match req {
+                AsyncIoRequest::WriteBuffer {
+                    buffer_id,
+                    path,
+                    rope,
+                    encoding,
+                    line_ending,
+                    trailing_newline,
+                    saved_version,
+                    mark_saved_on_copy,
+                    close_window_after,
+                    runcode_args,
+                } => {
+                    if let Some(w) = &mut self.watcher {
+                        w.mark_internal_write(&path);
+                    }
+                    let tx = self.io_tx.clone();
+                    let wake = ctx.clone();
+                    let workspace_for_cfg = self.workspace_root.clone();
+                    pool.spawn_blocking_io_supervised("atomic-buffer-write", move || {
+                        let res = write_rope_encoded_atomic(
+                            &path,
+                            &rope,
+                            encoding,
+                            line_ending,
+                            trailing_newline,
+                        )
+                        .map(|()| {
+                            let lines = rope.len_lines().max(1);
+                            let is_user_cfg = Config::default_path().is_some_and(|p| p == path);
+                            let is_project_cfg = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.eq_ignore_ascii_case("config.toml"))
+                                && path
+                                    .parent()
+                                    .and_then(Path::file_name)
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n.eq_ignore_ascii_case(".vimrs"));
+                            let reloaded = if is_user_cfg || is_project_cfg {
+                                let user_path = Config::default_path();
+                                let user_existing = user_path.as_deref().filter(|p| p.exists());
+                                let project_path = if is_project_cfg {
+                                    Some(path.clone())
+                                } else {
+                                    Config::discover_project_config(&workspace_for_cfg)
+                                };
+                                Config::load_layered_from_paths(
+                                    user_existing,
+                                    project_path.as_deref(),
+                                )
+                                .ok()
+                                .map(|mut cfg| {
+                                    cfg.theme = cfg.resolved_theme();
+                                    cfg
+                                })
+                            } else {
+                                None
+                            };
+                            (lines, reloaded)
+                        })
+                        .map_err(|err| err.to_string());
+                        let _ = tx.try_send(EditorIoOutcome::WriteComplete {
+                            buffer_id,
+                            saved_version,
+                            dest: path,
+                            mark_saved_on_copy,
+                            close_window_after,
+                            runcode_args,
+                            result: res,
+                        });
+                        wake.request_repaint();
+                    });
+                }
+                AsyncIoRequest::OpenFile { path, force_reload } => {
+                    let tx = self.io_tx.clone();
+                    let wake = ctx.clone();
+                    pool.spawn_blocking_io(move || {
+                        let result = read_file_streaming(&path, DEFAULT_MAX_OPEN_BYTES).map(Some);
+                        let _ = tx.try_send(EditorIoOutcome::OpenComplete {
+                            path,
+                            force_reload,
+                            result,
+                        });
+                        wake.request_repaint();
+                    });
+                }
+                AsyncIoRequest::SaveConfig { config, open_after } => {
+                    let tx = self.io_tx.clone();
+                    let wake = ctx.clone();
+                    pool.spawn_blocking_io(move || {
+                        let result = (|| -> Result<(PathBuf, Option<LoadedRopeFile>), String> {
+                            let Some(path) = Config::default_path() else {
+                                return Err("Config path unavailable".to_owned());
+                            };
+                            if !open_after || !path.exists() {
+                                config.save_to_path(&path).map_err(|e| e.to_string())?;
+                            }
+                            let loaded = if open_after {
+                                Some(
+                                    read_file_streaming(&path, DEFAULT_MAX_OPEN_BYTES)
+                                        .map_err(|e| e.to_string())?,
+                                )
+                            } else {
+                                None
+                            };
+                            Ok((path, loaded))
+                        })();
+                        let _ = tx.try_send(EditorIoOutcome::ConfigSaved { open_after, result });
+                        wake.request_repaint();
+                    });
+                }
+                AsyncIoRequest::ReloadConfig => {
+                    let tx = self.io_tx.clone();
+                    let wake = ctx.clone();
+                    let workspace_for_cfg = self.workspace_root.clone();
+                    pool.spawn_blocking_io_supervised("reload-config", move || {
+                        let res = (|| -> Result<Option<(PathBuf, Config)>, String> {
+                            let user_path = Config::default_path();
+                            let user_existing = user_path.as_deref().filter(|p| p.exists());
+                            let project_path = Config::discover_project_config(&workspace_for_cfg);
+                            if user_existing.is_none() && project_path.is_none() {
+                                return Ok(None);
+                            }
+                            let mut loaded = Config::load_layered_from_paths(
+                                user_existing,
+                                project_path.as_deref(),
+                            )
+                            .map_err(|e| e.to_string())?;
+                            loaded.theme = loaded.resolved_theme();
+                            let display_path = project_path
+                                .or(user_path)
+                                .unwrap_or_else(|| PathBuf::from("config.toml"));
+                            Ok(Some((display_path, loaded)))
+                        })();
+                        let _ = tx.try_send(EditorIoOutcome::ConfigReloaded(res));
+                        wake.request_repaint();
+                    });
+                }
+                AsyncIoRequest::LoadColorscheme { name } => {
+                    let tx = self.io_tx.clone();
+                    let wake = ctx.clone();
+                    pool.spawn_blocking_io(move || {
+                        let mut dirs = Vec::new();
+                        if let Some(d) = Config::extensions_dir() {
+                            dirs.push(d);
+                        }
+                        if let Some(d) = Config::vscode_extensions_dir() {
+                            dirs.push(d);
+                        }
+                        let theme = find_installed_theme_by_name(&dirs, &name);
+                        let _ = tx.try_send(EditorIoOutcome::ThemeLoaded { name, theme });
+                        wake.request_repaint();
+                    });
+                }
+                AsyncIoRequest::SearchBuffer {
+                    buffer_id,
+                    version,
+                    rope,
+                    pattern,
+                    direction,
+                    from,
+                    reverse,
+                    count,
+                    jump_mode,
+                } => {
+                    let gen = self.search_generation.fetch_add(1, Ordering::AcqRel) + 1;
+                    let shared_gen = Arc::clone(&self.search_generation);
+                    let tx = self.io_tx.clone();
+                    let wake = ctx.clone();
+                    pool.spawn_blocking_compute(move || {
+                        if gen != shared_gen.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let result = Editor::compute_search_on_rope(
+                            buffer_id, rope, &pattern, direction, from, reverse, count,
+                        );
+                        if gen != shared_gen.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let _ = tx.try_send(EditorIoOutcome::SearchComplete {
+                            generation: gen,
+                            buffer_id,
+                            version,
+                            jump_mode,
+                            result,
+                        });
+                        wake.request_repaint();
+                    });
+                }
+                AsyncIoRequest::SubstituteBuffer {
+                    buffer_id,
+                    version,
+                    rope,
+                    current_line,
+                    range,
+                    pattern,
+                    replacement,
+                    flags,
+                } => {
+                    let tx = self.io_tx.clone();
+                    let wake = ctx.clone();
+                    pool.spawn_blocking_compute(move || {
+                        let result = Editor::compute_substitute_on_rope(
+                            buffer_id,
+                            rope,
+                            current_line,
+                            range,
+                            &pattern,
+                            &replacement,
+                            flags,
+                        );
+                        let _ = tx.try_send(EditorIoOutcome::SubstituteComplete {
+                            buffer_id,
+                            version,
+                            result,
+                        });
+                        wake.request_repaint();
+                    });
+                }
             }
         }
     }
@@ -2059,8 +2939,15 @@ impl VimrsApp {
         }
 
         // Prune stale cache entries if split windows were closed.
-        self.highlight_cache
-            .retain(|id, _| layouts.iter().any(|(wid, _)| wid == id));
+        let stale: Vec<WindowId> = self
+            .highlight_cache
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| !layouts.iter().any(|(wid, _)| wid == id))
+            .collect();
+        for id in stale {
+            self.highlight_cache.pop(&id);
+        }
 
         layouts
     }
@@ -2127,15 +3014,23 @@ impl VimrsApp {
         }
     }
 
-    fn execute_runcode(&mut self, args: &[String]) {
+    fn execute_runcode(&mut self, args: &[String], ctx: &egui::Context) {
         let Some(path) = self.editor.active_buffer().path().map(PathBuf::from) else {
             self.editor
                 .notify_error("Runcode: open or save a named source file first");
             return;
         };
-        match run_file_in_kitty(&path, args) {
-            Ok(msg) => self.editor.notify_info(msg),
-            Err(err) => self.editor.notify_error(err),
+        if let Some(pool) = &self.worker_pool {
+            spawn_runcode_async(
+                pool,
+                path,
+                args.to_vec(),
+                self.runcode_tx.clone(),
+                ctx.clone(),
+            );
+        } else {
+            self.editor
+                .notify_error("Runcode: shared worker pool unavailable");
         }
     }
 
@@ -2225,9 +3120,18 @@ impl VimrsApp {
     /// Runs a single GUI frame update against `ctx` (invoked by `eframe::App::update` and
     /// testable directly in headless `egui::Context` tests).
     fn update_ui(&mut self, ctx: &egui::Context) {
-        // 1. Drain external filesystem notifications, background extension jobs, Copilot LSP,
-        //    and local-CLI inline completion fallback results.
-        self.poll_file_watcher();
+        if !self.sidebar_pool_bound {
+            if let Some(pool) = &self.worker_pool {
+                pool.set_wake_context(ctx.clone());
+                self.sidebar.set_worker_pool(Arc::clone(pool), ctx.clone());
+                self.sidebar_pool_bound = true;
+            }
+        }
+
+        // 1. Drain external filesystem notifications, async I/O/syntax/sidebar/extension jobs,
+        //    Copilot LSP, and local-CLI inline completion fallback results.
+        self.poll_file_watcher(ctx);
+        self.poll_background_io(ctx);
         let bg_ext_action = self.extensions.poll_worker();
         self.apply_extensions_action(bg_ext_action, ctx);
 
@@ -2239,7 +3143,21 @@ impl VimrsApp {
         let copilot_should_run =
             self.ai_settings.inline_ghost_text && self.editor.config().editor.copilot_enabled;
         self.copilot.sync_enabled(copilot_should_run, ctx);
-        self.copilot.poll();
+        self.copilot
+            .poll_with_buffer(Some(self.editor.active_buffer()));
+        for (diag_path, diags) in self.copilot.drain_diagnostics() {
+            let bridged: Vec<LspDiagnosticEntry> = diags
+                .iter()
+                .map(|d| LspDiagnosticEntry {
+                    line: d.range.start.line.saturating_add(1),
+                    col: d.range.start.col_grapheme.saturating_add(1),
+                    severity: DiagnosticSeverity::Error,
+                    message: d.message.clone(),
+                })
+                .collect();
+            self.ai_team.sync_lsp_diagnostics(diag_path.clone(), bridged);
+            self.editor.diagnostics_mut().set_for_path(diag_path, diags);
+        }
         self.poll_local_inline_result();
 
         let theme_bg = to_color32(self.editor.theme().ui.background);
@@ -2607,6 +3525,22 @@ impl VimrsApp {
                                 }
                             }
                             for key in key_events {
+                                // Instant Ctrl+C / Esc cancellation when an AI agent loop is running.
+                                if self.is_any_agent_task_active() && !self.editor.cmdline().active {
+                                    let is_ctrl_c = key.modifiers.ctrl
+                                        && !key.modifiers.alt
+                                        && !key.modifiers.shift
+                                        && key.code == KeyCode::Char('c');
+                                    let is_plain_esc = key.code == KeyCode::Escape
+                                        && !key.modifiers.ctrl
+                                        && !key.modifiers.alt
+                                        && self.completions.is_empty();
+                                    if is_ctrl_c || is_plain_esc {
+                                        self.abort_active_agent_task();
+                                        continue;
+                                    }
+                                }
+
                                 // 8a. Handle active HTML/CSS/Tailwind autocomplete popup navigation/accept.
                                 if !self.completions.is_empty() && !self.editor.cmdline().active {
                                     match key.code {
@@ -2743,15 +3677,11 @@ impl VimrsApp {
                                 let lang = self.editor.active_language();
                                 let ts = self.editor.config().editor.tabstop;
                                 let et = self.editor.config().editor.expandtab;
-                                let path_opt = buf.path().map(PathBuf::from);
-                                let (bid, bver, cpos) = cur_state;
+                                let buf = self.editor.active_buffer();
                                 self.copilot.schedule_if_needed(
-                                    bid,
-                                    bver,
-                                    cpos,
-                                    path_opt.as_deref(),
+                                    buf,
+                                    cur_state.2,
                                     lang,
-                                    || self.editor.active_buffer().text(),
                                     ts,
                                     et,
                                     ctx,
@@ -2785,7 +3715,7 @@ impl VimrsApp {
                         self.editor_context_menu = None;
                         self.ai_team.open_skills_tab();
                     }
-                    UiPanelRequest::Runcode(args) => self.execute_runcode(&args),
+                    UiPanelRequest::Runcode(args) => self.execute_runcode(&args, ctx),
                 }
 
                 if self.editor.should_quit() {
@@ -2898,7 +3828,7 @@ impl VimrsApp {
                     TopBarAction::Runcode => {
                         self.editor.trigger_runcode(Vec::new());
                         if let UiPanelRequest::Runcode(args) = self.editor.take_ui_request() {
-                            self.execute_runcode(&args);
+                            self.execute_runcode(&args, ctx);
                         }
                     }
                     TopBarAction::ToggleTheme => self.toggle_theme(),
@@ -2965,17 +3895,32 @@ impl VimrsApp {
                     }
                 }
 
-                // 12. Paint all split editor panes using cached syntax spans (ZERO TextEdit!).
+                // 12. Paint all split editor panes using cached syntax spans (ZERO TextEdit!),
+                //     followed by staged inline diff overlays for any modified files.
                 let active_id = self.editor.active_window_id();
                 let mut active_cursor_rect: Option<egui::Rect> = None;
+                let mut inline_diff_action = InlineDiffAction::None;
+                let task_active = self.is_any_agent_task_active();
+                let (total_staged_files, total_staged_hunks) = {
+                    let store = self
+                        .staged_diffs
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (store.staged_file_count(), store.total_pending_hunks())
+                };
+                let diff_click = if overlay_blocks_chrome || edge_resize.is_some() {
+                    None
+                } else {
+                    primary_click
+                };
 
                 for &(win_id, layout) in &layouts {
                     let is_active = win_id == active_id;
-                    let spans = self.spans_for_window(win_id, layout.visible_rows);
+                    let spans = self.spans_for_window(win_id, layout.visible_rows, ctx);
                     let cur = paint_window_with_spans(
                         painter,
                         layout.window_rect,
-                        &self.editor,
+                        &mut self.editor,
                         win_id,
                         is_active,
                         metrics,
@@ -2985,6 +3930,63 @@ impl VimrsApp {
                     if is_active {
                         active_cursor_rect = cur;
                     }
+
+                    if total_staged_hunks > 0 {
+                        let win_meta = self.editor.windows().iter().find(|w| w.id == win_id).and_then(|w| {
+                            let buf = self.editor.buffer(w.buffer_id)?;
+                            let path = buf.path()?.to_path_buf();
+                            Some((path, w.scroll_line, w.cursor.pos.line))
+                        });
+                        if let Some((buf_path, scroll_line, cursor_line)) = win_meta {
+                            let staged_opt = {
+                                let store = self
+                                    .staged_diffs
+                                    .read()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                store.get_arc(&buf_path)
+                            };
+                            if let Some(staged) = staged_opt {
+                                let diff_resp = paint_inline_diff_overlay(
+                                    painter,
+                                    &InlineDiffRenderArgs {
+                                        window_rect: layout.window_rect,
+                                        gutter_width: layout.gutter_rect.width(),
+                                        scroll_line,
+                                        visible_rows: layout.visible_rows,
+                                        row_height: metrics.cell_height,
+                                        font_size,
+                                        cursor_line,
+                                        theme: self.editor.theme(),
+                                        staged: staged.as_ref(),
+                                        total_staged_files,
+                                        total_staged_hunks,
+                                        task_active,
+                                        hover_pos,
+                                        primary_click: diff_click,
+                                    },
+                                );
+                                if diff_resp.hovering_clickable {
+                                    cursor_icon = egui::CursorIcon::PointingHand;
+                                }
+                                if diff_resp.action != InlineDiffAction::None {
+                                    inline_diff_action = diff_resp.action;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                match inline_diff_action {
+                    InlineDiffAction::None => {}
+                    InlineDiffAction::AcceptHunk { path, hunk_id } => {
+                        self.accept_staged_hunk(&path, hunk_id, ctx);
+                    }
+                    InlineDiffAction::RejectHunk { path, hunk_id } => {
+                        self.reject_staged_hunk(&path, hunk_id);
+                    }
+                    InlineDiffAction::AcceptAll => self.accept_all_staged_diffs(ctx),
+                    InlineDiffAction::RejectAll => self.reject_all_staged_diffs(),
+                    InlineDiffAction::AbortTask => self.abort_active_agent_task(),
                 }
 
                 self.last_cursor_anchor = active_cursor_rect.map_or_else(
@@ -3101,6 +4103,31 @@ impl VimrsApp {
                             }
                         }
                     }
+                }
+
+                // 12d. Lightweight Live Telemetry Bar (real-time step/tool/token pill + instant Abort).
+                let telemetry_snap = self.live_telemetry_snapshot();
+                let telemetry_click = if overlay_blocks_chrome || edge_resize.is_some() {
+                    None
+                } else {
+                    primary_click
+                };
+                let telemetry_resp = paint_live_telemetry_bar(
+                    painter,
+                    editor_splits_rect,
+                    &telemetry_snap,
+                    self.editor.theme(),
+                    hover_pos,
+                    telemetry_click,
+                );
+                if telemetry_resp.hovering_clickable {
+                    cursor_icon = egui::CursorIcon::PointingHand;
+                }
+                match telemetry_resp.action {
+                    TelemetryBarAction::None => {}
+                    TelemetryBarAction::AbortTask => self.abort_active_agent_task(),
+                    TelemetryBarAction::AcceptAll => self.accept_all_staged_diffs(ctx),
+                    TelemetryBarAction::RejectAll => self.reject_all_staged_diffs(),
                 }
 
                 // 13. Paint slim macOS status bar with unified AI Assist pill (left-click opens
@@ -3411,6 +4438,10 @@ impl VimrsApp {
                     self.last_title = title;
                 }
             });
+
+        // Dispatch any async file I/O, search, substitute, config, or theme jobs queued during
+        // this frame onto the bounded UiWorkerPool without blocking the UI loop.
+        self.dispatch_async_io_requests(ctx);
         // Note: ZERO unconditional `request_repaint_after` timer!
         // `FileWatcher::with_wake` wakes egui purely on real OS filesystem events, and
         // Code Assist / local inline fallback request repaints ONLY while actively busy/debouncing,
@@ -3421,6 +4452,14 @@ impl VimrsApp {
 impl eframe::App for VimrsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.update_ui(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.copilot.stop();
+        self.ai_team.shutdown_on_exit();
+        if let Some(sw) = &mut self.syntax_worker {
+            sw.stop();
+        }
     }
 }
 
@@ -3795,23 +4834,38 @@ mod tests {
         let screen_rect =
             egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1280.0, 800.0));
 
-        // 1. Initial idle frames settle (egui 0.31 runs 2 layout-settle passes) and then
-        //    request zero continuous repaints (0% idle CPU).
+        // 1. Initial idle frames settle (egui 0.31 layout-settle passes + initial background
+        //    sidebar directory scan) and then request zero continuous repaints (0% idle CPU).
         let raw_idle = |t: f64| egui::RawInput {
             screen_rect: Some(screen_rect),
             time: Some(t),
             ..Default::default()
         };
-        let _ = ctx.run(raw_idle(0.0), |ctx| app.update_ui(ctx));
-        let _ = ctx.run(raw_idle(0.1), |ctx| app.update_ui(ctx));
-        let _ = ctx.run(raw_idle(0.2), |ctx| app.update_ui(ctx));
-        let idle_out = ctx.run(raw_idle(0.3), |ctx| app.update_ui(ctx));
-        let repaint_delay = idle_out
-            .viewport_output
-            .get(&egui::ViewportId::ROOT)
-            .map(|v| v.repaint_delay)
-            .unwrap_or(Duration::MAX);
+        let mut t = 0.0_f64;
+        let mut repaint_delay = Duration::ZERO;
+        for step in 0..40 {
+            let out = ctx.run(raw_idle(t), |ctx| app.update_ui(ctx));
+            repaint_delay = out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(Duration::MAX);
+            if step >= 3 && repaint_delay == Duration::MAX {
+                break;
+            }
+            t += 0.05;
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(repaint_delay, Duration::MAX);
+        let follow_up_idle = ctx.run(raw_idle(t + 0.1), |ctx| app.update_ui(ctx));
+        assert_eq!(
+            follow_up_idle
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(Duration::MAX),
+            Duration::MAX
+        );
         assert!(!app.code_assist.is_open());
 
         // 2. Press Ctrl+K -> Code Assist palette opens.
@@ -4063,5 +5117,129 @@ mod tests {
         app.apply_gui_shortcut(GuiShortcut::OpenCommandPalette, &ctx);
         assert!(!app.ai_team.drawer_focused);
         assert!(app.editor.cmdline().active);
+    }
+
+    #[test]
+    fn staged_inline_diff_accept_reject_and_rollback_preserve_disk_and_undo() {
+        use vimrs::config::SecurityPolicy;
+        use vimrs_agents::PatchBlock;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("demo.rs");
+        let original = "fn one() -> i32 {\n    1\n}\n\nfn two() -> i32 {\n    2\n}\n";
+        std::fs::write(&file, original).expect("seed demo.rs");
+
+        let mut editor = Editor::new(Config::default());
+        editor.open_file(&file).expect("open demo.rs");
+        let mut app = VimrsApp::new(editor);
+        // Disable worker pool so atomic disk commit runs synchronously and deterministically in test.
+        app.worker_pool = None;
+
+        // 1. Stage 2 hunks strictly in memory — disk and open buffer stay untouched.
+        {
+            let mut store = app.staged_diffs.write().expect("lock staged");
+            let stage_res = store
+                .stage_patch(
+                    dir.path(),
+                    "demo.rs",
+                    &[
+                        PatchBlock {
+                            search: "fn one() -> i32 {\n    1\n}".to_owned(),
+                            replace: "fn one() -> i32 {\n    10\n}".to_owned(),
+                            replace_all: false,
+                        },
+                        PatchBlock {
+                            search: "fn two() -> i32 {\n    2\n}".to_owned(),
+                            replace: "fn two() -> i32 {\n    20\n}".to_owned(),
+                            replace_all: false,
+                        },
+                    ],
+                    None,
+                    &SecurityPolicy::default(),
+                )
+                .expect("stage patch");
+            assert_eq!(stage_res.pending_hunks, 2);
+        }
+        assert_eq!(std::fs::read_to_string(&file).expect("read disk"), original);
+        assert_eq!(app.editor.active_buffer().text(), original.trim_end_matches('\n'));
+
+        // Render a headless frame with staged hunks + live telemetry bar visible.
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.update_ui(ctx);
+        });
+
+        // 2. Accept Hunk #1 via Alt+Y shortcut (cursor is on line 0 -> hunk 1).
+        app.apply_gui_shortcut(GuiShortcut::AcceptDiffHunk, &ctx);
+        assert!(app.editor.active_buffer().text().contains("    10\n"));
+        assert!(app.editor.active_buffer().text().contains("    2\n"));
+        assert_eq!(
+            app.staged_diffs.read().expect("lock").total_pending_hunks(),
+            1
+        );
+
+        // 3. Reject remaining Hunk #2 via Alt+N — rolls back hunk #2 cleanly with zero writes.
+        app.apply_gui_shortcut(GuiShortcut::RejectDiffHunk, &ctx);
+        assert!(app.staged_diffs.read().expect("lock").is_empty());
+        assert!(app.editor.active_buffer().text().contains("    2\n"));
+        assert_eq!(std::fs::read_to_string(&file).expect("disk untouched"), original);
+
+        // 4. Re-stage and verify Ctrl+Shift+N (RejectAll) rolls back cleanly, then Ctrl+Shift+Y (AcceptAll) writes atomically.
+        {
+            let mut store = app.staged_diffs.write().expect("lock");
+            store
+                .stage_patch(
+                    dir.path(),
+                    "demo.rs",
+                    &[PatchBlock {
+                        search: "    1\n".to_owned(),
+                        replace: "    99\n".to_owned(),
+                        replace_all: false,
+                    }],
+                    None,
+                    &SecurityPolicy::default(),
+                )
+                .expect("restage");
+        }
+        app.apply_gui_shortcut(GuiShortcut::RejectAllDiffs, &ctx);
+        assert!(app.staged_diffs.read().expect("lock").is_empty());
+        assert_eq!(std::fs::read_to_string(&file).expect("disk still untouched"), original);
+
+        {
+            let mut store = app.staged_diffs.write().expect("lock");
+            store
+                .stage_patch(
+                    dir.path(),
+                    "demo.rs",
+                    &[PatchBlock {
+                        search: "    1\n".to_owned(),
+                        replace: "    99\n".to_owned(),
+                        replace_all: false,
+                    }],
+                    None,
+                    &SecurityPolicy::default(),
+                )
+                .expect("restage for accept all");
+        }
+        app.apply_gui_shortcut(GuiShortcut::AcceptAllDiffs, &ctx);
+        assert!(app.staged_diffs.read().expect("lock").is_empty());
+        assert!(std::fs::read_to_string(&file)
+            .expect("read committed disk")
+            .contains("    99\n"));
+    }
+
+    #[test]
+    fn vimrs_app_shares_single_agent_stop_with_ai_team_controller() {
+        let editor = Editor::new(Config::default());
+        let mut app = VimrsApp::new(editor);
+        assert!(
+            Arc::ptr_eq(&app.single_agent_stop, &app.ai_team.stop_controller()),
+            "VimrsApp.single_agent_stop must be shared with AiTeamController"
+        );
+        let sig = app.ai_team.stop_controller().signal();
+        assert!(!sig.is_stopped());
+        app.abort_active_agent_task();
+        assert!(sig.is_stopped());
+        assert!(app.single_agent_stop.is_stopped());
     }
 }

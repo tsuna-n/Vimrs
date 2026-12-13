@@ -18,18 +18,18 @@ use egui::{
     Align, Color32, CornerRadius, FontId, Key, Layout, Margin, Modifiers, Order, Pos2, Rect,
     RichText, Sense, Stroke, StrokeKind, Vec2,
 };
-use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use vimrs::config::Theme;
+use vimrs::config::{SecurityPolicy, Theme};
 use vimrs::Editor;
 use vimrs_agents::{
-    preferred_assist_provider, probe_installed_providers_fast, render_skill_injection, AssistEvent,
-    AssistRequest, AssistResponse, CodeActionKind, CodeAssistEngine, CodeContext, ComplianceGuard,
-    DetectedProvider, DiffLine, InlineCompletionRequest, InlineCompletionResult, OfficialProvider,
-    PolicyTable, ProviderReadiness, Skill, SkillRegistry,
+    preferred_assist_provider, probe_installed_providers_verified, render_skill_injection,
+    truncate_with_head_tail_summary, AssistEvent, AssistRequest, AssistResponse, CodeActionKind,
+    CodeAssistEngine, CodeContext, ComplianceGuard, DetectedProvider, DiffLine,
+    InlineCompletionRequest, InlineCompletionResult, OfficialProvider, PolicyTable,
+    ProviderReadiness, Skill, SkillDiscoveryReport, SkillRegistry, MAX_ACTIVE_TURN_BYTES,
 };
-use vimrs_core::{Position, Range};
+use vimrs_core::{Buffer, Position, Range};
 
 use crate::grid::snap_rect_to_pixels;
 use crate::icons::{
@@ -41,6 +41,19 @@ use crate::ui_theme::{
     blend_color, elevated_frame, icon_button, keycap_chip, pill_badge, removable_pill, status_dot,
     truncate_text_to_width, with_alpha, AiPalette,
 };
+use crate::worker_pool::UiWorkerPool;
+
+/// Maximum UTF-8 bytes materialized for a single visual selection snapshot (32 KiB).
+const MAX_SELECTED_CONTEXT_BYTES: usize = 32 * 1024;
+
+/// Bounded capacity for asynchronous provider & skill discovery updates.
+const DISCOVERY_CHANNEL_CAP: usize = 8;
+
+#[derive(Debug)]
+enum DiscoveryUpdate {
+    Skills(SkillRegistry),
+    Providers(Vec<DetectedProvider>),
+}
 
 /// Maximum surrounding lines included before or after the cursor/selection in [`CodeContext`].
 const MAX_CONTEXT_LINES: usize = 40;
@@ -204,6 +217,7 @@ pub struct CodeAssistController {
     last_submission: Option<LastSubmission>,
 
     workspace_root: Option<PathBuf>,
+    security_policy: SecurityPolicy,
     compliance: Option<Arc<ComplianceGuard>>,
     detected_providers: Vec<DetectedProvider>,
     selected_provider: Option<OfficialProvider>,
@@ -213,7 +227,7 @@ pub struct CodeAssistController {
     skill_filter: String,
 
     next_request_id: u64,
-    runtime: Option<Runtime>,
+    worker_pool: Option<Arc<UiWorkerPool>>,
     engine: Option<Arc<CodeAssistEngine>>,
     engine_provider: Option<OfficialProvider>,
     custom_engine: bool,
@@ -225,6 +239,21 @@ pub struct CodeAssistController {
     inline_rx: Option<mpsc::Receiver<InlineOutcome>>,
     inline_task: Option<JoinHandle<()>>,
     inline_ready: Option<InlineCompletionResult>,
+
+    discovery_tx: mpsc::Sender<DiscoveryUpdate>,
+    discovery_rx: mpsc::Receiver<DiscoveryUpdate>,
+    discovery_dirty: bool,
+}
+
+impl Drop for CodeAssistController {
+    fn drop(&mut self) {
+        if let Some(task) = self.action_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.inline_task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl std::fmt::Debug for CodeAssistController {
@@ -267,12 +296,7 @@ impl CodeAssistController {
         workspace_root: Option<PathBuf>,
         compliance: Option<Arc<ComplianceGuard>>,
     ) -> Self {
-        let detected = compliance
-            .as_ref()
-            .map(|guard| probe_installed_providers_fast(guard))
-            .unwrap_or_default();
-        let preferred = preferred_assist_provider(&detected);
-        let skills = SkillRegistry::discover(workspace_root.as_deref());
+        let (discovery_tx, discovery_rx) = mpsc::channel(DISCOVERY_CHANNEL_CAP);
 
         Self {
             open: false,
@@ -284,15 +308,16 @@ impl CodeAssistController {
             state: PaletteState::Idle,
             last_submission: None,
             workspace_root,
+            security_policy: SecurityPolicy::default(),
             compliance,
-            detected_providers: detected,
-            selected_provider: preferred,
-            skills,
+            detected_providers: Vec::new(),
+            selected_provider: None,
+            skills: SkillRegistry::from_report(SkillDiscoveryReport::default()),
             attached_skills: Vec::new(),
             skill_picker_open: false,
             skill_filter: String::new(),
             next_request_id: 1,
-            runtime: None,
+            worker_pool: None,
             engine: None,
             engine_provider: None,
             custom_engine: false,
@@ -302,17 +327,34 @@ impl CodeAssistController {
             inline_rx: None,
             inline_task: None,
             inline_ready: None,
+            discovery_tx,
+            discovery_rx,
+            discovery_dirty: false,
         }
     }
 
-    /// Replaces the [`ComplianceGuard`] used by Code Assist (for sharing global `RateGuard`
-    /// budgets with `AiTeamController`) and resets any lazily constructed engine.
-    pub fn set_compliance(&mut self, compliance: Arc<ComplianceGuard>) {
-        self.detected_providers = probe_installed_providers_fast(&compliance);
-        if self.selected_provider.is_none() {
-            self.selected_provider = preferred_assist_provider(&self.detected_providers);
+    /// Attaches the shared [`UiWorkerPool`] so Code Assist inference, verified CLI probing,
+    /// and local skill discovery run asynchronously off the UI thread.
+    pub fn set_worker_pool(&mut self, pool: Arc<UiWorkerPool>) {
+        self.worker_pool = Some(pool);
+        self.spawn_skill_discovery(None);
+        self.spawn_provider_probe(None);
+    }
+
+    /// Updates the active [`SecurityPolicy`] enforced on all Code Assist and inline completion
+    /// requests (blocking sensitive files and redacting outgoing secrets).
+    pub fn set_security_policy(&mut self, workspace_root: Option<PathBuf>, policy: SecurityPolicy) {
+        if workspace_root.is_some() {
+            self.workspace_root = workspace_root;
         }
+        self.security_policy = policy;
+    }
+
+    /// Replaces the [`ComplianceGuard`] used by Code Assist (for sharing global `RateGuard`
+    /// budgets with `AiTeamController`) and schedules background provider probing.
+    pub fn set_compliance(&mut self, compliance: Arc<ComplianceGuard>) {
         self.compliance = Some(compliance);
+        self.spawn_provider_probe(None);
         if !self.custom_engine {
             self.cancel_action();
             self.cancel_inline();
@@ -326,6 +368,7 @@ impl CodeAssistController {
     #[must_use]
     pub fn with_engine(engine: Arc<CodeAssistEngine>, skills: SkillRegistry) -> Self {
         let provider = engine.provider();
+        let (discovery_tx, discovery_rx) = mpsc::channel(DISCOVERY_CHANNEL_CAP);
         Self {
             open: false,
             anchor: Pos2::new(120.0, 120.0),
@@ -336,6 +379,7 @@ impl CodeAssistController {
             state: PaletteState::Idle,
             last_submission: None,
             workspace_root: None,
+            security_policy: SecurityPolicy::default(),
             compliance: None,
             detected_providers: Vec::new(),
             selected_provider: Some(provider),
@@ -344,7 +388,7 @@ impl CodeAssistController {
             skill_picker_open: false,
             skill_filter: String::new(),
             next_request_id: 1,
-            runtime: None,
+            worker_pool: None,
             engine: Some(engine),
             engine_provider: Some(provider),
             custom_engine: true,
@@ -354,6 +398,9 @@ impl CodeAssistController {
             inline_rx: None,
             inline_task: None,
             inline_ready: None,
+            discovery_tx,
+            discovery_rx,
+            discovery_dirty: false,
         }
     }
 
@@ -473,30 +520,81 @@ impl CodeAssistController {
         self.set_preferred_provider(parsed);
     }
 
-    /// Re-probes installed official CLI binaries on `PATH`.
+    /// Re-probes installed official CLI binaries asynchronously off the UI thread.
     pub fn refresh_providers(&mut self) {
-        if let Some(compliance) = self
-            .compliance
-            .as_ref()
-            .map(Arc::clone)
-            .or_else(build_default_compliance_guard)
-        {
-            self.detected_providers = probe_installed_providers_fast(&compliance);
-            if self.selected_provider.is_none() {
-                self.selected_provider = preferred_assist_provider(&self.detected_providers);
-            }
-        }
+        self.spawn_provider_probe(None);
     }
 
-    /// Reloads local skills from workspace and user directories, returning the total count.
+    /// Triggers background skill discovery on the worker pool and returns the current cached
+    /// skill count without blocking the UI thread.
     pub fn reload_skills(&mut self, workspace_root: Option<&Path>) -> usize {
         if let Some(root) = workspace_root {
             self.workspace_root = Some(root.to_path_buf());
         }
-        let count = self.skills.reload(self.workspace_root.as_deref());
-        self.attached_skills
-            .retain(|attached| self.skills.get(attached.name()).is_some());
-        count
+        self.spawn_skill_discovery(None);
+        self.skills.len()
+    }
+
+    /// Drains any completed asynchronous skill/provider discovery results, returning `true` if
+    /// visible provider lists or skill counts changed.
+    pub fn poll_background(&mut self) -> bool {
+        let mut changed = self.discovery_dirty;
+        self.discovery_dirty = false;
+        while let Ok(update) = self.discovery_rx.try_recv() {
+            match update {
+                DiscoveryUpdate::Skills(registry) => {
+                    self.skills = registry;
+                    self.attached_skills
+                        .retain(|attached| self.skills.get(attached.name()).is_some());
+                    changed = true;
+                }
+                DiscoveryUpdate::Providers(detected) => {
+                    self.detected_providers = detected;
+                    if self.selected_provider.is_none() {
+                        self.selected_provider = preferred_assist_provider(&self.detected_providers);
+                    }
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn spawn_skill_discovery(&mut self, wake: Option<egui::Context>) {
+        let Some(pool) = self.worker_handle() else {
+            return;
+        };
+        let root = self.workspace_root.clone();
+        let tx = self.discovery_tx.clone();
+        pool.spawn_blocking_io_supervised("code-assist-skills", move || {
+            let registry = SkillRegistry::discover(root.as_deref());
+            let _ = tx.try_send(DiscoveryUpdate::Skills(registry));
+            if let Some(ctx) = wake {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn spawn_provider_probe(&mut self, wake: Option<egui::Context>) {
+        let Some(compliance) = self
+            .compliance
+            .as_ref()
+            .map(Arc::clone)
+            .or_else(build_default_compliance_guard)
+        else {
+            return;
+        };
+        let Some(pool) = self.worker_handle() else {
+            return;
+        };
+        let tx = self.discovery_tx.clone();
+        pool.spawn_io_supervised("code-assist-probe", async move {
+            let detected = probe_installed_providers_verified(&compliance).await;
+            let _ = tx.try_send(DiscoveryUpdate::Providers(detected));
+            if let Some(ctx) = wake {
+                ctx.request_repaint();
+            }
+        });
     }
 
     /// Returns the number of local skills currently discovered in the registry.
@@ -534,18 +632,21 @@ impl CodeAssistController {
         egui_ctx: Option<&egui::Context>,
     ) -> Option<u64> {
         self.cancel_inline();
+        let safe_ctx = ctx
+            .sanitized_for_policy(self.workspace_root.as_deref(), &self.security_policy)
+            .ok()?;
         let engine = self.ensure_engine()?;
         let request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.saturating_add(1);
-        let rt = self.ensure_runtime()?;
+        let pool = self.worker_handle()?;
 
         let (tx, rx) = mpsc::channel::<InlineOutcome>(INLINE_RESULT_CHANNEL_CAP);
         let req = InlineCompletionRequest {
             id: request_id,
-            context: ctx,
+            context: safe_ctx,
         };
         let wake = egui_ctx.cloned();
-        let handle = rt.spawn(async move {
+        let handle = pool.spawn_supervised("code-assist-inline", async move {
             let result = engine.request_inline_completion(req).await.ok().flatten();
             let _ = tx.send(InlineOutcome { request_id, result }).await;
             if let Some(w) = wake {
@@ -593,6 +694,9 @@ impl CodeAssistController {
     ) -> Option<CodeAssistAction> {
         self.drain_action_events();
         self.drain_inline_events();
+        if self.poll_background() {
+            self.discovery_dirty = true;
+        }
 
         if self.is_busy() {
             // Only schedule repaints while a background request is actively in flight (0% idle CPU).
@@ -1504,15 +1608,28 @@ impl CodeAssistController {
         self.next_request_id = self.next_request_id.saturating_add(1);
         let provider = engine.provider();
 
+        let safe_context = match self
+            .context
+            .sanitized_for_policy(self.workspace_root.as_deref(), &self.security_policy)
+        {
+            Ok(c) => c,
+            Err(err) => {
+                self.state = PaletteState::Error {
+                    message: err.to_string(),
+                };
+                return;
+            }
+        };
+
         let request = AssistRequest {
             id: request_id,
             action: action.clone(),
             instruction,
-            context: self.context.clone(),
+            context: safe_context,
             skills: self.attached_skills.clone(),
         };
 
-        let Some(rt) = self.ensure_runtime() else {
+        let Some(pool) = self.worker_handle() else {
             self.state = PaletteState::Error {
                 message: "Failed to initialize background async runtime for Code Assist."
                     .to_owned(),
@@ -1522,8 +1639,24 @@ impl CodeAssistController {
 
         let (tx, rx) = mpsc::channel::<AssistEvent>(ASSIST_EVENT_CHANNEL_CAP);
         let egui_ctx = ctx.clone();
-        let handle = rt.spawn(async move {
-            let _ = engine.run_action(request, Some(&tx)).await;
+        let dispatcher = pool.dispatcher();
+        let handle = pool.spawn_supervised("code-assist-action", async move {
+            let tx_inner = tx.clone();
+            let inner = dispatcher.spawn(async move {
+                let _ = engine.run_action(request, Some(&tx_inner)).await;
+            });
+            if let Err(err) = inner.await {
+                if err.is_panic() {
+                    let msg = "Code Assist background task panicked safely (isolated)".to_owned();
+                    dispatcher.report_failure("code-assist-action", &msg);
+                    let _ = tx
+                        .send(AssistEvent::Failed {
+                            request_id,
+                            error: msg,
+                        })
+                        .await;
+                }
+            }
             egui_ctx.request_repaint();
         });
 
@@ -1600,6 +1733,14 @@ impl CodeAssistController {
                 {
                     if *active_id == request_id {
                         streamed_text.push_str(&delta);
+                        if streamed_text.len() > MAX_ACTIVE_TURN_BYTES {
+                            let bounded = truncate_with_head_tail_summary(
+                                streamed_text,
+                                MAX_ACTIVE_TURN_BYTES,
+                            )
+                            .into_owned();
+                            *streamed_text = bounded;
+                        }
                     }
                 }
             }
@@ -1669,17 +1810,14 @@ impl CodeAssistController {
         }
     }
 
-    fn ensure_runtime(&mut self) -> Option<&Runtime> {
-        if self.runtime.is_none() {
-            let built = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .thread_name("vimrs-code-assist")
-                .enable_all()
-                .build()
-                .ok()?;
-            self.runtime = Some(built);
+    fn worker_handle(&mut self) -> Option<Arc<UiWorkerPool>> {
+        if let Some(pool) = &self.worker_pool {
+            return Some(Arc::clone(pool));
         }
-        self.runtime.as_ref()
+        // Fallback ONLY for standalone usage outside `VimrsApp` (e.g., isolated widget tests).
+        let built = UiWorkerPool::new().ok().map(Arc::new)?;
+        self.worker_pool = Some(Arc::clone(&built));
+        Some(built)
     }
 
     fn ensure_engine(&mut self) -> Option<Arc<CodeAssistEngine>> {
@@ -1762,6 +1900,28 @@ impl CodeAssistController {
 
 /// Captures a bounded [`CodeContext`] and optional exact half-open selection [`Range`]
 /// from the active buffer and window in `editor`.
+fn clamp_rope_start_char_boundary(buf: &Buffer, byte_idx: usize) -> usize {
+    let rope = buf.rope();
+    let len = rope.len_bytes();
+    let mut idx = byte_idx.min(len);
+    while idx < len && (rope.byte(idx) & 0xC0) == 0x80 {
+        idx += 1;
+    }
+    idx
+}
+
+fn clamp_rope_end_char_boundary(buf: &Buffer, min_byte: usize, byte_idx: usize) -> usize {
+    let rope = buf.rope();
+    let len = rope.len_bytes();
+    let mut idx = byte_idx.min(len);
+    while idx > min_byte && idx < len && (rope.byte(idx) & 0xC0) == 0x80 {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Captures a bounded [`CodeContext`] and optional exact half-open selection [`Range`]
+/// from the active buffer and window in `editor` without copying large selections or lines.
 #[must_use]
 pub fn capture_editor_context(editor: &Editor) -> (CodeContext, Option<Range>) {
     let buf = editor.active_buffer();
@@ -1770,7 +1930,30 @@ pub fn capture_editor_context(editor: &Editor) -> (CodeContext, Option<Range>) {
     let total_lines = buf.len_lines();
 
     let (selected_text, replace_range, selection_range, prefix_anchor, suffix_anchor) =
-        if let Some((text, range)) = editor.selected_text_and_range() {
+        if let Some(range) = editor.selected_range() {
+            let start_byte = buf.pos_to_byte(range.start);
+            let end_byte = buf.pos_to_byte(range.end);
+            let text = if end_byte <= start_byte {
+                String::new()
+            } else if end_byte - start_byte <= MAX_SELECTED_CONTEXT_BYTES {
+                buf.rope().byte_slice(start_byte..end_byte).to_string()
+            } else {
+                let half = (MAX_SELECTED_CONTEXT_BYTES / 2).saturating_sub(64);
+                let head_end = clamp_rope_end_char_boundary(
+                    buf,
+                    start_byte,
+                    start_byte.saturating_add(half),
+                );
+                let tail_start = clamp_rope_start_char_boundary(
+                    buf,
+                    end_byte.saturating_sub(half),
+                )
+                .max(head_end);
+                let head = buf.rope().byte_slice(start_byte..head_end).to_string();
+                let tail = buf.rope().byte_slice(tail_start..end_byte).to_string();
+                let omitted = tail_start.saturating_sub(head_end);
+                format!("{head}\n... [truncated {omitted} bytes] ...\n{tail}")
+            };
             let start_line = range.start.line;
             let end_line = if range.end.col_grapheme == 0 && range.end.line > range.start.line {
                 range.end.line.saturating_sub(1)
@@ -1788,13 +1971,23 @@ pub fn capture_editor_context(editor: &Editor) -> (CodeContext, Option<Range>) {
             (None, None, None, cursor, cursor)
         };
 
+    // Bounded byte window BEFORE materializing a String (safe against multi-MB minified lines).
+    let max_window_bytes = MAX_CONTEXT_CHARS.saturating_mul(4);
+
     let prefix_start_line = prefix_anchor.line.saturating_sub(MAX_CONTEXT_LINES);
     let prefix_start_byte = buf.pos_to_byte(Position::new(prefix_start_line, 0));
     let prefix_end_byte = buf.pos_to_byte(prefix_anchor);
     let prefix_context = if prefix_end_byte > prefix_start_byte {
+        let clamped_start = clamp_rope_start_char_boundary(
+            buf,
+            prefix_end_byte
+                .saturating_sub(max_window_bytes)
+                .max(prefix_start_byte),
+        )
+        .min(prefix_end_byte);
         let raw = buf
             .rope()
-            .byte_slice(prefix_start_byte..prefix_end_byte)
+            .byte_slice(clamped_start..prefix_end_byte)
             .to_string();
         clamp_tail_chars(&raw, MAX_CONTEXT_CHARS)
     } else {
@@ -1812,9 +2005,16 @@ pub fn capture_editor_context(editor: &Editor) -> (CodeContext, Option<Range>) {
         buf.pos_to_byte(Position::new(suffix_end_line, 0))
     };
     let suffix_context = if suffix_end_byte > suffix_start_byte {
+        let clamped_end = clamp_rope_end_char_boundary(
+            buf,
+            suffix_start_byte,
+            suffix_start_byte
+                .saturating_add(max_window_bytes)
+                .min(suffix_end_byte),
+        );
         let raw = buf
             .rope()
-            .byte_slice(suffix_start_byte..suffix_end_byte)
+            .byte_slice(suffix_start_byte..clamped_end)
             .to_string();
         clamp_head_chars(&raw, MAX_CONTEXT_CHARS)
     } else {

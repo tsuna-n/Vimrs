@@ -83,7 +83,7 @@ pub fn smart_enter_plan(
 }
 
 /// Finds the matching bracket pair `(cursor_bracket_pos, partner_pos)` around `cursor` within
-/// ±250 lines so large files remain instant and zero-allocation.
+/// ±250 lines using borrowed rope slices and a single reusable character scratch buffer.
 #[must_use]
 pub fn find_matching_bracket(buffer: &Buffer, cursor: Position) -> Option<(Position, Position)> {
     let total_lines = buffer.len_lines();
@@ -91,16 +91,17 @@ pub fn find_matching_bracket(buffer: &Buffer, cursor: Position) -> Option<(Posit
         return None;
     }
 
+    let mut scratch: Vec<char> = Vec::with_capacity(128);
     // Check char at cursor first, then char immediately left of cursor (helpful in Bar/Insert mode).
-    let line_str = buffer.line_text(cursor.line)?;
-    let line_chars: Vec<char> = line_str.chars().collect();
-    let candidate = line_chars
+    let line_str = buffer.borrow_line_without_newline(cursor.line)?;
+    scratch.extend(line_str.chars().take(cursor.col_grapheme.saturating_add(2)));
+    let candidate = scratch
         .get(cursor.col_grapheme)
         .copied()
         .and_then(|c| bracket_info(c).map(|info| (cursor, info)))
         .or_else(|| {
             cursor.col_grapheme.checked_sub(1).and_then(|prev_col| {
-                line_chars.get(prev_col).copied().and_then(|c| {
+                scratch.get(prev_col).copied().and_then(|c| {
                     bracket_info(c).map(|info| (Position::new(cursor.line, prev_col), info))
                 })
             })
@@ -113,7 +114,9 @@ pub fn find_matching_bracket(buffer: &Buffer, cursor: Position) -> Option<(Posit
         let end_line = (origin.line + max_scan_lines).min(total_lines);
         let mut depth = 0usize;
         for line_idx in origin.line..end_line {
-            let text = buffer.line_text(line_idx)?;
+            let Some(text) = buffer.borrow_line_without_newline(line_idx) else {
+                continue;
+            };
             let start_col = if line_idx == origin.line {
                 origin.col_grapheme
             } else {
@@ -134,18 +137,21 @@ pub fn find_matching_bracket(buffer: &Buffer, cursor: Position) -> Option<(Posit
         let start_line = origin.line.saturating_sub(max_scan_lines);
         let mut depth = 0usize;
         for line_idx in (start_line..=origin.line).rev() {
-            let text = buffer.line_text(line_idx)?;
-            let chars: Vec<char> = text.chars().collect();
-            let max_col = if line_idx == origin.line {
-                origin.col_grapheme.min(chars.len().saturating_sub(1))
-            } else {
-                chars.len().saturating_sub(1)
+            let Some(text) = buffer.borrow_line_without_newline(line_idx) else {
+                continue;
             };
-            if chars.is_empty() {
+            scratch.clear();
+            scratch.extend(text.chars());
+            let max_col = if line_idx == origin.line {
+                origin.col_grapheme.min(scratch.len().saturating_sub(1))
+            } else {
+                scratch.len().saturating_sub(1)
+            };
+            if scratch.is_empty() {
                 continue;
             }
             for col in (0..=max_col).rev() {
-                let ch = chars[col];
+                let ch = scratch[col];
                 if ch == close_ch {
                     depth += 1;
                 } else if ch == open_ch {

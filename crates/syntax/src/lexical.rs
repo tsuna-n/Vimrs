@@ -7,8 +7,11 @@ use vimrs_core::{Buffer, Position, Range};
 use crate::highlighter::{HighlightGroup, Span};
 use crate::language::LanguageId;
 
+const MAX_LEXICAL_LINE_BYTES: usize = 16 * 1024;
+
 /// Highlights strictly the visible line range `[start_line..end_line)` using a lightweight
-/// single-pass lexical scanner (zero persistent AST memory).
+/// single-pass lexical scanner (zero persistent AST memory) with bounded line slicing and
+/// a reusable char scratch buffer.
 #[must_use]
 pub fn highlight_lexical_lines(
     buffer: &Buffer,
@@ -33,25 +36,27 @@ pub fn highlight_lexical_lines(
 
     let mut spans = Vec::new();
     let mut in_block_comment = false;
+    let mut scratch_chars: Vec<char> = Vec::with_capacity(256);
 
     for line_idx in start_line..end_line {
-        let Some(line) = buffer.line_text(line_idx) else {
+        let Some(line) = buffer.line_byte_window(line_idx, 0, MAX_LEXICAL_LINE_BYTES) else {
             continue;
         };
-        scan_line(&line, line_idx, lang, &mut in_block_comment, &mut spans);
+        scratch_chars.clear();
+        scratch_chars.extend(line.chars());
+        scan_line(&scratch_chars, line_idx, lang, &mut in_block_comment, &mut spans);
     }
 
     spans
 }
 
 fn scan_line(
-    line: &str,
+    chars: &[char],
     line_idx: usize,
     lang: LanguageId,
     in_block_comment: &mut bool,
     out: &mut Vec<Span>,
 ) {
-    let chars: Vec<char> = line.chars().collect();
     let len = chars.len();
     let mut i = 0usize;
 
@@ -65,7 +70,7 @@ fn scan_line(
     };
 
     if lang == LanguageId::Html {
-        scan_html_line(&chars, line_idx, out);
+        scan_html_line(chars, line_idx, out);
         return;
     }
 

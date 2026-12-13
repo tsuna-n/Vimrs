@@ -1,23 +1,26 @@
 //! VS Code / Open VSX Extension Manager panel.
 //!
-//! Queries the public Open VSX Registry (`https://open-vsx.org`) and downloads/unpacks real
-//! `.vsix` packages on a background thread using OS `curl` + `unzip` (zero heavy HTTP/async
-//! runtime dependencies so Vimrs keeps its ~21 MB RAM footprint). VS Code Color Theme extensions
-//! apply live and integrate with Neovim `:colorscheme`.
+//! Queries the public Open VSX Registry (`https://open-vsx.org`) asynchronously via
+//! [`crate::worker_pool::UiWorkerPool`] (`reqwest`) and unpacks `.vsix` packages on the
+//! bounded Tokio pool over bounded `tokio::sync::mpsc` channels (never blocking UI frames).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use serde_json::Value;
+use tokio::sync::mpsc::{self, Receiver, Sender};
 use vimrs::config::{
     load_vscode_theme_file, scan_extensions_dir, Config, InstalledExtension, Theme,
 };
 
 use crate::grid::{snap_rect_to_pixels, snap_to_pixel, to_color32};
 use crate::icons::{paint_close_icon, paint_search_icon};
+use crate::worker_pool::UiWorkerPool;
+
+const EXT_WORKER_CHANNEL_CAP: usize = 32;
+const MAX_VSIX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
 
 /// Active tab inside the Extensions panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +56,8 @@ pub struct MarketplaceEntry {
     pub is_theme: bool,
 }
 
+type InstallResultTuple = (PathBuf, Vec<InstalledExtension>, Option<(String, Theme)>);
+
 /// Background worker response delivered asynchronously to the UI thread.
 #[derive(Debug)]
 enum WorkerMessage {
@@ -61,8 +66,15 @@ enum WorkerMessage {
     },
     InstallFinished {
         id: String,
-        result: Result<PathBuf, String>,
+        result: Result<InstallResultTuple, String>,
     },
+    InstalledRefreshed(Vec<InstalledExtension>),
+    VsCodeLocalRefreshed(Vec<InstalledExtension>),
+    UninstallFinished {
+        id: String,
+        result: Result<Vec<InstalledExtension>, String>,
+    },
+    ThemeLoaded(Result<Theme, String>),
 }
 
 /// Action returned to [`crate::VimrsApp`] when the user interacts with [`ExtensionsPanel`].
@@ -93,6 +105,7 @@ pub struct ExtensionsPanel {
     status_banner: Option<(String, bool)>,
     scroll_offset: f32,
     initial_fetch_done: bool,
+    worker_pool: Option<Arc<UiWorkerPool>>,
     tx: Sender<WorkerMessage>,
     rx: Receiver<WorkerMessage>,
 }
@@ -107,7 +120,7 @@ impl ExtensionsPanel {
     /// Creates a new idle [`ExtensionsPanel`] without allocating network/disk state upfront.
     #[must_use]
     pub fn new() -> Self {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel(EXT_WORKER_CHANNEL_CAP);
         Self {
             tab: ExtensionsTab::Marketplace,
             search_query: String::new(),
@@ -120,15 +133,22 @@ impl ExtensionsPanel {
             status_banner: None,
             scroll_offset: 0.0,
             initial_fetch_done: false,
+            worker_pool: None,
             tx,
             rx,
         }
     }
 
+    /// Binds the shared bounded [`UiWorkerPool`] so HTTP search, `.vsix` downloads, unzip,
+    /// directory scans, and theme parsing run off the UI thread.
+    pub fn set_worker_pool(&mut self, pool: Arc<UiWorkerPool>) {
+        self.worker_pool = Some(pool);
+    }
+
     /// Prepares the panel when opened: refreshes local installed list and triggers initial
     /// curated Open VSX theme fetch on first open.
     pub fn on_open(&mut self, ctx: &egui::Context) {
-        self.refresh_installed();
+        self.refresh_installed_async(Some(ctx));
         if !self.initial_fetch_done {
             self.initial_fetch_done = true;
             self.trigger_search(ctx);
@@ -141,8 +161,26 @@ impl ExtensionsPanel {
         self.vscode_local.shrink_to_fit();
     }
 
-    /// Re-scans `~/.config/vimrs/extensions` for installed extensions.
+    /// Re-scans `~/.config/vimrs/extensions` asynchronously when a worker pool is attached.
     pub fn refresh_installed(&mut self) {
+        self.refresh_installed_async(None);
+    }
+
+    fn refresh_installed_async(&mut self, ctx: Option<&egui::Context>) {
+        if let Some(pool) = self.worker_pool.as_ref() {
+            let tx = self.tx.clone();
+            let wake = ctx.cloned();
+            pool.spawn_blocking_io(move || {
+                let items = Config::extensions_dir()
+                    .map(|dir| scan_extensions_dir(&dir, false))
+                    .unwrap_or_default();
+                let _ = tx.try_send(WorkerMessage::InstalledRefreshed(items));
+                if let Some(w) = wake {
+                    w.request_repaint();
+                }
+            });
+            return;
+        }
         self.installed = Config::extensions_dir()
             .map(|dir| scan_extensions_dir(&dir, false))
             .unwrap_or_default();
@@ -150,6 +188,27 @@ impl ExtensionsPanel {
 
     /// Scans `~/.vscode/extensions` for locally installed VS Code theme extensions.
     pub fn refresh_vscode_local(&mut self) {
+        self.refresh_vscode_local_async(None);
+    }
+
+    fn refresh_vscode_local_async(&mut self, ctx: Option<&egui::Context>) {
+        if let Some(pool) = self.worker_pool.as_ref() {
+            let tx = self.tx.clone();
+            let wake = ctx.cloned();
+            pool.spawn_blocking_io(move || {
+                let items = Config::vscode_extensions_dir()
+                    .map(|dir| scan_extensions_dir(&dir, true))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|e| !e.themes.is_empty())
+                    .collect();
+                let _ = tx.try_send(WorkerMessage::VsCodeLocalRefreshed(items));
+                if let Some(w) = wake {
+                    w.request_repaint();
+                }
+            });
+            return;
+        }
         self.vscode_local = Config::vscode_extensions_dir()
             .map(|dir| scan_extensions_dir(&dir, true))
             .unwrap_or_default()
@@ -230,40 +289,53 @@ impl ExtensionsPanel {
                         }
                     }
                 }
+                WorkerMessage::InstalledRefreshed(items) => {
+                    self.installed = items;
+                }
+                WorkerMessage::VsCodeLocalRefreshed(items) => {
+                    self.vscode_local = items;
+                }
+                WorkerMessage::UninstallFinished { id, result } => match result {
+                    Ok(items) => {
+                        self.installed = items;
+                        let msg = format!("Uninstalled {id}");
+                        self.status_banner = Some((msg.clone(), false));
+                        action = ExtensionsAction::NotifyInfo(msg);
+                    }
+                    Err(msg) => {
+                        self.status_banner = Some((msg.clone(), true));
+                        action = ExtensionsAction::NotifyError(msg);
+                    }
+                },
+                WorkerMessage::ThemeLoaded(res) => match res {
+                    Ok(loaded) => {
+                        self.status_banner =
+                            Some((format!("Applied theme \"{}\"", loaded.name), false));
+                        action = ExtensionsAction::ApplyTheme(loaded);
+                    }
+                    Err(msg) => {
+                        self.status_banner = Some((msg.clone(), true));
+                        action = ExtensionsAction::NotifyError(msg);
+                    }
+                },
                 WorkerMessage::InstallFinished { id, result } => {
                     self.installing_ids.remove(&id);
                     match result {
-                        Ok(_dest) => {
-                            self.refresh_installed();
-                            if let Some(ext) = self.installed.iter().find(|e| e.id == id) {
-                                if let Some(first_theme) = ext.themes.first() {
-                                    match load_vscode_theme_file(
-                                        &first_theme.path,
-                                        Some(&first_theme.label),
-                                        Some(&first_theme.ui_theme),
-                                    ) {
-                                        Ok(theme) => {
-                                            let msg = format!(
-                                                "Installed {} & applied \"{}\"",
-                                                ext.display_name, theme.name
-                                            );
-                                            self.status_banner = Some((msg.clone(), false));
-                                            action = ExtensionsAction::ApplyTheme(theme);
-                                            continue;
-                                        }
-                                        Err(err) => {
-                                            self.status_banner = Some((
-                                                format!("Installed {id} (theme load error: {err})"),
-                                                true,
-                                            ));
-                                            continue;
-                                        }
-                                    }
-                                }
+                        Ok((_dest, items, first_theme)) => {
+                            self.installed = items;
+                            if let Some((ext_display, theme)) = first_theme {
+                                let msg = format!(
+                                    "Installed {} & applied \"{}\"",
+                                    ext_display, theme.name
+                                );
+                                self.status_banner = Some((msg, false));
+                                action = ExtensionsAction::ApplyTheme(theme);
+                            } else {
+                                let msg =
+                                    format!("Installed {id} into ~/.config/vimrs/extensions");
+                                self.status_banner = Some((msg.clone(), false));
+                                action = ExtensionsAction::NotifyInfo(msg);
                             }
-                            let msg = format!("Installed {id} into ~/.config/vimrs/extensions");
-                            self.status_banner = Some((msg.clone(), false));
-                            action = ExtensionsAction::NotifyInfo(msg);
                         }
                         Err(err) => {
                             self.status_banner = Some((err.clone(), true));
@@ -277,6 +349,10 @@ impl ExtensionsPanel {
     }
 
     fn trigger_search(&mut self, ctx: &egui::Context) {
+        let Some(pool) = self.worker_pool.as_ref() else {
+            self.status_banner = Some(("Background HTTP worker unavailable".to_owned(), true));
+            return;
+        };
         let query = if self.search_query.trim().is_empty() {
             String::from("theme")
         } else {
@@ -285,12 +361,13 @@ impl ExtensionsPanel {
         let themes_only = self.themes_only;
         let tx = self.tx.clone();
         let wake = ctx.clone();
+        let http = pool.http_client().clone();
         self.searching = true;
         self.status_banner = Some(("Searching Open VSX Registry...".to_owned(), false));
 
-        std::thread::spawn(move || {
-            let result = fetch_open_vsx(&query, themes_only);
-            let _ = tx.send(WorkerMessage::SearchFinished { result });
+        pool.spawn_http(async move {
+            let result = fetch_open_vsx_async(&http, &query, themes_only).await;
+            let _ = tx.send(WorkerMessage::SearchFinished { result }).await;
             wake.request_repaint();
         });
     }
@@ -299,6 +376,10 @@ impl ExtensionsPanel {
         if self.installing_ids.contains(&entry.id) {
             return;
         }
+        let Some(pool) = self.worker_pool.as_ref() else {
+            self.status_banner = Some(("Background HTTP worker unavailable".to_owned(), true));
+            return;
+        };
         let Some(ext_dir) = Config::extensions_dir() else {
             self.status_banner = Some(("Could not resolve extensions directory".to_owned(), true));
             return;
@@ -307,17 +388,18 @@ impl ExtensionsPanel {
         let url = entry.download_url.clone();
         let tx = self.tx.clone();
         let wake = ctx.clone();
+        let http = pool.http_client().clone();
         self.installing_ids.insert(id.clone());
         self.status_banner = Some((format!("Downloading {}...", entry.display_name), false));
 
-        std::thread::spawn(move || {
-            let result = download_and_extract_vsix(&id, &url, &ext_dir);
-            let _ = tx.send(WorkerMessage::InstallFinished { id, result });
+        pool.spawn_http(async move {
+            let result = download_and_extract_vsix_async(&http, &id, &url, &ext_dir).await;
+            let _ = tx.send(WorkerMessage::InstallFinished { id, result }).await;
             wake.request_repaint();
         });
     }
 
-    fn uninstall_extension(&mut self, id: &str) -> ExtensionsAction {
+    fn uninstall_extension(&mut self, id: &str, ctx: &egui::Context) -> ExtensionsAction {
         let Some(ext) = self
             .installed
             .iter()
@@ -326,6 +408,27 @@ impl ExtensionsPanel {
             return ExtensionsAction::None;
         };
         let dir = ext.install_dir.clone();
+        if let Some(pool) = self.worker_pool.as_ref() {
+            let ext_id = id.to_owned();
+            let tx = self.tx.clone();
+            let wake = ctx.clone();
+            self.status_banner = Some((format!("Removing {ext_id}..."), false));
+            pool.spawn_blocking_io(move || {
+                let res = match std::fs::remove_dir_all(&dir) {
+                    Ok(()) => Ok(Config::extensions_dir()
+                        .map(|d| scan_extensions_dir(&d, false))
+                        .unwrap_or_default()),
+                    Err(err) => Err(format!("Failed to uninstall {ext_id}: {err}")),
+                };
+                let _ = tx.try_send(WorkerMessage::UninstallFinished {
+                    id: ext_id,
+                    result: res,
+                });
+                wake.request_repaint();
+            });
+            return ExtensionsAction::None;
+        }
+
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => {
                 self.refresh_installed();
@@ -498,8 +601,8 @@ impl ExtensionsPanel {
                 self.tab = tab_kind;
                 self.scroll_offset = 0.0;
                 match tab_kind {
-                    ExtensionsTab::Installed => self.refresh_installed(),
-                    ExtensionsTab::VsCodeLocal => self.refresh_vscode_local(),
+                    ExtensionsTab::Installed => self.refresh_installed_async(Some(ctx)),
+                    ExtensionsTab::VsCodeLocal => self.refresh_vscode_local_async(Some(ctx)),
                     ExtensionsTab::Marketplace => {}
                 }
             }
@@ -984,19 +1087,31 @@ impl ExtensionsPanel {
             self.trigger_install(&entry, ctx);
         }
         if let Some(id) = uninstall_request {
-            action = self.uninstall_extension(&id);
+            action = self.uninstall_extension(&id, ctx);
         }
         if let Some((path, label, ui_theme)) = apply_theme_request {
-            match load_vscode_theme_file(&path, Some(&label), Some(&ui_theme)) {
-                Ok(loaded) => {
-                    self.status_banner =
-                        Some((format!("Applied theme \"{}\"", loaded.name), false));
-                    action = ExtensionsAction::ApplyTheme(loaded);
-                }
-                Err(err) => {
-                    let msg = format!("Failed to load theme: {err}");
-                    self.status_banner = Some((msg.clone(), true));
-                    action = ExtensionsAction::NotifyError(msg);
+            if let Some(pool) = self.worker_pool.as_ref() {
+                let tx = self.tx.clone();
+                let wake = ctx.clone();
+                self.status_banner = Some((format!("Loading theme \"{label}\"..."), false));
+                pool.spawn_blocking_io(move || {
+                    let res = load_vscode_theme_file(&path, Some(&label), Some(&ui_theme))
+                        .map_err(|err| format!("Failed to load theme: {err}"));
+                    let _ = tx.try_send(WorkerMessage::ThemeLoaded(res));
+                    wake.request_repaint();
+                });
+            } else {
+                match load_vscode_theme_file(&path, Some(&label), Some(&ui_theme)) {
+                    Ok(loaded) => {
+                        self.status_banner =
+                            Some((format!("Applied theme \"{}\"", loaded.name), false));
+                        action = ExtensionsAction::ApplyTheme(loaded);
+                    }
+                    Err(err) => {
+                        let msg = format!("Failed to load theme: {err}");
+                        self.status_banner = Some((msg.clone(), true));
+                        action = ExtensionsAction::NotifyError(msg);
+                    }
                 }
             }
         }
@@ -1037,7 +1152,11 @@ fn is_safe_ext_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-fn fetch_open_vsx(query: &str, themes_only: bool) -> Result<Vec<MarketplaceEntry>, String> {
+async fn fetch_open_vsx_async(
+    http: &reqwest::Client,
+    query: &str,
+    themes_only: bool,
+) -> Result<Vec<MarketplaceEntry>, String> {
     let encoded = percent_encode_query(query);
     let url = if themes_only {
         format!("https://open-vsx.org/api/-/search?query={encoded}&category=Themes&size=20")
@@ -1045,18 +1164,19 @@ fn fetch_open_vsx(query: &str, themes_only: bool) -> Result<Vec<MarketplaceEntry
         format!("https://open-vsx.org/api/-/search?query={encoded}&size=20")
     };
 
-    let output = Command::new("curl")
-        .args(["-fsSL", "--max-time", "10", &url])
-        .output()
-        .map_err(|err| format!("curl unavailable: {err}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("Open VSX request failed: {}", stderr.trim()));
+    let resp = http
+        .get(&url)
+        .send()
+        .await
+        .map_err(|err| format!("Open VSX request failed: {err}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Open VSX returned HTTP {}", resp.status()));
     }
-
-    let json: Value = serde_json::from_slice(&output.stdout)
+    let json: Value = resp
+        .json()
+        .await
         .map_err(|err| format!("Invalid Open VSX JSON: {err}"))?;
+
     let Some(arr) = json.get("extensions").and_then(Value::as_array) else {
         return Ok(Vec::new());
     };
@@ -1117,56 +1237,86 @@ fn fetch_open_vsx(query: &str, themes_only: bool) -> Result<Vec<MarketplaceEntry
     Ok(out)
 }
 
-fn download_and_extract_vsix(id: &str, url: &str, ext_root: &Path) -> Result<PathBuf, String> {
+async fn download_and_extract_vsix_async(
+    http: &reqwest::Client,
+    id: &str,
+    url: &str,
+    ext_root: &Path,
+) -> Result<(PathBuf, Vec<InstalledExtension>, Option<(String, Theme)>), String> {
     if !is_safe_ext_id(id) || !url.starts_with("https://open-vsx.org/") {
         return Err("Refused unsafe extension identifier or download URL".to_owned());
     }
-    std::fs::create_dir_all(ext_root)
-        .map_err(|err| format!("Cannot create extensions dir: {err}"))?;
 
-    let tmp_vsix = std::env::temp_dir().join(format!("vimrs-{}-{id}.vsix", std::process::id()));
-    let dl = Command::new("curl")
-        .args(["-fsSL", "--max-time", "30", "-o"])
-        .arg(&tmp_vsix)
-        .arg(url)
-        .output()
-        .map_err(|err| format!("curl failed: {err}"))?;
-    if !dl.status.success() {
-        let _ = std::fs::remove_file(&tmp_vsix);
-        return Err(format!(
-            "Download failed: {}",
-            String::from_utf8_lossy(&dl.stderr).trim()
-        ));
+    let resp = http
+        .get(url)
+        .send()
+        .await
+        .map_err(|err| format!("Download failed: {err}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Download failed: HTTP {}", resp.status()));
+    }
+    if let Some(len) = resp.content_length() {
+        if len > MAX_VSIX_DOWNLOAD_BYTES as u64 {
+            return Err("Download refused: .vsix archive exceeds 32 MiB safety limit".to_owned());
+        }
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|err| format!("Download body read failed: {err}"))?;
+    if bytes.len() > MAX_VSIX_DOWNLOAD_BYTES {
+        return Err("Download refused: .vsix archive exceeds 32 MiB safety limit".to_owned());
     }
 
-    let dest = ext_root.join(id);
-    let _ = std::fs::remove_dir_all(&dest);
-    std::fs::create_dir_all(&dest).map_err(|err| {
-        let _ = std::fs::remove_file(&tmp_vsix);
-        format!("Cannot create extension folder: {err}")
-    })?;
+    let tmp_vsix = std::env::temp_dir().join(format!("vimrs-{}-{id}.vsix", std::process::id()));
+    tokio::fs::create_dir_all(ext_root)
+        .await
+        .map_err(|err| format!("Cannot create extensions dir: {err}"))?;
+    tokio::fs::write(&tmp_vsix, &bytes)
+        .await
+        .map_err(|err| format!("Failed to stage .vsix download: {err}"))?;
 
-    let uz = Command::new("unzip")
+    let dest = ext_root.join(id);
+    let _ = tokio::fs::remove_dir_all(&dest).await;
+    if let Err(err) = tokio::fs::create_dir_all(&dest).await {
+        let _ = tokio::fs::remove_file(&tmp_vsix).await;
+        return Err(format!("Cannot create extension folder: {err}"));
+    }
+
+    let uz = tokio::process::Command::new("unzip")
         .arg("-oq")
         .arg(&tmp_vsix)
         .arg("-d")
         .arg(&dest)
         .output()
-        .map_err(|err| {
-            let _ = std::fs::remove_file(&tmp_vsix);
-            format!("unzip unavailable: {err}")
-        })?;
-    let _ = std::fs::remove_file(&tmp_vsix);
+        .await;
+    let _ = tokio::fs::remove_file(&tmp_vsix).await;
 
-    if !uz.status.success() {
-        let _ = std::fs::remove_dir_all(&dest);
+    let output = uz.map_err(|err| format!("unzip unavailable: {err}"))?;
+    if !output.status.success() {
+        let _ = tokio::fs::remove_dir_all(&dest).await;
         return Err(format!(
             "Failed to unpack .vsix: {}",
-            String::from_utf8_lossy(&uz.stderr).trim()
+            String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
 
-    Ok(dest)
+    let ext_root_owned = ext_root.to_path_buf();
+    let ext_id = id.to_owned();
+    let (items, loaded_theme) = tokio::task::spawn_blocking(move || {
+        let items = scan_extensions_dir(&ext_root_owned, false);
+        let first_theme = items.iter().find(|e| e.id == ext_id).and_then(|ext| {
+            let t = ext.themes.first()?;
+            load_vscode_theme_file(&t.path, Some(&t.label), Some(&t.ui_theme))
+                .ok()
+                .map(|loaded| (ext.display_name.clone(), loaded))
+        });
+        (items, first_theme)
+    })
+    .await
+    .map_err(|err| format!("Extension scan failed: {err}"))?;
+
+    Ok((dest, items, loaded_theme))
 }
 
 #[cfg(test)]

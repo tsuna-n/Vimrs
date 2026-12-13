@@ -4,16 +4,18 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use ropey::Rope;
 use thiserror::Error;
 use vimrs_config::{find_installed_theme_by_name, Color, Config, Theme};
 use vimrs_core::grapheme::{grapheme_count, prev_grapheme_boundary};
 use vimrs_core::{
-    Buffer, BufferId, CoreError, Cursor, Edit, Position, Range, Selection, SelectionKind,
-    Transaction,
+    Buffer, BufferId, CoreError, Cursor, Edit, LineEnding, Position, Range, Selection,
+    SelectionKind, TextEncoding, Transaction,
 };
 use vimrs_ex::{
-    check_dirty_guard, read_file, substitute, write_file_atomic, ExCommand, ExError, History,
-    OptionToggle, SearchDirection, SearchEngine, SearchMatch, SetOption, SetOptionQuery,
+    check_dirty_guard, plan_substitute, read_file, substitute, write_file_atomic, ExCommand,
+    ExError, History, LineRange, LoadedRopeFile, OptionToggle, SearchDirection, SearchEngine,
+    SearchMatch, SetOption, SetOptionQuery, SubstituteFlags, SubstituteResult,
 };
 use vimrs_modal::{
     Action, CommandLineEvent, CommandLineKind, CursorShape, KeyCode, KeyEvent, ModalEngine,
@@ -28,7 +30,7 @@ use crate::coding::{
     closing_pair_for, find_matching_bracket, is_closing_pair_char, smart_enter_plan,
     word_bounds_at,
 };
-use crate::hooks::{EditorEvent, EditorHook};
+use crate::hooks::{EditorEvent, EditorHook, LspDiagnosticCache};
 use crate::keymap::{
     apply_hujk_remap, apply_thai_langmap, match_leader_sequence, LeaderCommand, LeaderStep,
 };
@@ -118,6 +120,115 @@ pub enum UiPanelRequest {
     Runcode(Vec<String>),
 }
 
+/// Disposition for an offloaded regex buffer search.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchJumpMode {
+    /// Incremental live search preview while `/` or `?` is still open.
+    Preview {
+        /// Original cursor and scroll offset to restore if preview finds no matches.
+        origin: (Cursor, usize),
+    },
+    /// Committed `/` or `?` submission or `*`/`#` word search.
+    Commit {
+        /// Display pattern used for error reporting (`E486: Pattern not found`).
+        display_pattern: String,
+        /// Optional origin to restore on miss (when coming from prompt submission).
+        origin: Option<(Cursor, usize)>,
+    },
+    /// Repeat last search (`n` / `N`).
+    Repeat,
+}
+
+/// Non-blocking I/O, theme, or heavy-search request queued by [`Editor`] when
+/// `async_io_deferred` is enabled (used by the GUI worker pool so UI never blocks).
+#[derive(Clone, Debug)]
+pub enum AsyncIoRequest {
+    /// Streamingly write `rope` atomically to `path` on a background I/O worker.
+    WriteBuffer {
+        /// Source buffer identifier.
+        buffer_id: BufferId,
+        /// Destination file path.
+        path: PathBuf,
+        /// O(1) structural rope snapshot at the moment save was requested.
+        rope: Rope,
+        /// Target file encoding.
+        encoding: TextEncoding,
+        /// Target line ending.
+        line_ending: LineEnding,
+        /// Trailing EOF newline flag.
+        trailing_newline: bool,
+        /// Buffer version matching `rope`.
+        saved_version: u64,
+        /// Whether this save marks the buffer clean even when saving to a new copy path.
+        mark_saved_on_copy: bool,
+        /// Optional `:wq` / `:x` close force flag once write succeeds.
+        close_window_after: Option<bool>,
+        /// Optional `:Runcode` args to execute once save completes.
+        runcode_args: Option<Vec<String>>,
+    },
+    /// Streamingly read `path` into a [`LoadedRopeFile`] off the UI thread.
+    OpenFile {
+        /// File path to load.
+        path: PathBuf,
+        /// Whether to force reload if already open.
+        force_reload: bool,
+    },
+    /// Atomically write configuration to `~/.config/vimrs/config.toml` off the UI thread.
+    SaveConfig {
+        /// Snapshot configuration to serialize and persist.
+        config: Box<Config>,
+        /// If `true`, open the config file in a buffer once written.
+        open_after: bool,
+    },
+    /// Reload configuration + theme from disk off the UI thread.
+    ReloadConfig,
+    /// Search installed VS Code theme directories off the UI thread (`:colorscheme <name>`).
+    LoadColorscheme {
+        /// Theme name requested by the user.
+        name: String,
+    },
+    /// Execute a full-buffer regex search on a cloned `Rope` off the UI thread.
+    SearchBuffer {
+        /// Target buffer ID.
+        buffer_id: BufferId,
+        /// Buffer version matching `rope`.
+        version: u64,
+        /// O(1) structural rope snapshot.
+        rope: Rope,
+        /// Compiled effective regex pattern.
+        pattern: String,
+        /// Search travel direction.
+        direction: SearchDirection,
+        /// Starting cursor position.
+        from: Position,
+        /// Invert direction (`N`).
+        reverse: bool,
+        /// Repeat count.
+        count: usize,
+        /// Cursor/restore behavior once search completes.
+        jump_mode: SearchJumpMode,
+    },
+    /// Compute regex substitutions (`:s` / `:%s`) off the UI thread and return a [`Transaction`].
+    SubstituteBuffer {
+        /// Target buffer ID.
+        buffer_id: BufferId,
+        /// Buffer version matching `rope`.
+        version: u64,
+        /// O(1) structural rope snapshot.
+        rope: Rope,
+        /// Active 0-based cursor line.
+        current_line: usize,
+        /// Ex line range.
+        range: LineRange,
+        /// Regex pattern.
+        pattern: String,
+        /// Replacement string.
+        replacement: String,
+        /// Substitution flags.
+        flags: SubstituteFlags,
+    },
+}
+
 /// Complete headless Vimrs editor instance.
 ///
 /// Data flow:
@@ -143,6 +254,11 @@ pub struct Editor {
     is_error_message: bool,
     should_quit: bool,
     pending_ui_request: UiPanelRequest,
+    pending_async_io: Vec<AsyncIoRequest>,
+    async_io_deferred: bool,
+    preview_search: SearchEngine,
+    preview_search_key: Option<(String, SearchDirection)>,
+    lsp_diagnostics: LspDiagnosticCache,
     leader_active: bool,
     leader_seq: String,
     standard_selection: Option<Selection>,
@@ -211,6 +327,11 @@ impl Editor {
             is_error_message: false,
             should_quit: false,
             pending_ui_request: UiPanelRequest::None,
+            pending_async_io: Vec::new(),
+            async_io_deferred: false,
+            preview_search: SearchEngine::new(),
+            preview_search_key: None,
+            lsp_diagnostics: LspDiagnosticCache::default(),
             leader_active: false,
             leader_seq: String::new(),
             standard_selection: None,
@@ -224,6 +345,29 @@ impl Editor {
     pub fn with_clipboard(mut self, clipboard: Box<dyn Clipboard>) -> Self {
         self.clipboard = clipboard;
         self
+    }
+
+    /// Enables or disables deferred async I/O / regex offloading (used by `VimrsApp` so the UI
+    /// thread never performs synchronous disk I/O or full-buffer regex searches).
+    pub fn set_async_io_deferred(&mut self, deferred: bool) {
+        self.async_io_deferred = deferred;
+    }
+
+    /// Drains all queued [`AsyncIoRequest`]s dispatched by non-blocking Ex/file/search actions.
+    pub fn take_async_io_requests(&mut self) -> Vec<AsyncIoRequest> {
+        std::mem::take(&mut self.pending_async_io)
+    }
+
+    /// Returns a shared reference to the bounded LRU LSP diagnostic store.
+    #[must_use]
+    pub const fn diagnostics(&self) -> &LspDiagnosticCache {
+        &self.lsp_diagnostics
+    }
+
+    /// Returns a mutable reference to the bounded LRU LSP diagnostic store.
+    #[must_use]
+    pub fn diagnostics_mut(&mut self) -> &mut LspDiagnosticCache {
+        &mut self.lsp_diagnostics
     }
 
     /// Registers a future plugin/lifecycle [`EditorHook`].
@@ -253,11 +397,26 @@ impl Editor {
         {
             let buf_id = self.buffers[existing_idx].id();
             if force_reload {
+                if self.async_io_deferred {
+                    self.pending_async_io.push(AsyncIoRequest::OpenFile {
+                        path: path.to_path_buf(),
+                        force_reload: true,
+                    });
+                    return Ok(buf_id);
+                }
                 self.reload_buffer_at(existing_idx, path)?;
             }
             self.focus_buffer_in_active_window(buf_id);
             self.ensure_highlighter(buf_id, LanguageId::from_path(path));
             return Ok(buf_id);
+        }
+
+        if self.async_io_deferred {
+            self.pending_async_io.push(AsyncIoRequest::OpenFile {
+                path: path.to_path_buf(),
+                force_reload,
+            });
+            return Ok(self.active_buffer().id());
         }
 
         let loaded = match read_file(path) {
@@ -829,16 +988,68 @@ impl Editor {
         highlighter.highlight_range(&self.buffers[buf_idx], Range::lines(start_line, end_line))
     }
 
-    /// Returns active search matches restricted to the visible lines of `window_id`.
+    /// Queries already-cached Tree-sitter highlight spans (or bounded lexical fallback) without
+    /// invoking synchronous full-buffer Tree-sitter parsing on the UI thread.
     #[must_use]
-    pub fn search_matches_for_window(&self, window_id: WindowId) -> Vec<SearchMatch> {
+    pub fn highlights_for_window_cached_only(&mut self, window_id: WindowId) -> Option<Vec<Span>> {
+        let win = self.windows.iter().find(|w| w.id == window_id)?;
+        let buf_id = win.buffer_id;
+        let scroll_line = win.scroll_line;
+        let viewport_lines = win.viewport_lines.max(1);
+        let buf_idx = self.buffers.iter().position(|b| b.id() == buf_id)?;
+
+        let len_lines = self.buffers[buf_idx].len_lines();
+        let start_line = scroll_line.min(len_lines);
+        let end_line = scroll_line.saturating_add(viewport_lines).min(len_lines);
+        if start_line >= end_line {
+            return Some(Vec::new());
+        }
+
+        let detected_lang = self.buffers[buf_idx]
+            .path()
+            .map_or(LanguageId::PlainText, LanguageId::from_path);
+        self.ensure_highlighter(buf_id, detected_lang);
+        let hl = self.highlighters.get_mut(&buf_id)?;
+        hl.query_visible_cached(&self.buffers[buf_idx], Range::lines(start_line, end_line))
+    }
+
+    /// Computes lightweight viewport-only lexical spans for `window_id` while background
+    /// Tree-sitter parsing is debouncing or in flight.
+    #[must_use]
+    pub fn visible_lexical_fallback(&self, window_id: WindowId) -> Vec<Span> {
         let Some(win) = self.windows.iter().find(|w| w.id == window_id) else {
             return Vec::new();
         };
         let Some(buf) = self.buffer(win.buffer_id) else {
             return Vec::new();
         };
+        let len_lines = buf.len_lines();
+        let start_line = win.scroll_line.min(len_lines);
+        let end_line = win
+            .scroll_line
+            .saturating_add(win.viewport_lines.max(1))
+            .min(len_lines);
+        if start_line >= end_line {
+            return Vec::new();
+        }
+        let lang = buf.path().map_or(LanguageId::PlainText, LanguageId::from_path);
+        if lang == LanguageId::PlainText {
+            return Vec::new();
+        }
+        vimrs_syntax::lexical::highlight_lexical_lines(buf, Range::lines(start_line, end_line), lang)
+    }
 
+    /// Returns active search matches restricted to the visible lines of `window_id` (bounded
+    /// per line and cached across idle frames so `/` previews never recompile regex per frame).
+    #[must_use]
+    pub fn search_matches_for_window(&mut self, window_id: WindowId) -> Vec<SearchMatch> {
+        const MAX_RENDER_LINE_BYTES: usize = 16 * 1024;
+        const MAX_RENDER_MATCHES: usize = 2_000;
+
+        let Some(win) = self.windows.iter().find(|w| w.id == window_id) else {
+            return Vec::new();
+        };
+        let buf_id = win.buffer_id;
         let visible = win.scroll_line..win.scroll_line.saturating_add(win.viewport_lines.max(1));
 
         if self.cmdline.active && window_id == self.active_window {
@@ -846,16 +1057,37 @@ impl Editor {
                 if self.cmdline.text.is_empty() {
                     return Vec::new();
                 }
-                let mut preview = SearchEngine::new();
                 let pat = self.effective_search_pattern(&self.cmdline.text);
-                if preview.set_pattern(&pat, dir).is_ok() {
-                    return preview.matches_in_lines(buf, visible);
+                if self.preview_search_key.as_ref() != Some(&(pat.clone(), dir)) {
+                    let ok = self.preview_search.set_pattern(&pat, dir).is_ok();
+                    if ok {
+                        self.preview_search_key = Some((pat, dir));
+                    } else {
+                        self.preview_search_key = None;
+                        return Vec::new();
+                    }
                 }
-                return Vec::new();
+                let Some(buf) = self.buffer(buf_id) else {
+                    return Vec::new();
+                };
+                return self.preview_search.matches_in_lines_bounded(
+                    buf,
+                    visible,
+                    MAX_RENDER_LINE_BYTES,
+                    MAX_RENDER_MATCHES,
+                );
             }
         }
 
-        self.search.matches_in_lines(buf, visible)
+        let Some(buf) = self.buffer(buf_id) else {
+            return Vec::new();
+        };
+        self.search.matches_in_lines_bounded(
+            buf,
+            visible,
+            MAX_RENDER_LINE_BYTES,
+            MAX_RENDER_MATCHES,
+        )
     }
 
     /// Updates the measured viewport dimensions (rows x cols) for `window_id`.
@@ -1107,6 +1339,13 @@ impl Editor {
         self.replace_selection_or_insert(&normalized);
     }
 
+    /// Returns the active selected half-open buffer [`Range`] without copying any selected text.
+    #[must_use]
+    pub fn selected_range(&self) -> Option<Range> {
+        let sel = self.visual_selection()?;
+        Some(selection_to_half_open_range(self.active_buffer(), sel))
+    }
+
     /// Returns the active selected text and its half-open buffer [`Range`], supporting both
     /// Vim Visual selections and Standard/mouse selections.
     #[must_use]
@@ -1179,6 +1418,54 @@ impl Editor {
         let insert_pos = Position::new(target_line, end_col);
         let payload = format!("\n{normalized}");
         self.replace_range(Range::new(insert_pos, insert_pos), &payload)
+    }
+
+    /// Replaces the entire contents of any open buffer matching `path` in a single undoable
+    /// [`Transaction`] (used when accepting staged inline AI diffs).
+    ///
+    /// Returns `true` if a matching open buffer was found and updated.
+    pub fn replace_buffer_text_by_path(&mut self, path: &Path, text: &str) -> bool {
+        let Some(buf_idx) = self
+            .buffers
+            .iter()
+            .position(|b| b.path().is_some_and(|p| paths_match(p, path)))
+        else {
+            return false;
+        };
+
+        let mut normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let trailing_nl = normalized.ends_with('\n');
+        if trailing_nl {
+            normalized.pop();
+        }
+
+        let last_line = self.buffers[buf_idx].len_lines().saturating_sub(1);
+        let last_col = self.buffers[buf_idx].line_grapheme_len(last_line);
+        let full_range = Range::new(Position::new(0, 0), Position::new(last_line, last_col));
+
+        let buf_id = self.buffers[buf_idx].id();
+        let cursor_before = self
+            .windows
+            .iter()
+            .find(|w| w.buffer_id == buf_id)
+            .map_or(Position::new(0, 0), |w| w.cursor.pos);
+
+        let tx = Transaction::single(
+            Edit::replace(full_range, normalized),
+            cursor_before,
+            cursor_before,
+        );
+        if self.buffers[buf_idx].apply(tx).is_err() {
+            return false;
+        }
+        self.buffers[buf_idx].set_trailing_newline(trailing_nl);
+        let version = self.buffers[buf_idx].version();
+        self.clamp_windows_for_buffer(buf_id, None);
+        self.emit_event(&EditorEvent::BufferChanged {
+            buffer_id: buf_id,
+            version,
+        });
+        true
     }
 
     /// Clears any active mouse / Standard-mode selection.
@@ -1392,9 +1679,14 @@ impl Editor {
             self.windows[win_idx].cursor.desired_col =
                 self.buffers[buf_idx].visual_col(clamped, ts);
             let buf_id = self.buffers[buf_idx].id();
+            let version = self.buffers[buf_idx].version();
             let active_id = self.active_window;
             self.clamp_windows_for_buffer(buf_id, Some(active_id));
             self.ensure_active_cursor_visible();
+            self.emit_event(&EditorEvent::BufferChanged {
+                buffer_id: buf_id,
+                version,
+            });
         }
     }
 
@@ -1411,9 +1703,14 @@ impl Editor {
             self.windows[win_idx].cursor.desired_col =
                 self.buffers[buf_idx].visual_col(clamped, ts);
             let buf_id = self.buffers[buf_idx].id();
+            let version = self.buffers[buf_idx].version();
             let active_id = self.active_window;
             self.clamp_windows_for_buffer(buf_id, Some(active_id));
             self.ensure_active_cursor_visible();
+            self.emit_event(&EditorEvent::BufferChanged {
+                buffer_id: buf_id,
+                version,
+            });
         }
     }
 
@@ -1440,8 +1737,14 @@ impl Editor {
             self.set_error("Runcode: open or save a named source file first".to_owned());
             return;
         }
-        if self.active_buffer().is_dirty() && !self.save_active_buffer() {
-            return;
+        if self.active_buffer().is_dirty() {
+            if self.async_io_deferred {
+                self.queue_async_write(None, false, None, Some(args));
+                return;
+            }
+            if !self.save_active_buffer() {
+                return;
+            }
         }
         self.pending_ui_request = UiPanelRequest::Runcode(args);
     }
@@ -1463,6 +1766,13 @@ impl Editor {
 
     /// Saves the active configuration and theme to `~/.config/vimrs/config.toml`.
     pub fn save_config(&mut self) -> bool {
+        if self.async_io_deferred {
+            self.pending_async_io.push(AsyncIoRequest::SaveConfig {
+                config: Box::new(self.config.clone()),
+                open_after: false,
+            });
+            return true;
+        }
         match self.config.save_default() {
             Ok(path) => {
                 self.set_info(format!("Config saved to {}", path.display()));
@@ -1475,21 +1785,37 @@ impl Editor {
         }
     }
 
-    /// Reloads configuration and theme from `~/.config/vimrs/config.toml`.
+    /// Reloads layered configuration and theme from `~/.config/vimrs/config.toml` and any
+    /// project `.vimrs/config.toml`.
     pub fn reload_config(&mut self) -> bool {
-        let Some(path) = Config::default_path() else {
-            self.set_error("Config path unavailable".to_owned());
-            return false;
-        };
-        if !path.exists() {
+        if self.async_io_deferred {
+            self.pending_async_io.push(AsyncIoRequest::ReloadConfig);
+            return true;
+        }
+        let workspace_hint = self
+            .active_buffer()
+            .path()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok());
+        let user_path = Config::default_path();
+        let project_path = workspace_hint
+            .as_deref()
+            .and_then(Config::discover_project_config);
+
+        let user_existing = user_path.as_deref().filter(|p| p.exists());
+        if user_existing.is_none() && project_path.is_none() {
             self.set_info("No config.toml found yet (use :saveconfig to create)".to_owned());
             return false;
         }
-        match Config::load_from_path(&path) {
+        match Config::load_layered_from_paths(user_existing, project_path.as_deref()) {
             Ok(mut loaded) => {
                 loaded.theme = loaded.resolved_theme();
                 self.config = loaded;
-                self.set_info(format!("Reloaded {}", path.display()));
+                let source_label = project_path
+                    .or(user_path)
+                    .map_or_else(|| "config.toml".to_owned(), |p| p.display().to_string());
+                self.set_info(format!("Reloaded {source_label}"));
                 true
             }
             Err(err) => {
@@ -1502,6 +1828,13 @@ impl Editor {
     /// Opens `~/.config/vimrs/config.toml` directly in a buffer (creating it from current settings
     /// if it does not yet exist), just like Neovim's `:e $MYVIMRC`.
     pub fn open_config_file(&mut self) {
+        if self.async_io_deferred {
+            self.pending_async_io.push(AsyncIoRequest::SaveConfig {
+                config: Box::new(self.config.clone()),
+                open_after: true,
+            });
+            return;
+        }
         let Some(path) = Config::default_path() else {
             self.set_error("Config path unavailable".to_owned());
             return;
@@ -1563,8 +1896,11 @@ impl Editor {
             return false;
         }
 
+        let closed_path = self.buffers[idx].path().map(Path::to_path_buf);
         self.buffers.remove(idx);
         self.highlighters.remove(&buffer_id);
+        self.lsp_diagnostics
+            .remove_buffer(buffer_id, closed_path.as_deref());
 
         let fallback_id = if self.buffers.is_empty() {
             let fresh_id = BufferId(self.next_buffer_id);
@@ -2026,6 +2362,23 @@ impl Editor {
         };
 
         let pat = self.effective_search_pattern(&self.cmdline.text);
+        if self.async_io_deferred {
+            let buf = self.active_buffer();
+            self.pending_async_io.push(AsyncIoRequest::SearchBuffer {
+                buffer_id: buf.id(),
+                version: buf.version(),
+                rope: buf.rope().clone(),
+                pattern: pat,
+                direction: dir,
+                from: orig_cursor.pos,
+                reverse: false,
+                count: 1,
+                jump_mode: SearchJumpMode::Preview {
+                    origin: (orig_cursor, orig_scroll),
+                },
+            });
+            return;
+        }
         let preview_match =
             SearchEngine::incremental_preview(self.active_buffer(), &pat, dir, orig_cursor.pos);
         if let Some(matched) = preview_match {
@@ -2168,6 +2521,24 @@ impl Editor {
                             self.set_error(err.to_string());
                             return;
                         }
+                        if self.async_io_deferred {
+                            let buf = self.active_buffer();
+                            self.pending_async_io.push(AsyncIoRequest::SearchBuffer {
+                                buffer_id: buf.id(),
+                                version: buf.version(),
+                                rope: buf.rope().clone(),
+                                pattern: prev_pat.clone(),
+                                direction: dir,
+                                from: start_pos,
+                                reverse: false,
+                                count: 1,
+                                jump_mode: SearchJumpMode::Commit {
+                                    display_pattern: prev_pat,
+                                    origin,
+                                },
+                            });
+                            return;
+                        }
                         if let Some(m) =
                             self.search
                                 .find_next(self.active_buffer(), start_pos, false, 1)
@@ -2190,6 +2561,25 @@ impl Editor {
                         self.windows[win_idx].scroll_line = orig_scroll;
                     }
                     self.set_error(err.to_string());
+                    return;
+                }
+
+                if self.async_io_deferred {
+                    let buf = self.active_buffer();
+                    self.pending_async_io.push(AsyncIoRequest::SearchBuffer {
+                        buffer_id: buf.id(),
+                        version: buf.version(),
+                        rope: buf.rope().clone(),
+                        pattern: pat,
+                        direction: dir,
+                        from: start_pos,
+                        reverse: false,
+                        count: 1,
+                        jump_mode: SearchJumpMode::Commit {
+                            display_pattern: input,
+                            origin,
+                        },
+                    });
                     return;
                 }
 
@@ -2220,6 +2610,21 @@ impl Editor {
                     return;
                 };
                 let from = self.active_window().cursor.pos;
+                if self.async_io_deferred {
+                    let buf = self.active_buffer();
+                    self.pending_async_io.push(AsyncIoRequest::SearchBuffer {
+                        buffer_id: buf.id(),
+                        version: buf.version(),
+                        rope: buf.rope().clone(),
+                        pattern,
+                        direction: self.search.direction(),
+                        from,
+                        reverse,
+                        count,
+                        jump_mode: SearchJumpMode::Repeat,
+                    });
+                    return;
+                }
                 if let Some(m) = self
                     .search
                     .find_next(self.active_buffer(), from, reverse, count)
@@ -2248,6 +2653,24 @@ impl Editor {
                     return;
                 }
                 self.search_history.push(pattern.clone());
+                if self.async_io_deferred {
+                    let buf = self.active_buffer();
+                    self.pending_async_io.push(AsyncIoRequest::SearchBuffer {
+                        buffer_id: buf.id(),
+                        version: buf.version(),
+                        rope: buf.rope().clone(),
+                        pattern: pattern.clone(),
+                        direction: dir,
+                        from,
+                        reverse: false,
+                        count: 1,
+                        jump_mode: SearchJumpMode::Commit {
+                            display_pattern: pattern,
+                            origin: None,
+                        },
+                    });
+                    return;
+                }
                 if let Some(m) = self.search.find_next(self.active_buffer(), from, false, 1) {
                     self.move_active_cursor(m.range.start);
                     self.ensure_active_cursor_visible();
@@ -2258,7 +2681,39 @@ impl Editor {
         }
     }
 
+    fn queue_async_write(
+        &mut self,
+        path: Option<PathBuf>,
+        mark_saved_on_copy: bool,
+        close_window_after: Option<bool>,
+        runcode_args: Option<Vec<String>>,
+    ) -> bool {
+        let buf_idx = self.active_buffer_index();
+        let existing_path = self.buffers[buf_idx].path().map(Path::to_path_buf);
+        let Some(dest) = path.or(existing_path) else {
+            self.set_error(ExError::NoFileName.to_string());
+            return false;
+        };
+        let buf = &self.buffers[buf_idx];
+        self.pending_async_io.push(AsyncIoRequest::WriteBuffer {
+            buffer_id: buf.id(),
+            path: dest,
+            rope: buf.rope().clone(),
+            encoding: buf.encoding(),
+            line_ending: buf.line_ending(),
+            trailing_newline: buf.trailing_newline(),
+            saved_version: buf.version(),
+            mark_saved_on_copy,
+            close_window_after,
+            runcode_args,
+        });
+        true
+    }
+
     fn write_active_buffer(&mut self, path: Option<PathBuf>, mark_saved_on_copy: bool) -> bool {
+        if self.async_io_deferred {
+            return self.queue_async_write(path, mark_saved_on_copy, None, None);
+        }
         let buf_idx = self.active_buffer_index();
         let existing_path = self.buffers[buf_idx].path().map(Path::to_path_buf);
         let Some(dest) = path.clone().or_else(|| existing_path.clone()) else {
@@ -2289,8 +2744,20 @@ impl Editor {
             buffer_id: buf_id,
             path: dest.clone(),
         });
-        if Config::default_path().is_some_and(|cfg_path| paths_match(&cfg_path, &dest)) {
-            if let Ok(mut reloaded) = Config::load_from_path(&dest) {
+        let is_user_cfg =
+            Config::default_path().is_some_and(|cfg_path| paths_match(&cfg_path, &dest));
+        let is_project_cfg = is_project_config_file(&dest);
+        if is_user_cfg || is_project_cfg {
+            let user_path = Config::default_path();
+            let user_existing = user_path.as_deref().filter(|p| p.exists());
+            let project_path = if is_project_cfg {
+                Some(dest.clone())
+            } else {
+                dest.parent().and_then(Config::discover_project_config)
+            };
+            if let Ok(mut reloaded) =
+                Config::load_layered_from_paths(user_existing, project_path.as_deref())
+            {
                 reloaded.theme = reloaded.resolved_theme();
                 self.config = reloaded;
                 self.set_info(format!(
@@ -2313,13 +2780,21 @@ impl Editor {
                 self.close_active_window(force);
             }
             ExCommand::WriteQuit { path, force } => {
-                if self.write_active_buffer(path, true) {
+                if self.async_io_deferred {
+                    let _ = self.queue_async_write(path, true, Some(force), None);
+                } else if self.write_active_buffer(path, true) {
                     self.close_active_window(force);
                 }
             }
             ExCommand::Exit { force } => {
-                if self.active_buffer().is_dirty() && !self.write_active_buffer(None, true) {
-                    return;
+                if self.active_buffer().is_dirty() {
+                    if self.async_io_deferred {
+                        let _ = self.queue_async_write(None, true, Some(force), None);
+                        return;
+                    }
+                    if !self.write_active_buffer(None, true) {
+                        return;
+                    }
                 }
                 self.close_active_window(force);
             }
@@ -2355,6 +2830,20 @@ impl Editor {
             } => {
                 let buf_idx = self.active_buffer_index();
                 let cur_line = self.active_window().cursor.pos.line;
+                if self.async_io_deferred {
+                    let buf = &self.buffers[buf_idx];
+                    self.pending_async_io.push(AsyncIoRequest::SubstituteBuffer {
+                        buffer_id: buf.id(),
+                        version: buf.version(),
+                        rope: buf.rope().clone(),
+                        current_line: cur_line,
+                        range,
+                        pattern,
+                        replacement,
+                        flags,
+                    });
+                    return;
+                }
                 match substitute(
                     &mut self.buffers[buf_idx],
                     cur_line,
@@ -2365,10 +2854,15 @@ impl Editor {
                 ) {
                     Ok(res) => {
                         let buf_id = self.buffers[buf_idx].id();
+                        let version = self.buffers[buf_idx].version();
                         let active_id = self.active_window;
                         self.move_active_cursor(res.cursor_after);
                         self.clamp_windows_for_buffer(buf_id, Some(active_id));
                         self.ensure_active_cursor_visible();
+                        self.emit_event(&EditorEvent::BufferChanged {
+                            buffer_id: buf_id,
+                            version,
+                        });
                         self.set_info(format!(
                             "{} substitution(s) on {} line(s)",
                             res.replacements, res.lines_changed
@@ -2608,6 +3102,13 @@ impl Editor {
             return;
         }
 
+        if self.async_io_deferred {
+            self.pending_async_io.push(AsyncIoRequest::LoadColorscheme {
+                name: raw_name.to_owned(),
+            });
+            return;
+        }
+
         let mut dirs = Vec::new();
         if let Some(d) = Config::extensions_dir() {
             dirs.push(d);
@@ -2623,6 +3124,347 @@ impl Editor {
         }
 
         self.set_error(format!("E185: Cannot find color scheme '{raw_name}'"));
+    }
+
+    /// Completes an offloaded [`AsyncIoRequest::WriteBuffer`] on the UI thread.
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_async_write(
+        &mut self,
+        buffer_id: BufferId,
+        saved_version: u64,
+        dest: PathBuf,
+        mark_saved_on_copy: bool,
+        close_window_after: Option<bool>,
+        runcode_args: Option<Vec<String>>,
+        result: Result<(usize, Option<Config>), String>,
+    ) {
+        let (lines, reloaded_cfg) = match result {
+            Ok(v) => v,
+            Err(err) => {
+                self.set_error(err);
+                return;
+            }
+        };
+        let Some(buf_idx) = self.buffers.iter().position(|b| b.id() == buffer_id) else {
+            return;
+        };
+        let existing_path = self.buffers[buf_idx].path().map(Path::to_path_buf);
+        let is_same_or_unnamed = existing_path
+            .as_deref()
+            .is_none_or(|orig| paths_match(orig, &dest));
+
+        if existing_path.is_none() || (mark_saved_on_copy && !is_same_or_unnamed) {
+            self.buffers[buf_idx].set_path(Some(dest.clone()));
+            self.ensure_highlighter(buffer_id, LanguageId::from_path(&dest));
+        }
+        // Only clear dirty flag if the buffer was not further edited while writing in background.
+        if (is_same_or_unnamed || mark_saved_on_copy)
+            && self.buffers[buf_idx].version() == saved_version
+        {
+            self.buffers[buf_idx].mark_saved();
+        }
+        self.emit_event(&EditorEvent::BufferSaved {
+            buffer_id,
+            path: dest.clone(),
+        });
+        if let Some(cfg) = reloaded_cfg {
+            self.config = cfg;
+            self.set_info(format!("\"{}\" {lines}L written & reloaded", dest.display()));
+        } else {
+            self.set_info(format!("\"{}\" {lines}L written", dest.display()));
+        }
+        if let Some(force) = close_window_after {
+            self.close_active_window(force);
+        } else if let Some(args) = runcode_args {
+            self.pending_ui_request = UiPanelRequest::Runcode(args);
+        }
+    }
+
+    /// Completes an offloaded [`AsyncIoRequest::OpenFile`] on the UI thread using a pre-streamed [`Rope`].
+    pub fn complete_async_open(
+        &mut self,
+        path: &Path,
+        force_reload: bool,
+        result: Result<Option<LoadedRopeFile>, ExError>,
+    ) {
+        let loaded = match result {
+            Ok(v) => v,
+            Err(err) => {
+                self.set_error(err.to_string());
+                return;
+            }
+        };
+        if let Some(existing_idx) = self
+            .buffers
+            .iter()
+            .position(|b| b.path().is_some_and(|p| paths_match(p, path)))
+        {
+            let buf_id = self.buffers[existing_idx].id();
+            if force_reload {
+                if let Some(l) = loaded {
+                    self.buffers[existing_idx].reset_contents_from_rope(
+                        l.rope,
+                        l.encoding,
+                        l.line_ending,
+                        l.trailing_newline,
+                    );
+                } else {
+                    self.buffers[existing_idx].reset_contents(
+                        "",
+                        TextEncoding::Utf8,
+                        LineEnding::Lf,
+                        true,
+                    );
+                }
+                let ver = self.buffers[existing_idx].version();
+                self.clamp_windows_for_buffer(buf_id, None);
+                self.emit_event(&EditorEvent::BufferChanged {
+                    buffer_id: buf_id,
+                    version: ver,
+                });
+            }
+            self.focus_buffer_in_active_window(buf_id);
+            self.ensure_highlighter(buf_id, LanguageId::from_path(path));
+            return;
+        }
+
+        let reuse_initial_scratch = self.buffers.len() == 1
+            && self.windows.len() == 1
+            && self.buffers[0].path().is_none()
+            && self.buffers[0].is_empty()
+            && !self.buffers[0].is_dirty();
+
+        let build_buf = |id: BufferId| -> Buffer {
+            if let Some(l) = loaded {
+                Buffer::from_loaded_rope(
+                    id,
+                    path.to_path_buf(),
+                    l.rope,
+                    l.encoding,
+                    l.line_ending,
+                    l.trailing_newline,
+                )
+            } else {
+                let mut buf = Buffer::new(id);
+                buf.set_path(Some(path.to_path_buf()));
+                buf.set_trailing_newline(true);
+                buf
+            }
+        };
+
+        let buf_id = if reuse_initial_scratch {
+            let id = self.buffers[0].id();
+            self.buffers[0] = build_buf(id);
+            id
+        } else {
+            let id = BufferId(self.next_buffer_id);
+            self.next_buffer_id = self.next_buffer_id.saturating_add(1);
+            self.buffers.push(build_buf(id));
+            id
+        };
+        self.ensure_highlighter(buf_id, LanguageId::from_path(path));
+        self.focus_buffer_in_active_window(buf_id);
+        self.emit_event(&EditorEvent::BufferOpened {
+            buffer_id: buf_id,
+            path: Some(path.to_path_buf()),
+        });
+    }
+
+    /// Completes an offloaded external file-watcher reload if the target buffer is still clean.
+    pub fn complete_async_reload_if_clean(
+        &mut self,
+        path: &Path,
+        loaded: LoadedRopeFile,
+    ) -> bool {
+        let Some(buf_idx) = self
+            .buffers
+            .iter()
+            .position(|b| b.path().is_some_and(|p| paths_match(p, path)))
+        else {
+            return false;
+        };
+        if self.buffers[buf_idx].is_dirty() {
+            return false;
+        }
+        self.buffers[buf_idx].reset_contents_from_rope(
+            loaded.rope,
+            loaded.encoding,
+            loaded.line_ending,
+            loaded.trailing_newline,
+        );
+        let buf_id = self.buffers[buf_idx].id();
+        let version = self.buffers[buf_idx].version();
+        self.clamp_windows_for_buffer(buf_id, None);
+        self.emit_event(&EditorEvent::BufferChanged {
+            buffer_id: buf_id,
+            version,
+        });
+        true
+    }
+
+    /// Completes an offloaded [`AsyncIoRequest::SearchBuffer`].
+    pub fn complete_async_search(
+        &mut self,
+        buffer_id: BufferId,
+        version: u64,
+        jump_mode: SearchJumpMode,
+        matched: Option<SearchMatch>,
+        error: Option<String>,
+    ) {
+        if let Some(err_msg) = error {
+            if let SearchJumpMode::Commit {
+                origin: Some((orig_c, orig_s)),
+                ..
+            } = jump_mode
+            {
+                let win_idx = self.active_window_index();
+                self.windows[win_idx].cursor = orig_c;
+                self.windows[win_idx].scroll_line = orig_s;
+            }
+            self.set_error(err_msg);
+            return;
+        }
+        if self.active_buffer().id() != buffer_id || self.active_buffer().version() != version {
+            return;
+        }
+        match (matched, jump_mode) {
+            (Some(m), _) => {
+                self.move_active_cursor(m.range.start);
+                self.ensure_active_cursor_visible();
+            }
+            (None, SearchJumpMode::Preview { origin: (c, s) }) => {
+                let win_idx = self.active_window_index();
+                self.windows[win_idx].cursor = c;
+                self.windows[win_idx].scroll_line = s;
+            }
+            (
+                None,
+                SearchJumpMode::Commit {
+                    display_pattern,
+                    origin,
+                },
+            ) => {
+                if let Some((c, s)) = origin {
+                    let win_idx = self.active_window_index();
+                    self.windows[win_idx].cursor = c;
+                    self.windows[win_idx].scroll_line = s;
+                }
+                self.set_error(ExError::PatternNotFound(display_pattern).to_string());
+            }
+            (None, SearchJumpMode::Repeat) => {
+                if let Some(pat) = self.search.pattern().map(str::to_owned) {
+                    self.set_error(ExError::PatternNotFound(pat).to_string());
+                }
+            }
+        }
+    }
+
+    /// Completes an offloaded [`AsyncIoRequest::SubstituteBuffer`] transaction safely if buffer
+    /// revision has not diverged while executing in the background.
+    pub fn complete_async_substitute(
+        &mut self,
+        buffer_id: BufferId,
+        version: u64,
+        planned: Result<(Transaction, SubstituteResult), ExError>,
+    ) {
+        let Some(buf_idx) = self.buffers.iter().position(|b| b.id() == buffer_id) else {
+            return;
+        };
+        if self.buffers[buf_idx].version() != version {
+            self.set_error("Buffer changed while substitution was running".to_owned());
+            return;
+        }
+        match planned {
+            Ok((tx, res)) => match self.buffers[buf_idx].apply(tx) {
+                Ok(_) => {
+                    let new_ver = self.buffers[buf_idx].version();
+                    let active_id = self.active_window;
+                    self.move_active_cursor(res.cursor_after);
+                    self.clamp_windows_for_buffer(buffer_id, Some(active_id));
+                    self.ensure_active_cursor_visible();
+                    self.emit_event(&EditorEvent::BufferChanged {
+                        buffer_id,
+                        version: new_ver,
+                    });
+                    self.set_info(format!(
+                        "{} substitution(s) on {} line(s)",
+                        res.replacements, res.lines_changed
+                    ));
+                }
+                Err(err) => self.set_error(err.to_string()),
+            },
+            Err(err) => self.set_error(err.to_string()),
+        }
+    }
+
+    /// Completes an offloaded [`AsyncIoRequest::LoadColorscheme`].
+    pub fn complete_async_theme(&mut self, name: &str, theme: Option<Theme>) {
+        if let Some(installed) = theme {
+            let label = installed.name.clone();
+            self.set_theme(installed);
+            self.set_info(format!("colorscheme: {label} (VS Code)"));
+        } else {
+            self.set_error(format!("E185: Cannot find color scheme '{name}'"));
+        }
+    }
+
+    /// Completes an offloaded [`AsyncIoRequest::ReloadConfig`].
+    pub fn complete_async_config_reload(&mut self, result: Result<Option<(PathBuf, Config)>, String>) {
+        match result {
+            Ok(Some((path, loaded))) => {
+                self.config = loaded;
+                self.set_info(format!("Reloaded {}", path.display()));
+            }
+            Ok(None) => {
+                self.set_info("No config.toml found yet (use :saveconfig to create)".to_owned());
+            }
+            Err(err) => self.set_error(err),
+        }
+    }
+
+    /// Computes a [`plan_substitute`] result cleanly against a cloned `Rope` on a worker thread.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_substitute_on_rope(
+        buffer_id: BufferId,
+        rope: Rope,
+        current_line: usize,
+        range: LineRange,
+        pattern: &str,
+        replacement: &str,
+        flags: SubstituteFlags,
+    ) -> Result<(Transaction, SubstituteResult), ExError> {
+        let tmp = Buffer::from_loaded_rope(
+            buffer_id,
+            PathBuf::new(),
+            rope,
+            TextEncoding::Utf8,
+            LineEnding::Lf,
+            false,
+        );
+        plan_substitute(&tmp, current_line, range, pattern, replacement, flags)
+    }
+
+    /// Runs a [`SearchEngine`] search cleanly against a cloned `Rope` on a worker thread.
+    pub fn compute_search_on_rope(
+        buffer_id: BufferId,
+        rope: Rope,
+        pattern: &str,
+        direction: SearchDirection,
+        from: Position,
+        reverse: bool,
+        count: usize,
+    ) -> Result<Option<SearchMatch>, ExError> {
+        let tmp = Buffer::from_loaded_rope(
+            buffer_id,
+            PathBuf::new(),
+            rope,
+            TextEncoding::Utf8,
+            LineEnding::Lf,
+            false,
+        );
+        let mut eng = SearchEngine::new();
+        eng.set_pattern(pattern, direction)?;
+        Ok(eng.find_next(&tmp, from, reverse, count))
     }
 
     fn selected_line_bounds(&self) -> (usize, usize) {
@@ -3209,6 +4051,19 @@ fn paths_match(a: &Path, b: &Path) -> bool {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => false,
     }
+}
+
+fn is_project_config_file(path: &Path) -> bool {
+    let is_config_toml = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("config.toml"));
+    let parent_is_vimrs = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(".vimrs"));
+    is_config_toml && parent_is_vimrs
 }
 
 fn apply_option_toggle(field: &mut bool, toggle: OptionToggle) {

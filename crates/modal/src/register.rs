@@ -2,6 +2,21 @@
 
 use std::collections::HashMap;
 
+/// Maximum UTF-8 bytes retained in any single register slot (`4 MiB`) so huge yanks/deletes
+/// cannot pin unbounded memory across an 8+ hour editing session.
+pub const MAX_REGISTER_BYTES: usize = 4 * 1024 * 1024;
+
+fn bound_register_text(text: &mut String, max_bytes: usize) {
+    if text.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+}
+
 /// Register selection prefix (`"x`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Register {
@@ -85,7 +100,8 @@ impl RegisterBank {
     }
 
     /// Writes `content` to `register` (also updating unnamed `""` and `"0` on yank per Neovim rules).
-    pub fn write(&mut self, register: Register, content: RegisterContent, is_yank: bool) {
+    pub fn write(&mut self, register: Register, mut content: RegisterContent, is_yank: bool) {
+        bound_register_text(&mut content.text, MAX_REGISTER_BYTES);
         match register {
             Register::BlackHole => {}
             Register::Unnamed => {
@@ -120,6 +136,7 @@ impl RegisterBank {
                     } else {
                         existing.text.push_str(&content.text);
                     }
+                    bound_register_text(&mut existing.text, MAX_REGISTER_BYTES);
                     existing.clone()
                 } else {
                     self.named.insert(key, content.clone());
@@ -149,7 +166,8 @@ impl RegisterBank {
     }
 
     /// Updates the cached system clipboard content synchronized from the OS clipboard.
-    pub fn set_clipboard_cache(&mut self, text: String) {
+    pub fn set_clipboard_cache(&mut self, mut text: String) {
+        bound_register_text(&mut text, MAX_REGISTER_BYTES);
         let kind = match &self.clipboard_cache {
             Some(existing) if existing.text == text => existing.kind,
             _ => RegisterKind::Charwise,

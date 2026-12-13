@@ -14,6 +14,7 @@ use agent_client_protocol::v1::schema::{ContentBlock, SessionUpdate};
 use futures::future::BoxFuture;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
+use vimrs_config::SecretRedactor;
 
 use crate::acp::{AcpSession, AgentEvent, ManagedAgent};
 use crate::assist::CodeContext;
@@ -425,12 +426,15 @@ pub struct RoomMessage {
 
 /// Isolated, RAM-bounded message history for a single channel.
 ///
-/// Retains at most `max_messages_in_ram` (default & ceiling: 500) messages in memory;
-/// older entries are evicted from RAM (and counted in `evicted_count` for Phase 5 disk persistence).
+/// Retains at most `max_messages_in_ram` (default & ceiling: 500) AND at most `max_bytes_in_ram`
+/// (`2 MiB`) of message text in memory; older entries are evicted automatically via FIFO ring
+/// semantics.
 #[derive(Clone, Debug)]
 pub struct ChannelContext {
     name: String,
     max_messages_in_ram: usize,
+    max_bytes_in_ram: usize,
+    total_bytes: usize,
     next_seq: u64,
     evicted_count: u64,
     messages: VecDeque<RoomMessage>,
@@ -444,6 +448,8 @@ impl ChannelContext {
         Self {
             name: name.into(),
             max_messages_in_ram: cap,
+            max_bytes_in_ram: crate::bounds::MAX_CHANNEL_RAM_BYTES,
+            total_bytes: 0,
             next_seq: 1,
             evicted_count: 0,
             messages: VecDeque::with_capacity(cap.min(64)),
@@ -456,7 +462,14 @@ impl ChannelContext {
         &self.name
     }
 
-    /// Appends a message to this channel, evicting the oldest RAM message if at capacity.
+    /// Approximate heap bytes currently occupied by messages stored in this channel.
+    #[must_use]
+    pub const fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Appends a message to this channel, bounding single-message size and evicting oldest
+    /// RAM messages whenever count or heap byte limits would be exceeded.
     pub fn push(
         &mut self,
         author: MessageAuthor,
@@ -464,30 +477,48 @@ impl ChannelContext {
         depth: u32,
         round: Option<u32>,
     ) -> RoomMessage {
+        let raw_content: String = content.into();
+        let max_single = crate::bounds::MAX_TOOL_OUTPUT_BYTES * 8;
+        let bounded_content = if raw_content.len() > max_single {
+            crate::bounds::truncate_with_head_tail_summary(&raw_content, max_single).into_owned()
+        } else {
+            raw_content
+        };
+        let msg_weight = bounded_content.len().saturating_add(64);
         let msg = RoomMessage {
             seq: self.next_seq,
             channel: self.name.clone(),
             author,
-            content: content.into(),
+            content: bounded_content,
             depth,
             round,
         };
         self.next_seq = self.next_seq.saturating_add(1);
-        if self.messages.len() >= self.max_messages_in_ram {
-            self.messages.pop_front();
-            self.evicted_count = self.evicted_count.saturating_add(1);
+        while self.messages.len() >= self.max_messages_in_ram
+            || (!self.messages.is_empty()
+                && self.total_bytes.saturating_add(msg_weight) > self.max_bytes_in_ram)
+        {
+            if let Some(evicted) = self.messages.pop_front() {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(evicted.content.len().saturating_add(64));
+                self.evicted_count = self.evicted_count.saturating_add(1);
+            } else {
+                break;
+            }
         }
+        self.total_bytes = self.total_bytes.saturating_add(msg_weight);
         self.messages.push_back(msg.clone());
         msg
     }
 
-    /// Current messages held in RAM (always `<= max_messages_in_ram`).
+    /// Current messages held in RAM (always `<= max_messages_in_ram` and `<= max_bytes_in_ram`).
     #[must_use]
     pub const fn messages(&self) -> &VecDeque<RoomMessage> {
         &self.messages
     }
 
-    /// Total number of older messages evicted from RAM due to the 500-message cap.
+    /// Total number of older messages evicted from RAM due to the count/byte caps.
     #[must_use]
     pub const fn evicted_count(&self) -> u64 {
         self.evicted_count
@@ -496,17 +527,48 @@ impl ChannelContext {
     /// Renders up to `limit` recent messages from THIS channel only as prompt context.
     #[must_use]
     pub fn render_recent_transcript(&self, limit: usize) -> String {
-        let skip = self.messages.len().saturating_sub(limit);
-        let mut lines = Vec::new();
-        for msg in self.messages.iter().skip(skip) {
+        self.render_recent_transcript_budgeted(limit, crate::bounds::MAX_PROMPT_TRANSCRIPT_BYTES)
+    }
+
+    /// Renders recent messages from THIS channel bounded by both message `limit` and total
+    /// `max_bytes`, preserving newest messages cleanly without blowing prompt context budgets.
+    #[must_use]
+    pub fn render_recent_transcript_budgeted(&self, limit: usize, max_bytes: usize) -> String {
+        if limit == 0 || max_bytes == 0 || self.messages.is_empty() {
+            return String::new();
+        }
+        let max_line_bytes = crate::bounds::MAX_TOOL_OUTPUT_BYTES;
+        let mut selected_rev = Vec::new();
+        let mut used_bytes = 0usize;
+        let mut omitted = 0usize;
+
+        for msg in self.messages.iter().rev().take(limit) {
             let speaker = match &msg.author {
                 MessageAuthor::User(name) => format!("User({name})"),
                 MessageAuthor::Agent { name, role } => format!("{name} [{role}]"),
                 MessageAuthor::System => "System".to_string(),
             };
-            lines.push(format!("[#{} | {}]: {}", self.name, speaker, msg.content));
+            let body = crate::bounds::truncate_with_head_tail_summary(&msg.content, max_line_bytes);
+            let formatted = format!("[#{} | {}]: {}", self.name, speaker, body);
+            let next_bytes = used_bytes
+                .saturating_add(formatted.len())
+                .saturating_add(usize::from(!selected_rev.is_empty()));
+            if next_bytes > max_bytes && !selected_rev.is_empty() {
+                omitted = omitted.saturating_add(1);
+                continue;
+            }
+            used_bytes = next_bytes;
+            selected_rev.push(formatted);
         }
-        lines.join("\n")
+
+        if omitted > 0 {
+            selected_rev.push(format!(
+                "[#{} | Context Summary]: ({omitted} older recent turn(s) omitted to fit prompt byte budget)",
+                self.name
+            ));
+        }
+        selected_rev.reverse();
+        selected_rev.join("\n")
     }
 }
 
@@ -1038,6 +1100,9 @@ impl TeamRoom {
             TeamMode::Lead => self.run_lead_mode(&mut run_ctx).await,
             TeamMode::Debate => self.run_debate_mode(&mut run_ctx).await,
             TeamMode::Parallel => self.run_parallel_mode(&mut run_ctx).await,
+            // Structured Planner -> Coder -> Reviewer orchestration runs via `AiTeamPipeline`;
+            // fall back to Lead routing when invoked through the legacy chat-room router.
+            TeamMode::StructuredPipeline => self.run_lead_mode(&mut run_ctx).await,
         };
 
         let summary = RunSummary {
@@ -1786,7 +1851,12 @@ impl TeamRoom {
 
         let transcript = self
             .channel_context(channel)
-            .map(|ctx| ctx.render_recent_transcript(20))
+            .map(|ctx| {
+                ctx.render_recent_transcript_budgeted(
+                    20,
+                    crate::bounds::MAX_PROMPT_TRANSCRIPT_BYTES,
+                )
+            })
             .unwrap_or_default();
 
         let meta = match round {
@@ -1805,7 +1875,7 @@ impl TeamRoom {
         }
         sections.push(format!("Recent channel context:\n{transcript}"));
         sections.push(format!("Current instruction:\n{task_text}"));
-        sections.join("\n\n")
+        SecretRedactor::redact(&sections.join("\n\n"))
     }
 
     fn push_channel_message(

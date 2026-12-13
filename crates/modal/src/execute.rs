@@ -156,6 +156,7 @@ impl UndoWindow {
         for _ in 0..self.steps_applied {
             let _ = buffer.undo();
         }
+        buffer.discard_undone_redo_tail(self.steps_applied);
 
         let orig_buf_len = buffer.len_bytes();
         let orig_start_pos = buffer.byte_to_pos(orig_start.min(orig_buf_len));

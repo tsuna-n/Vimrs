@@ -18,8 +18,14 @@ pub mod web_assist;
 pub mod window;
 
 pub use clipboard::{Clipboard, MemoryClipboard};
-pub use editor::{CommandLineState, Editor, EditorError, StatusInfo, UiPanelRequest};
-pub use hooks::{EditorEvent, EditorHook, LspDiagnostic, LspHook};
+pub use editor::{
+    AsyncIoRequest, CommandLineState, Editor, EditorError, SearchJumpMode, StatusInfo,
+    UiPanelRequest,
+};
+pub use hooks::{
+    EditorEvent, EditorHook, LspDiagnostic, LspDiagnosticCache, LspHook, MAX_DIAGNOSTICS_PER_FILE,
+    MAX_DIAGNOSTIC_FILES,
+};
 pub use window::{
     NavDirection, SplitDirection, SplitLayout, SplitNode, Window, WindowId, WindowRect,
 };

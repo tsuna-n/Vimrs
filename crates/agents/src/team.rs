@@ -54,6 +54,10 @@ pub enum TeamMode {
     Debate,
     /// Parallel fan-out: all targeted members run concurrently within per-provider Rate Guard limits.
     Parallel,
+    /// Structured Planner → Coder → Reviewer pipeline ([`crate::AiTeamPipeline`]) with
+    /// role-scoped tool isolation, compressed handoffs, staged verification, and bounded retries.
+    #[serde(alias = "pipeline")]
+    StructuredPipeline,
 }
 
 impl TeamMode {
@@ -65,6 +69,7 @@ impl TeamMode {
             Self::Lead => "lead",
             Self::Debate => "debate",
             Self::Parallel => "parallel",
+            Self::StructuredPipeline => "structured_pipeline",
         }
     }
 
@@ -76,6 +81,7 @@ impl TeamMode {
             Self::Lead => "หัวหน้าสั่งงานทีม (Lead+Workers)",
             Self::Debate => "ถกเถียง 3 รอบ (Debate)",
             Self::Parallel => "ทำพร้อมกัน (Parallel)",
+            Self::StructuredPipeline => "ทีมโครงสร้าง (Planner→Coder→Reviewer)",
         }
     }
 }
@@ -647,13 +653,10 @@ impl TeamConfig {
         }
 
         let path = Self::team_file_path(workspace_root, &self.name)?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let serialized = toml::to_string_pretty(self).map_err(|err| {
             AgentsError::TeamConfig(format!("failed to serialize team TOML: {err}"))
         })?;
-        std::fs::write(&path, serialized)?;
+        crate::file_tools::atomic_write_text_file(&path, &serialized)?;
         Ok(path)
     }
 
@@ -1020,5 +1023,40 @@ role = "lead"
 provider = "codex"
 "##;
         assert!(TeamConfig::from_toml(unbounded_ram).is_err());
+    }
+
+    #[test]
+    fn structured_pipeline_mode_round_trips_and_preserves_backwards_compatibility() {
+        let canonical = r##"
+name = "structured-squad"
+mode = "structured_pipeline"
+[[members]]
+name = "codex"
+role = "lead"
+provider = "codex"
+"##;
+        let team = TeamConfig::from_toml(canonical).expect("parse structured_pipeline mode");
+        assert_eq!(team.mode, TeamMode::StructuredPipeline);
+        assert_eq!(team.mode.as_str(), "structured_pipeline");
+        assert_eq!(team.mode.to_string(), "structured_pipeline");
+        assert!(!team.mode.thai_label().is_empty());
+
+        let aliased = canonical.replace("structured_pipeline", "pipeline");
+        let aliased_team = TeamConfig::from_toml(&aliased).expect("parse pipeline alias");
+        assert_eq!(aliased_team.mode, TeamMode::StructuredPipeline);
+
+        // Existing modes & aliases remain 100% backwards-compatible.
+        for (raw, expected) in [
+            ("chat", TeamMode::Chat),
+            ("manual", TeamMode::Chat),
+            ("lead", TeamMode::Lead),
+            ("lead_workers", TeamMode::Lead),
+            ("debate", TeamMode::Debate),
+            ("parallel", TeamMode::Parallel),
+        ] {
+            let src = canonical.replace("structured_pipeline", raw);
+            let parsed = TeamConfig::from_toml(&src).expect("parse legacy mode");
+            assert_eq!(parsed.mode, expected);
+        }
     }
 }

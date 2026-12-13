@@ -16,10 +16,17 @@ pub mod substitute;
 pub use command::{
     parse, ExCommand, LineRange, OptionToggle, SetOption, SetOptionQuery, SubstituteFlags,
 };
-pub use file_io::{check_dirty_guard, read_file, write_file_atomic, LoadedFile};
+pub use file_io::{
+    atomic_write_bytes, check_dirty_guard, read_file, read_file_line_range, read_file_streaming,
+    write_file_atomic, write_rope_encoded_atomic, LineRangeSlice, LoadedFile, LoadedRopeFile,
+    DEFAULT_MAX_OPEN_BYTES,
+};
 pub use history::History;
-pub use search::{SearchDirection, SearchEngine, SearchMatch};
-pub use substitute::{substitute, SubstituteResult};
+pub use search::{
+    stream_search_file, SearchDirection, SearchEngine, SearchMatch, StreamSearchMatch,
+    StreamSearchOptions, StreamSearchResult,
+};
+pub use substitute::{plan_substitute, substitute, SubstituteResult};
 
 use thiserror::Error;
 use vimrs_core::CoreError;
@@ -58,6 +65,24 @@ pub enum ExError {
     /// Pattern was not found during substitution or search.
     #[error("E486: Pattern not found: {0}")]
     PatternNotFound(String),
+
+    /// Attempted to open or inspect a binary file containing NUL bytes as text.
+    #[error("binary file skipped: {path}")]
+    BinaryFile {
+        /// Path of the rejected binary file.
+        path: String,
+    },
+
+    /// Attempted to open a file exceeding the configured safe memory limit.
+    #[error("file too large ({size_bytes} bytes > {limit_bytes} byte limit): {path}")]
+    FileTooLarge {
+        /// Path of the oversized file.
+        path: String,
+        /// Actual byte size reported by filesystem metadata.
+        size_bytes: u64,
+        /// Configured limit in bytes.
+        limit_bytes: u64,
+    },
 
     /// Core buffer error encountered during substitution.
     #[error(transparent)]

@@ -17,12 +17,13 @@
 //! - Zero `egui` deps, zero `unsafe`, zero `unwrap`/`expect` in library code, 0% idle CPU.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use vimrs_config::{SecretRedactor, SecurityPolicy};
 
 use crate::acp::{
     AgentEvent, AgentManager, ManagedAgent, PermissionDecision, PermissionRequestEvent,
@@ -199,6 +200,35 @@ pub struct CodeContext {
 }
 
 impl CodeContext {
+    /// Validates `self.file_path` against [`SecurityPolicy`] and scrubs inline secrets from
+    /// selected/prefix/suffix snippets when [`SecurityPolicy::redact_outgoing_secrets`] is active.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentsError::SecurityBlocked`] if `file_path` points to a protected sensitive
+    /// file (such as `.env`, `*.pem`, `*.key`, credentials, or SSH keys) and is not whitelisted.
+    pub fn sanitized_for_policy(
+        &self,
+        workspace_root: Option<&Path>,
+        policy: &SecurityPolicy,
+    ) -> Result<Self, AgentsError> {
+        if let Some(path) = &self.file_path {
+            if let Err(reason) = policy.check_path(workspace_root, path) {
+                return Err(AgentsError::SecurityBlocked(format!(
+                    "blocked editor context for '{}': {reason}",
+                    path.display()
+                )));
+            }
+        }
+        let mut out = self.clone();
+        if policy.redact_outgoing_secrets() {
+            out.selected_text = out.selected_text.map(|s| SecretRedactor::redact(&s));
+            out.prefix_context = SecretRedactor::redact(&out.prefix_context);
+            out.suffix_context = SecretRedactor::redact(&out.suffix_context);
+        }
+        Ok(out)
+    }
+
     /// Formats a compact Markdown context section suitable for injecting into team chat or
     /// code-assist prompts.
     #[must_use]
@@ -766,7 +796,7 @@ pub fn build_code_action_prompt(req: &AssistRequest) -> String {
     }
 
     sections.push(req.context.render_summary_block());
-    sections.join("\n\n")
+    SecretRedactor::redact(&sections.join("\n\n"))
 }
 
 /// Builds a compact Fill-In-the-Middle (FIM) prompt for fast inline ghost-text completion.
@@ -785,11 +815,12 @@ pub fn build_inline_completion_prompt(req: &InlineCompletionRequest) -> String {
     let prefix = tail_chars(&req.context.prefix_context, MAX_INLINE_CONTEXT_CHARS);
     let suffix = head_chars(&req.context.suffix_context, MAX_INLINE_CONTEXT_CHARS);
 
-    format!(
+    let prompt = format!(
         "Complete the code at `<CURSOR>` in `{file_label}` ({lang}).\n\
 Return ONLY the exact text to insert at `<CURSOR>` with no explanation and no markdown fences.\n\n\
 <PREFIX>\n{prefix}\n</PREFIX>\n<CURSOR>\n<SUFFIX>\n{suffix}\n</SUFFIX>"
-    )
+    );
+    SecretRedactor::redact(&prompt)
 }
 
 /// Extracts the primary fenced code block (` ```...``` `) from a Markdown response, if any.

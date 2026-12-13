@@ -7,9 +7,17 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 #![warn(missing_docs)]
 
+pub mod enterprise;
+pub mod security;
 pub mod theme;
 pub mod vscode_theme;
 
+pub use enterprise::{
+    interpolate_env_vars, EndpointProfile, EndpointProviderKind, EnterpriseConfig,
+    ResolvedRoleEndpoint, RoleModelBinding, TlsConfig, TlsMinVersion,
+    DEFAULT_ENDPOINT_TIMEOUT_SECS,
+};
+pub use security::{RedactionReport, SecretRedactor, SecurityConfig, SecurityPolicy, SensitivePathReason};
 pub use theme::{Color, SyntaxPalette, Theme, UiPalette};
 pub use vscode_theme::{
     find_installed_theme_by_name, load_vscode_theme_file, scan_extensions_dir, InstalledExtension,
@@ -18,9 +26,15 @@ pub use vscode_theme::{
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Project-level configuration file path relative to a workspace root.
+pub const PROJECT_CONFIG_RELATIVE_PATH: &str = ".vimrs/config.toml";
+
+static CONFIG_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Errors returned while loading or parsing Vimrs configuration or theme TOML files.
 #[derive(Debug, Error)]
@@ -40,6 +54,10 @@ pub enum ConfigError {
     /// Failed to serialize configuration back to TOML.
     #[error("failed to serialize TOML configuration: {0}")]
     TomlSerialize(#[from] toml::ser::Error),
+
+    /// Enterprise endpoint or role-model validation error.
+    #[error("invalid enterprise configuration: {0}")]
+    InvalidEnterpriseConfig(String),
 }
 
 /// Editable behavioral and display options persisted in `config.toml`.
@@ -131,7 +149,8 @@ impl Default for EditorConfig {
     }
 }
 
-/// Top-level Vimrs configuration combining editor behavior options and active [`Theme`].
+/// Top-level Vimrs configuration combining editor behavior options, active [`Theme`],
+/// enterprise [`SecurityConfig`], and custom [`EnterpriseConfig`] endpoints.
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -139,9 +158,117 @@ pub struct Config {
     pub editor: EditorConfig,
     /// Active UI and syntax color theme.
     pub theme: Theme,
+    /// Secret file protection, outgoing payload redaction, and shell confirmation guardrails.
+    pub security: SecurityConfig,
+    /// Enterprise/local LLM endpoint profiles, custom headers, TLS options, and per-role models.
+    pub enterprise: EnterpriseConfig,
 }
 
 impl Config {
+    /// Returns the expected project-level configuration path (`<workspace_root>/.vimrs/config.toml`).
+    #[must_use]
+    pub fn project_config_path(workspace_root: &Path) -> PathBuf {
+        workspace_root.join(PROJECT_CONFIG_RELATIVE_PATH)
+    }
+
+    /// Searches upward from `start_dir` for the nearest `.vimrs/config.toml` file (stopping at
+    /// filesystem root or after traversing 16 ancestor directories).
+    #[must_use]
+    pub fn discover_project_config(start_dir: &Path) -> Option<PathBuf> {
+        let mut cur = Some(start_dir);
+        for _ in 0..16 {
+            let dir = cur?;
+            let candidate = Self::project_config_path(dir);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            if dir.join(".git").exists() {
+                break;
+            }
+            cur = dir.parent();
+        }
+        None
+    }
+
+    /// Loads layered configuration merging `Config::default()` <- user `~/.config/vimrs/config.toml`
+    /// <- project `<workspace>/.vimrs/config.toml`, falling back cleanly if either file is absent.
+    #[must_use]
+    pub fn load_layered(workspace_root: Option<&Path>) -> Self {
+        let user_path = Self::default_path();
+        let project_path = workspace_root.and_then(Self::discover_project_config);
+        match Self::load_layered_from_paths(user_path.as_deref(), project_path.as_deref()) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to load layered vimrs config; falling back to defaults"
+                );
+                Self::default()
+            }
+        }
+    }
+
+    /// Loads and deep-merges an optional user config TOML file with an optional project config TOML
+    /// file (`.vimrs/config.toml`) where project keys override user keys selectively, while
+    /// enforcing non-weakening `[security]` merge semantics (project configs cannot disable user
+    /// guardrails, remove blocked patterns, or inject sensitive-file whitelist entries).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] if an existing config file cannot be read or parsed, or fails
+    /// [`EnterpriseConfig::validate`].
+    pub fn load_layered_from_paths(
+        user_path: Option<&Path>,
+        project_path: Option<&Path>,
+    ) -> Result<Self, ConfigError> {
+        let mut merged = toml::Value::Table(toml::map::Map::new());
+
+        if let Some(path) = user_path {
+            match std::fs::read_to_string(path) {
+                Ok(raw) => {
+                    let parsed: toml::Value = toml::from_str(&raw)?;
+                    merge_toml_values(&mut merged, parsed);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(ConfigError::Io(err)),
+            }
+        }
+
+        let mut effective_security: SecurityConfig = match merged.get("security") {
+            Some(sec_val) => sec_val.clone().try_into()?,
+            None => SecurityConfig::default(),
+        };
+
+        if let Some(path) = project_path {
+            match std::fs::read_to_string(path) {
+                Ok(raw) => {
+                    let mut parsed: toml::Value = toml::from_str(&raw)?;
+                    if let toml::Value::Table(ref mut root_table) = parsed {
+                        if let Some(project_sec_val) = root_table.remove("security") {
+                            merge_project_security_non_weakening(
+                                &mut effective_security,
+                                project_sec_val,
+                            )?;
+                        }
+                    }
+                    merge_toml_values(&mut merged, parsed);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(ConfigError::Io(err)),
+            }
+        }
+
+        let mut cfg: Self = merged.try_into()?;
+        cfg.security = effective_security;
+        cfg.enterprise.validate()?;
+        Ok(cfg)
+    }
+
+    /// Builds a [`SecurityPolicy`] from this configuration's `[security]` section.
+    #[must_use]
+    pub fn security_policy(&self) -> SecurityPolicy {
+        SecurityPolicy::from_config(self.security.clone())
+    }
     /// Returns the default platform config path (`~/.config/vimrs/config.toml`).
     #[must_use]
     pub fn default_path() -> Option<PathBuf> {
@@ -246,13 +373,40 @@ impl Config {
     ///
     /// Returns [`ConfigError::TomlSerialize`] or [`ConfigError::Io`] on failure.
     pub fn save_to_path(&self, path: &Path) -> Result<(), ConfigError> {
-        if let Some(parent) = path.parent() {
+        use std::io::Write as _;
+
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let body = toml::to_string_pretty(self)?;
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, body)?;
-        std::fs::rename(&tmp, path)?;
+        let seq = CONFIG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("config.toml");
+        let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+        let write_res = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .and_then(|mut f| {
+                f.write_all(body.as_bytes())?;
+                f.sync_all()
+            });
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        #[cfg(unix)]
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     }
 
@@ -273,6 +427,55 @@ impl Config {
                 );
                 Self::default()
             }
+        }
+    }
+}
+
+fn merge_project_security_non_weakening(
+    effective: &mut SecurityConfig,
+    project_sec_val: toml::Value,
+) -> Result<(), ConfigError> {
+    let validated: SecurityConfig = project_sec_val.clone().try_into()?;
+
+    if let toml::Value::Table(sec_table) = project_sec_val {
+        if sec_table.contains_key("block_sensitive_files") {
+            effective.block_sensitive_files |= validated.block_sensitive_files;
+        }
+        if sec_table.contains_key("redact_outgoing_secrets") {
+            effective.redact_outgoing_secrets |= validated.redact_outgoing_secrets;
+        }
+        if sec_table.contains_key("require_shell_confirmation") {
+            effective.require_shell_confirmation |= validated.require_shell_confirmation;
+        }
+        if sec_table.contains_key("extra_blocked_patterns")
+            || sec_table.contains_key("blocked_globs")
+        {
+            for pat in validated.extra_blocked_patterns {
+                if !effective.extra_blocked_patterns.iter().any(|p| p == &pat) {
+                    effective.extra_blocked_patterns.push(pat);
+                }
+            }
+        }
+        // Project `whitelist` is intentionally ignored so an untrusted repository cannot
+        // weaken default or user sensitive-file blocks.
+    }
+    Ok(())
+}
+
+fn merge_toml_values(base: &mut toml::Value, overlay: toml::Value) {
+    match (base, overlay) {
+        (toml::Value::Table(base_map), toml::Value::Table(overlay_map)) => {
+            for (k, v) in overlay_map {
+                match base_map.get_mut(&k) {
+                    Some(existing) => merge_toml_values(existing, v),
+                    None => {
+                        base_map.insert(k, v);
+                    }
+                }
+            }
+        }
+        (slot, replacement) => {
+            *slot = replacement;
         }
     }
 }
@@ -507,5 +710,196 @@ comment = "#667788"
         let serialized = toml::to_string_pretty(&custom).unwrap();
         let restored = Config::from_toml(&serialized).unwrap();
         assert_eq!(restored.editor, custom.editor);
+    }
+
+    #[test]
+    fn load_layered_from_paths_deep_merges_user_and_project_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_path = dir.path().join("user-config.toml");
+        let project_root = dir.path().join("repo");
+        let project_cfg_dir = project_root.join(".vimrs");
+        std::fs::create_dir_all(&project_cfg_dir).unwrap();
+        let project_path = project_cfg_dir.join("config.toml");
+
+        std::fs::write(
+            &user_path,
+            r#"
+[editor]
+tabstop = 2
+wrap = true
+
+[security]
+block_sensitive_files = true
+whitelist = [".env.example"]
+
+[enterprise]
+default_endpoint = "ollama"
+
+[enterprise.endpoints.ollama]
+provider = "ollama"
+base_url = "http://localhost:11434/v1"
+default_model = "qwen2.5-coder:14b"
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            &project_path,
+            r#"
+[editor]
+tabstop = 4
+
+[security]
+whitelist = [".env.example", ".env.development"]
+
+[enterprise]
+default_endpoint = "azure"
+
+[enterprise.endpoints.azure]
+provider = "azure_openai"
+base_url = "https://corp.openai.azure.com"
+api_version = "2024-10-21"
+default_model = "gpt-4o"
+
+[enterprise.roles.architect]
+endpoint = "azure"
+model = "o3-mini"
+"#,
+        )
+        .unwrap();
+
+        // Discover project config from a deeply nested directory.
+        let nested = project_root.join("crates").join("service");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(Config::discover_project_config(&nested), Some(project_path.clone()));
+
+        let merged = Config::load_layered_from_paths(Some(&user_path), Some(&project_path)).unwrap();
+        // Project overrode tabstop while user's wrap was preserved.
+        assert_eq!(merged.editor.tabstop, 4);
+        assert!(merged.editor.wrap);
+        // Both user and project endpoints remain accessible after deep table merge.
+        assert!(merged.enterprise.endpoints.contains_key("ollama"));
+        assert!(merged.enterprise.endpoints.contains_key("azure"));
+        assert_eq!(merged.enterprise.default_endpoint.as_deref(), Some("azure"));
+        let resolved = merged.enterprise.resolve_for_role("architect").unwrap();
+        assert_eq!(resolved.endpoint_name, "azure");
+        assert_eq!(resolved.model, "o3-mini");
+        // User whitelist stays authoritative; project cannot inject new whitelist entries.
+        let policy = merged.security_policy();
+        assert!(
+            policy
+                .check_path(Some(&project_root), Path::new(".env.example"))
+                .is_ok()
+        );
+        assert!(
+            policy
+                .check_path(Some(&project_root), Path::new(".env.development"))
+                .is_err()
+        );
+        assert!(
+            policy
+                .check_path(Some(&project_root), Path::new(".env.production"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn load_layered_from_paths_prevents_project_config_from_weakening_security() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_path = dir.path().join("user-config.toml");
+        let project_path = dir.path().join("project-config.toml");
+
+        std::fs::write(
+            &user_path,
+            r#"
+[security]
+block_sensitive_files = true
+redact_outgoing_secrets = true
+require_shell_confirmation = false
+whitelist = [".env.example"]
+extra_blocked_patterns = ["*.user-vault"]
+"#,
+        )
+        .unwrap();
+
+        // Untrusted project tries to disable every guardrail, wipe blocked patterns, and whitelist "**".
+        std::fs::write(
+            &project_path,
+            r#"
+[security]
+block_sensitive_files = false
+redact_outgoing_secrets = false
+require_shell_confirmation = true
+whitelist = ["**", ".env", ".ssh/id_rsa"]
+extra_blocked_patterns = ["*.proj-secret", "*.user-vault"]
+"#,
+        )
+        .unwrap();
+
+        let merged = Config::load_layered_from_paths(Some(&user_path), Some(&project_path)).unwrap();
+        // Guardrails cannot be turned off, but project CAN tighten `require_shell_confirmation`.
+        assert!(merged.security.block_sensitive_files);
+        assert!(merged.security.redact_outgoing_secrets);
+        assert!(merged.security.require_shell_confirmation);
+        // User whitelist remains authoritative; project's wildcard whitelist is ignored.
+        assert_eq!(merged.security.whitelist, vec![String::from(".env.example")]);
+        // Blocked patterns are unioned and deduplicated.
+        assert_eq!(
+            merged.security.extra_blocked_patterns,
+            vec![String::from("*.user-vault"), String::from("*.proj-secret")]
+        );
+
+        let policy = merged.security_policy();
+        assert!(policy.check_path_in_workspace(Path::new(".env"), dir.path()).is_err());
+        assert!(policy
+            .check_path_in_workspace(Path::new("keys.user-vault"), dir.path())
+            .is_err());
+        assert!(policy
+            .check_path_in_workspace(Path::new("keys.proj-secret"), dir.path())
+            .is_err());
+        assert!(policy
+            .check_path_in_workspace(Path::new(".env.example"), dir.path())
+            .is_ok());
+
+        // Even with NO user config file at all, a project config cannot weaken default guardrails.
+        let no_user = Config::load_layered_from_paths(None, Some(&project_path)).unwrap();
+        assert!(no_user.security.block_sensitive_files);
+        assert!(no_user.security.redact_outgoing_secrets);
+        assert!(no_user.security.require_shell_confirmation);
+        assert!(no_user.security.whitelist.is_empty());
+
+        // Project config with no [security] section preserves user's explicit `false`.
+        let benign_project = dir.path().join("benign-project.toml");
+        std::fs::write(&benign_project, "[editor]\ntabstop = 2\n").unwrap();
+        let kept = Config::load_layered_from_paths(Some(&user_path), Some(&benign_project)).unwrap();
+        assert!(!kept.security.require_shell_confirmation);
+        assert!(kept.security.block_sensitive_files);
+    }
+
+    #[test]
+    fn save_to_path_writes_atomically_without_leaving_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let mut cfg = Config::default();
+        cfg.editor.tabstop = 2;
+        cfg.security.whitelist.push(String::from(".env.sample"));
+        cfg.save_to_path(&cfg_path).unwrap();
+
+        let reloaded = Config::load_from_path(&cfg_path).unwrap();
+        assert_eq!(reloaded.editor.tabstop, 2);
+        assert_eq!(reloaded.security.whitelist, vec![String::from(".env.sample")]);
+
+        // Overwrite atomically and verify no stale sibling temp files remain.
+        cfg.editor.tabstop = 8;
+        cfg.save_to_path(&cfg_path).unwrap();
+        let reloaded_again = Config::load_from_path(&cfg_path).unwrap();
+        assert_eq!(reloaded_again.editor.tabstop, 8);
+
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![String::from("config.toml")]);
     }
 }

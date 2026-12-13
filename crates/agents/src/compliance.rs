@@ -853,44 +853,83 @@ pub fn redacted_env_map(env: &BTreeMap<String, String>) -> BTreeMap<String, Stri
         .collect()
 }
 
-/// Scrubs obvious bearer tokens, OAuth tokens, and API key prefixes from free-form text
-/// before logging or surfacing diagnostics.
+/// Scrubs obvious bearer tokens, OAuth tokens, PEM/PGP private keys, and API key prefixes from
+/// free-form text before logging, persistence, or surfacing diagnostics while preserving
+/// newlines, indentation, blank lines, and code-block structure.
 #[must_use]
 pub fn redact_sensitive_text(input: &str) -> String {
-    let mut out = Vec::new();
+    if input.is_empty() {
+        return String::new();
+    }
+
+    let regex_scrubbed = vimrs_config::SecretRedactor::redact(input);
+    let mut out = String::with_capacity(regex_scrubbed.len());
     let mut redact_next = false;
 
-    for word in input.split_whitespace() {
+    let mut idx = 0usize;
+    let total = regex_scrubbed.len();
+    while idx < total {
+        let rest = &regex_scrubbed[idx..];
+        if rest.chars().next().is_some_and(char::is_whitespace) {
+            let ws_len = rest
+                .find(|c: char| !c.is_whitespace())
+                .unwrap_or(rest.len());
+            let ws = &rest[..ws_len];
+            if ws.contains('\n') || ws.contains('\r') {
+                redact_next = false;
+            }
+            out.push_str(ws);
+            idx += ws_len;
+            continue;
+        }
+
+        let tok_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let word = &rest[..tok_len];
+        idx += tok_len;
+
         if redact_next {
-            out.push("[REDACTED]");
+            out.push_str("[REDACTED]");
             redact_next = false;
             continue;
         }
 
         let lower = word.to_ascii_lowercase();
         if lower == "bearer" || lower == "authorization:" {
-            out.push(word);
+            out.push_str(word);
             redact_next = true;
             continue;
         }
 
         if looks_like_secret_token(word) {
-            out.push("[REDACTED]");
+            out.push_str("[REDACTED]");
         } else {
-            out.push(word);
+            out.push_str(word);
         }
     }
 
-    out.join(" ")
+    out
 }
 
 fn looks_like_secret_token(token: &str) -> bool {
+    if token.contains("[REDACTED") {
+        return false;
+    }
+
     let cleaned = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '=' | ':'));
     let lower = cleaned.to_ascii_lowercase();
 
     // Known API key / OAuth token / JWT prefixes.
-    const SECRET_PREFIXES: [&str; 8] = [
-        "sk-ant-", "sk-proj-", "sk-live-", "sk-or-", "gho_", "ghp_", "ya29.", "eyj",
+    const SECRET_PREFIXES: [&str; 10] = [
+        "sk-ant-",
+        "sk-proj-",
+        "sk-live-",
+        "sk-or-",
+        "sk_live_",
+        "sk_test_",
+        "gho_",
+        "ghp_",
+        "ya29.",
+        "eyj",
     ];
     if SECRET_PREFIXES
         .iter()
@@ -2071,6 +2110,26 @@ human_checkpoint_every = 0
         assert!(!scrubbed.contains("eyJhbGci"));
         assert!(!scrubbed.contains("sk-ant-api03"));
         assert!(scrubbed.contains("[REDACTED]"));
+
+        // Multi-line markdown / code-block formatting and indentation must be preserved verbatim.
+        let multiline = concat!(
+            "Here is the snippet:\n",
+            "\n",
+            "```rust\n",
+            "fn connect() {\n",
+            "    let key = \"sk_live_51H7xYz1234567890abcdef\";\n",
+            "    let tok = \"token=super_secret_token_99\";\n",
+            "}\n",
+            "```\n",
+        );
+        let scrubbed_multi = redact_sensitive_text(multiline);
+        assert_eq!(scrubbed_multi.lines().count(), multiline.lines().count());
+        assert!(scrubbed_multi.starts_with("Here is the snippet:\n\n```rust\n"));
+        assert!(scrubbed_multi.contains("    let key = \"[REDACTED:API_KEY]\";\n"));
+        assert!(scrubbed_multi.contains("    let tok = \"token=[REDACTED:TOKEN]\";\n"));
+        assert!(!scrubbed_multi.contains("sk_live_51H7xYz1234567890abcdef"));
+        assert!(!scrubbed_multi.contains("super_secret_token_99"));
+        assert!(scrubbed_multi.ends_with("}\n```\n"));
     }
 
     #[tokio::test]

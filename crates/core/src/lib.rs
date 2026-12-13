@@ -27,7 +27,10 @@ pub mod marks;
 pub mod position;
 pub mod transaction;
 
-pub use buffer::{Buffer, BufferId, LineEnding, TextEncoding};
+pub use buffer::{
+    Buffer, BufferId, IncrementalEdit, LineEnding, TextEncoding, VersionedEdit,
+    DEFAULT_MAX_UNDO_BYTES, DEFAULT_MAX_UNDO_NODES,
+};
 pub use marks::{Mark, Marks};
 pub use position::{Cursor, Position, Range, Selection, SelectionKind};
 pub use transaction::{Edit, Transaction};

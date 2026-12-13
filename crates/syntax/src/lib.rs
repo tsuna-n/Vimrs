@@ -7,14 +7,25 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 #![warn(missing_docs)]
 
+pub mod diagnostics;
 pub mod highlighter;
 pub mod language;
 pub mod lexical;
+pub mod repo_map;
 
+pub use diagnostics::{
+    check_path_syntax_diagnostics, check_syntax_diagnostics, SyntaxDiagnostic,
+    SyntaxDiagnosticSeverity, MAX_SYNTAX_DIAGNOSTICS_PER_FILE,
+};
 pub use highlighter::{
     highlight, highlight_with_language, HighlightGroup, Highlighter, Span, TreeEdit,
+    MAX_TREESITTER_BYTES,
 };
 pub use language::LanguageId;
+pub use repo_map::{
+    RepoFileSummary, RepoMap, RepoMapStats, SymbolKind, SymbolSignature,
+    DEFAULT_REPO_MAP_MAX_BYTES, DEFAULT_REPO_MAP_MAX_FILES, MAX_SYMBOLS_PER_FILE,
+};
 
 use thiserror::Error;
 

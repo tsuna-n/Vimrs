@@ -1,6 +1,7 @@
 //! `ropey`-backed text buffer with transaction-based branching undo/redo and marks.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use ropey::Rope;
@@ -8,7 +9,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::grapheme::{
     byte_offset_to_grapheme, grapheme_count, grapheme_from_visual_col, grapheme_to_byte_offset,
-    visual_col_of_grapheme,
+    utf16_offset_of_grapheme, visual_col_of_grapheme,
 };
 use crate::marks::Marks;
 use crate::position::{Position, Range};
@@ -56,6 +57,48 @@ pub enum TextEncoding {
     Latin1,
 }
 
+/// Maximum undo tree nodes retained per buffer to bound long-session RAM usage.
+pub const DEFAULT_MAX_UNDO_NODES: usize = 5_000;
+/// Maximum heap bytes of stored undo/redo edit payloads per buffer (`64 MiB`).
+pub const DEFAULT_MAX_UNDO_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum contiguous revision batches retained in [`Buffer::edits_since`].
+pub const MAX_EDIT_LOG_VERSIONS: usize = 128;
+/// Maximum inline replacement text retained inside a single [`IncrementalEdit`] (`64 KiB`).
+pub const MAX_INCREMENTAL_TEXT_BYTES: usize = 64 * 1024;
+
+/// Single contiguous byte + `(row, col_bytes)` edit step formatted for incremental Tree-sitter
+/// `Tree::edit` and LSP `textDocument/didChange` synchronization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncrementalEdit {
+    /// UTF-8 byte offset where the edit started (before applying this edit).
+    pub start_byte: usize,
+    /// UTF-8 byte offset where the replaced range ended (before applying this edit).
+    pub old_end_byte: usize,
+    /// UTF-8 byte offset where the inserted replacement ended (after applying this edit).
+    pub new_end_byte: usize,
+    /// Pre-edit `(row, col_bytes)` start point.
+    pub start_point: (usize, usize),
+    /// Pre-edit `(row, col_bytes)` old end point.
+    pub old_end_point: (usize, usize),
+    /// Post-edit `(row, col_bytes)` new end point.
+    pub new_end_point: (usize, usize),
+    /// Inserted UTF-8 replacement text (empty on pure delete or when `text_omitted` is true).
+    pub inserted_text: String,
+    /// `true` if `inserted_text` exceeded `MAX_INCREMENTAL_TEXT_BYTES` and was omitted.
+    pub text_omitted: bool,
+}
+
+/// Contiguous edit batch transitioning a buffer from `from_version` to `to_version`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionedEdit {
+    /// Buffer revision immediately before this edit batch.
+    pub from_version: u64,
+    /// Buffer revision immediately after this edit batch.
+    pub to_version: u64,
+    /// Ordered edits ready for sequential replay onto a Tree-sitter tree or LSP snapshot.
+    pub edits: Vec<IncrementalEdit>,
+}
+
 /// Byte-level edit stored alongside grapheme transactions for exact, lossless undo/redo
 /// even across edits that split or merge Unicode grapheme clusters.
 #[derive(Clone, Debug)]
@@ -75,6 +118,7 @@ struct UndoNode {
     inverse: Transaction,
     forward_bytes: Vec<ByteEdit>,
     inverse_bytes: Vec<ByteEdit>,
+    approx_bytes: usize,
 }
 
 impl UndoNode {
@@ -87,8 +131,71 @@ impl UndoNode {
             inverse: Transaction::new(Vec::new(), Position::zero(), Position::zero()),
             forward_bytes: Vec::new(),
             inverse_bytes: Vec::new(),
+            approx_bytes: 0,
         }
     }
+
+    fn estimate_bytes(
+        forward: &Transaction,
+        inverse: &Transaction,
+        forward_bytes: &[ByteEdit],
+        inverse_bytes: &[ByteEdit],
+    ) -> usize {
+        let f_tx: usize = forward.edits.iter().map(|e| e.replacement.len()).sum();
+        let i_tx: usize = inverse.edits.iter().map(|e| e.replacement.len()).sum();
+        let f_b: usize = forward_bytes.iter().map(|e| e.replacement.len()).sum();
+        let i_b: usize = inverse_bytes.iter().map(|e| e.replacement.len()).sum();
+        f_tx + i_tx + f_b + i_b + 256
+    }
+}
+
+fn byte_to_rope_point(rope: &Rope, byte_idx: usize) -> (usize, usize) {
+    let clamped = byte_idx.min(rope.len_bytes());
+    let line = rope.byte_to_line(clamped);
+    let line_start = rope.line_to_byte(line);
+    (line, clamped.saturating_sub(line_start))
+}
+
+fn advance_point(start: (usize, usize), text: &str) -> (usize, usize) {
+    let newlines = text.bytes().filter(|&b| b == b'\n').count();
+    if newlines == 0 {
+        (start.0, start.1.saturating_add(text.len()))
+    } else {
+        let tail_len = text.rsplit('\n').next().map_or(0, str::len);
+        (start.0.saturating_add(newlines), tail_len)
+    }
+}
+
+fn build_incremental_edits(pre_rope: &Rope, edits_in_apply_order: &[ByteEdit]) -> Vec<IncrementalEdit> {
+    // `apply_byte_edits` applies `edits_in_apply_order` in reverse order (right-to-left).
+    // Applying `Tree::edit` in the exact same reverse order keeps every earlier edit's byte and
+    // point coordinates valid without needing post-edit coordinate shifting!
+    edits_in_apply_order
+        .iter()
+        .rev()
+        .map(|edit| {
+            let start_point = byte_to_rope_point(pre_rope, edit.start_byte);
+            let old_end_point = byte_to_rope_point(pre_rope, edit.end_byte);
+            let new_end_byte = edit.start_byte.saturating_add(edit.replacement.len());
+            let new_end_point = advance_point(start_point, &edit.replacement);
+            let text_omitted = edit.replacement.len() > MAX_INCREMENTAL_TEXT_BYTES;
+            let inserted_text = if text_omitted {
+                String::new()
+            } else {
+                edit.replacement.clone()
+            };
+            IncrementalEdit {
+                start_byte: edit.start_byte,
+                old_end_byte: edit.end_byte,
+                new_end_byte,
+                start_point,
+                old_end_point,
+                new_end_point,
+                inserted_text,
+                text_omitted,
+            }
+        })
+        .collect()
 }
 
 /// Strips a single trailing line terminator recognized by `ropey` (`\r\n`, `\n`, `\r`,
@@ -130,6 +237,10 @@ pub struct Buffer {
     saved_undo_node: usize,
     current_undo_node: usize,
     undo_nodes: Vec<UndoNode>,
+    undo_bytes: usize,
+    max_undo_nodes: usize,
+    max_undo_bytes: usize,
+    recent_edits: VecDeque<VersionedEdit>,
     marks: Marks,
 }
 
@@ -154,6 +265,10 @@ impl Buffer {
             saved_undo_node: 0,
             current_undo_node: 0,
             undo_nodes: vec![UndoNode::root()],
+            undo_bytes: 0,
+            max_undo_nodes: DEFAULT_MAX_UNDO_NODES,
+            max_undo_bytes: DEFAULT_MAX_UNDO_BYTES,
+            recent_edits: VecDeque::with_capacity(32),
             marks: Marks::new(),
         }
     }
@@ -168,9 +283,30 @@ impl Buffer {
         line_ending: LineEnding,
         trailing_newline: bool,
     ) -> Self {
+        Self::from_loaded_rope(
+            id,
+            path,
+            rope_from_normalized(text),
+            encoding,
+            line_ending,
+            trailing_newline,
+        )
+    }
+
+    /// Creates a [`Buffer`] directly from an already-normalized streaming [`Rope`] without
+    /// allocating an intermediate contiguous `String`.
+    #[must_use]
+    pub fn from_loaded_rope(
+        id: BufferId,
+        path: PathBuf,
+        rope: Rope,
+        encoding: TextEncoding,
+        line_ending: LineEnding,
+        trailing_newline: bool,
+    ) -> Self {
         Self {
             id,
-            rope: rope_from_normalized(text),
+            rope,
             path: Some(path),
             encoding,
             line_ending,
@@ -179,6 +315,10 @@ impl Buffer {
             saved_undo_node: 0,
             current_undo_node: 0,
             undo_nodes: vec![UndoNode::root()],
+            undo_bytes: 0,
+            max_undo_nodes: DEFAULT_MAX_UNDO_NODES,
+            max_undo_bytes: DEFAULT_MAX_UNDO_BYTES,
+            recent_edits: VecDeque::with_capacity(32),
             marks: Marks::new(),
         }
     }
@@ -300,6 +440,55 @@ impl Buffer {
             owned.truncate(trimmed_len);
             Some(Cow::Owned(owned))
         }
+    }
+
+    /// Returns the text of `line` without any trailing `\n` or `\r\n`, borrowing when contiguous.
+    #[must_use]
+    pub fn borrow_line_without_newline(&self, line: usize) -> Option<Cow<'_, str>> {
+        self.line_str_without_newline(line)
+    }
+
+    /// Returns at most `max_bytes` UTF-8 bytes from `line` starting at `start_byte_in_line`
+    /// without materializing the entire line (safe on multi-megabyte minified lines).
+    #[must_use]
+    pub fn line_byte_window(
+        &self,
+        line: usize,
+        start_byte_in_line: usize,
+        max_bytes: usize,
+    ) -> Option<String> {
+        if line >= self.rope.len_lines() || max_bytes == 0 {
+            return None;
+        }
+        let line_slice = self.rope.line(line);
+        let raw_len = line_slice.len_bytes();
+        // Exclude trailing `\n` or `\r\n` if present cleanly at slice tail.
+        let content_len = if raw_len >= 2
+            && line_slice.byte(raw_len - 1) == b'\n'
+            && line_slice.byte(raw_len - 2) == b'\r'
+        {
+            raw_len - 2
+        } else if raw_len >= 1 && matches!(line_slice.byte(raw_len - 1), b'\n' | b'\r') {
+            raw_len - 1
+        } else {
+            raw_len
+        };
+        let mut start = start_byte_in_line.min(content_len);
+        while start < content_len && (line_slice.byte(start) & 0xC0) == 0x80 {
+            start += 1;
+        }
+        let mut end = start.saturating_add(max_bytes).min(content_len);
+        while end > start && end < content_len && (line_slice.byte(end) & 0xC0) == 0x80 {
+            end -= 1;
+        }
+        Some(line_slice.byte_slice(start..end).to_string())
+    }
+
+    /// Converts `pos` into a `(line, utf16_character)` offset compliant with LSP positions.
+    #[must_use]
+    pub fn utf16_col(&self, pos: Position) -> usize {
+        self.line_str_without_newline(pos.line)
+            .map_or(0, |line| utf16_offset_of_grapheme(&line, pos.col_grapheme))
     }
 
     /// Returns the text of `line` without any trailing `\n` or `\r\n`, or `None` if out of bounds.
@@ -511,6 +700,7 @@ impl Buffer {
             });
         }
 
+        let inc_edits = build_incremental_edits(&self.rope, &forward_bytes);
         // Apply edits to the rope in reverse order so earlier byte offsets remain valid.
         Self::apply_byte_edits(&mut self.rope, &forward_bytes);
 
@@ -564,6 +754,8 @@ impl Buffer {
             description,
         };
 
+        let approx_bytes =
+            UndoNode::estimate_bytes(&forward_tx, &inverse_tx, &forward_bytes, &inverse_bytes);
         let new_idx = self.undo_nodes.len();
         let parent_idx = self.current_undo_node;
         self.undo_nodes.push(UndoNode {
@@ -574,13 +766,18 @@ impl Buffer {
             inverse: inverse_tx,
             forward_bytes,
             inverse_bytes,
+            approx_bytes,
         });
+        self.undo_bytes = self.undo_bytes.saturating_add(approx_bytes);
         if let Some(parent_node) = self.undo_nodes.get_mut(parent_idx) {
             parent_node.children.push(new_idx);
             parent_node.active_child = Some(new_idx);
         }
         self.current_undo_node = new_idx;
+        let prev_ver = self.version;
         self.version = self.version.wrapping_add(1);
+        self.record_versioned_edit(prev_ver, self.version, inc_edits);
+        self.prune_undo_tree_if_needed();
         tracing::trace!(
             buffer_id = self.id.0,
             version = self.version,
@@ -596,21 +793,24 @@ impl Buffer {
     /// Returns the restored pre-transaction cursor position, or `None` if already at root.
     pub fn undo(&mut self) -> Option<Position> {
         let current_idx = self.current_undo_node;
-        let (parent_idx, restored_cursor) = {
+        let (parent_idx, restored_cursor, inc_edits) = {
             let node = self.undo_nodes.get(current_idx)?;
             let parent_idx = node.parent?;
+            let inc_edits = build_incremental_edits(&self.rope, &node.inverse_bytes);
             Self::apply_byte_edits(&mut self.rope, &node.inverse_bytes);
             for edit in node.inverse.edits.iter().rev() {
                 self.marks.adjust_for_edit(edit);
             }
-            (parent_idx, node.forward.cursor_before)
+            (parent_idx, node.forward.cursor_before, inc_edits)
         };
 
         if let Some(parent_node) = self.undo_nodes.get_mut(parent_idx) {
             parent_node.active_child = Some(current_idx);
         }
         self.current_undo_node = parent_idx;
+        let prev_ver = self.version;
         self.version = self.version.wrapping_add(1);
+        self.record_versioned_edit(prev_ver, self.version, inc_edits);
         tracing::trace!(
             buffer_id = self.id.0,
             version = self.version,
@@ -625,17 +825,20 @@ impl Buffer {
     /// Returns the restored post-transaction cursor position, or `None` if at a leaf.
     pub fn redo(&mut self) -> Option<Position> {
         let child_idx = self.undo_nodes.get(self.current_undo_node)?.active_child?;
-        let restored_cursor = {
+        let (restored_cursor, inc_edits) = {
             let node = self.undo_nodes.get(child_idx)?;
+            let inc_edits = build_incremental_edits(&self.rope, &node.forward_bytes);
             Self::apply_byte_edits(&mut self.rope, &node.forward_bytes);
             for edit in node.forward.edits.iter().rev() {
                 self.marks.adjust_for_edit(edit);
             }
-            node.forward.cursor_after
+            (node.forward.cursor_after, inc_edits)
         };
 
         self.current_undo_node = child_idx;
+        let prev_ver = self.version;
         self.version = self.version.wrapping_add(1);
+        self.record_versioned_edit(prev_ver, self.version, inc_edits);
         tracing::trace!(
             buffer_id = self.id.0,
             version = self.version,
@@ -643,6 +846,240 @@ impl Buffer {
             "redid buffer transaction"
         );
         Some(restored_cursor)
+    }
+
+    /// Reclaims up to `steps` undone leaf nodes hanging off `current_undo_node`'s active
+    /// redo chain so Insert-session coalescing leaves zero orphaned per-keystroke undo nodes.
+    pub fn discard_undone_redo_tail(&mut self, steps: usize) {
+        if steps == 0 {
+            return;
+        }
+        let Some(first_child) = self
+            .undo_nodes
+            .get(self.current_undo_node)
+            .and_then(|n| n.active_child)
+        else {
+            return;
+        };
+
+        // Verify the redo chain from `first_child` is linear, strictly contiguous at the tail of
+        // `self.undo_nodes`, and does not pass through `self.saved_undo_node`.
+        let mut chain = Vec::with_capacity(steps.min(256));
+        let mut cur = Some(first_child);
+        while let Some(idx) = cur {
+            if chain.len() >= steps || idx == self.saved_undo_node {
+                return;
+            }
+            let Some(node) = self.undo_nodes.get(idx) else {
+                return;
+            };
+            if node.children.len() > 1 {
+                return;
+            }
+            let next = node.children.first().copied();
+            if node.children.len() == 1 && next != node.active_child {
+                return;
+            }
+            chain.push(idx);
+            cur = next;
+        }
+
+        if chain.is_empty() {
+            return;
+        }
+        let expected_start = self.undo_nodes.len().saturating_sub(chain.len());
+        if chain.iter().enumerate().all(|(i, &idx)| idx == expected_start + i) {
+            if let Some(parent) = self.undo_nodes.get_mut(self.current_undo_node) {
+                parent.children.retain(|&c| c != first_child);
+                if parent.active_child == Some(first_child) {
+                    parent.active_child = None;
+                }
+            }
+            let truncated = self.undo_nodes.drain(expected_start..);
+            for removed in truncated {
+                self.undo_bytes = self.undo_bytes.saturating_sub(removed.approx_bytes);
+            }
+        }
+    }
+
+    /// Returns the total approximate heap bytes occupied by stored undo/redo nodes.
+    #[must_use]
+    pub const fn undo_bytes(&self) -> usize {
+        self.undo_bytes
+    }
+
+    /// Configures maximum retained undo nodes and payload bytes (minimum 2 nodes, 1 KiB).
+    pub fn set_undo_limits(&mut self, max_nodes: usize, max_bytes: usize) {
+        self.max_undo_nodes = max_nodes.max(2);
+        self.max_undo_bytes = max_bytes.max(1024);
+        self.prune_undo_tree_if_needed();
+    }
+
+    /// Returns ordered [`IncrementalEdit`] batches needed to advance a syntax tree or LSP state
+    /// cleanly from `since_version` up to `self.version()`, or `None` if history wrapped or
+    /// was reset (requiring a full resync).
+    #[must_use]
+    pub fn edits_since(&self, since_version: u64) -> Option<Vec<&VersionedEdit>> {
+        if since_version == self.version {
+            return Some(Vec::new());
+        }
+        let first = self.recent_edits.front()?;
+        if since_version < first.from_version {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut cursor_ver = since_version;
+        for batch in &self.recent_edits {
+            if batch.from_version == cursor_ver {
+                cursor_ver = batch.to_version;
+                out.push(batch);
+            }
+        }
+        if cursor_ver == self.version {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn record_versioned_edit(
+        &mut self,
+        from_version: u64,
+        to_version: u64,
+        edits: Vec<IncrementalEdit>,
+    ) {
+        if edits.is_empty() {
+            return;
+        }
+        if self.recent_edits.len() >= MAX_EDIT_LOG_VERSIONS {
+            self.recent_edits.pop_front();
+        }
+        self.recent_edits.push_back(VersionedEdit {
+            from_version,
+            to_version,
+            edits,
+        });
+    }
+
+    fn prune_undo_tree_if_needed(&mut self) {
+        if self.undo_nodes.len() <= self.max_undo_nodes && self.undo_bytes <= self.max_undo_bytes
+        {
+            return;
+        }
+
+        // Trace the active ancestor chain from root (0) down to `current_undo_node`.
+        let mut chain = Vec::new();
+        let mut cur = Some(self.current_undo_node);
+        while let Some(idx) = cur {
+            chain.push(idx);
+            cur = self.undo_nodes.get(idx).and_then(|n| n.parent);
+        }
+        chain.reverse();
+        if chain.len() <= 1 {
+            // Single oversized step on empty history: if even the single child exceeds max_bytes,
+            // evict down to root only when it is strictly larger than max_bytes * 2 so normal
+            // single large deletes remain undoable once.
+            if self.undo_bytes > self.max_undo_bytes.saturating_mul(2) && self.undo_nodes.len() > 1 {
+                self.undo_nodes = vec![UndoNode::root()];
+                self.undo_bytes = 0;
+                self.current_undo_node = 0;
+                if self.saved_undo_node != 0 {
+                    self.saved_undo_node = usize::MAX;
+                }
+            }
+            return;
+        }
+
+        // Target 75% hysteresis so compaction runs rarely.
+        let target_nodes = (self.max_undo_nodes * 3 / 4).max(2);
+        let target_bytes = (self.max_undo_bytes * 3 / 4).max(1024);
+
+        // Find the shallowest ancestor along `chain` whose subtree fits within target budgets.
+        let mut chosen_root = chain[chain.len() - 1];
+        for &cand in &chain[1..] {
+            let (count, bytes) = self.subtree_stats(cand);
+            if count <= target_nodes && bytes <= target_bytes {
+                chosen_root = cand;
+                break;
+            }
+        }
+
+        // Collect all reachable nodes in the retained subtree rooted at `chosen_root`.
+        let mut remap: Vec<Option<usize>> = vec![None; self.undo_nodes.len()];
+        let mut queue = VecDeque::new();
+        queue.push_back(chosen_root);
+        let mut order = Vec::new();
+        while let Some(old_idx) = queue.pop_front() {
+            if old_idx >= self.undo_nodes.len() || remap[old_idx].is_some() {
+                continue;
+            }
+            let new_idx = order.len();
+            remap[old_idx] = Some(new_idx);
+            order.push(old_idx);
+            for &child in &self.undo_nodes[old_idx].children {
+                queue.push_back(child);
+            }
+        }
+
+        let mut new_nodes = Vec::with_capacity(order.len());
+        let mut new_bytes = 0usize;
+        for (new_idx, &old_idx) in order.iter().enumerate() {
+            let mut node = self.undo_nodes[old_idx].clone();
+            if new_idx == 0 {
+                node.parent = None;
+                node.forward = Transaction::new(Vec::new(), Position::zero(), Position::zero());
+                node.inverse = Transaction::new(Vec::new(), Position::zero(), Position::zero());
+                node.forward_bytes.clear();
+                node.inverse_bytes.clear();
+                node.approx_bytes = 0;
+            } else {
+                node.parent = node.parent.and_then(|p| remap.get(p).copied().flatten());
+            }
+            node.children = node
+                .children
+                .into_iter()
+                .filter_map(|c| remap.get(c).copied().flatten())
+                .collect();
+            node.active_child = node
+                .active_child
+                .and_then(|c| remap.get(c).copied().flatten());
+            new_bytes = new_bytes.saturating_add(node.approx_bytes);
+            new_nodes.push(node);
+        }
+
+        self.current_undo_node = remap
+            .get(self.current_undo_node)
+            .copied()
+            .flatten()
+            .unwrap_or(0);
+        self.saved_undo_node = remap
+            .get(self.saved_undo_node)
+            .copied()
+            .flatten()
+            .unwrap_or(usize::MAX);
+        self.undo_nodes = new_nodes;
+        self.undo_bytes = new_bytes;
+    }
+
+    fn subtree_stats(&self, root_idx: usize) -> (usize, usize) {
+        let mut visited = vec![false; self.undo_nodes.len()];
+        let mut stack = vec![root_idx];
+        let mut count = 0usize;
+        let mut bytes = 0usize;
+        while let Some(idx) = stack.pop() {
+            if idx >= self.undo_nodes.len() || visited[idx] {
+                continue;
+            }
+            visited[idx] = true;
+            count += 1;
+            if idx != root_idx {
+                bytes = bytes.saturating_add(self.undo_nodes[idx].approx_bytes);
+            }
+            for &child in &self.undo_nodes[idx].children {
+                stack.push(child);
+            }
+        }
+        (count, bytes)
     }
 
     /// Returns `true` if at least one transaction can be undone.
@@ -714,13 +1151,32 @@ impl Buffer {
         line_ending: LineEnding,
         trailing_newline: bool,
     ) {
-        self.rope = rope_from_normalized(text);
+        self.reset_contents_from_rope(
+            rope_from_normalized(text),
+            encoding,
+            line_ending,
+            trailing_newline,
+        );
+    }
+
+    /// Replaces the entire buffer with an already-normalized streaming [`Rope`] in-place and
+    /// clears undo history, marking the buffer clean.
+    pub fn reset_contents_from_rope(
+        &mut self,
+        rope: Rope,
+        encoding: TextEncoding,
+        line_ending: LineEnding,
+        trailing_newline: bool,
+    ) {
+        self.rope = rope;
         self.encoding = encoding;
         self.line_ending = line_ending;
         self.trailing_newline = trailing_newline;
         self.undo_nodes = vec![UndoNode::root()];
+        self.undo_bytes = 0;
         self.current_undo_node = 0;
         self.saved_undo_node = 0;
+        self.recent_edits.clear();
         self.marks = Marks::new();
         self.version = self.version.wrapping_add(1);
     }
@@ -1382,5 +1838,57 @@ mod tests {
         buf.redo();
         assert!(buf.line_text(1_000).unwrap().starts_with("LINE 1000:"));
         assert!(buf.line_text(1_999).unwrap().starts_with(">> line 1999:"));
+    }
+
+    #[test]
+    fn undo_tree_respects_node_and_byte_bounds() {
+        let mut buf = Buffer::new(BufferId(99));
+        buf.set_undo_limits(10, 4096);
+        for i in 0..30 {
+            let col = buf.line_grapheme_len(0);
+            let tx = Transaction::single(
+                Edit::insert(Position::new(0, col), format!("x{i:02}")),
+                Position::new(0, col),
+                Position::new(0, col + 3),
+            );
+            buf.apply(tx).unwrap();
+        }
+        assert!(buf.undo_tree_len() <= 10);
+        assert!(buf.undo_bytes() <= 4096);
+        assert!(buf.is_dirty());
+        assert!(buf.can_undo());
+    }
+
+    #[test]
+    fn discard_undone_redo_tail_removes_orphaned_steps() {
+        let mut buf = Buffer::from_text(BufferId(100), "start");
+        let base_ver = buf.version();
+        for ch in ['1', '2', '3', '4'] {
+            let col = buf.line_grapheme_len(0);
+            let tx = Transaction::single(
+                Edit::insert(Position::new(0, col), ch.to_string()),
+                Position::new(0, col),
+                Position::new(0, col + 1),
+            );
+            buf.apply(tx).unwrap();
+        }
+        assert_eq!(buf.undo_tree_len(), 5);
+        for _ in 0..4 {
+            buf.undo().unwrap();
+        }
+        buf.discard_undone_redo_tail(4);
+        assert_eq!(buf.undo_tree_len(), 1);
+        assert!(!buf.can_redo());
+
+        // Incremental edits_since tracks edits cleanly from any retained version.
+        let tx = Transaction::single(
+            Edit::insert(Position::new(0, 5), "1234"),
+            Position::new(0, 5),
+            Position::new(0, 9),
+        );
+        buf.apply(tx).unwrap();
+        let batches = buf.edits_since(base_ver).unwrap();
+        assert!(!batches.is_empty());
+        assert_eq!(buf.line_byte_window(0, 2, 4).as_deref(), Some("art1"));
     }
 }

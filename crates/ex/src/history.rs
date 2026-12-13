@@ -1,9 +1,16 @@
 //! Command-line and search history navigation.
 
-/// Persistent in-session history ring for Ex commands (`:`) or searches (`/` / `?`).
+use std::collections::VecDeque;
+
+/// Maximum number of entries retained in [`History`] to bound long-session RAM usage.
+pub const MAX_HISTORY_ENTRIES: usize = 1_000;
+/// Maximum UTF-8 byte length of a single command/search history entry (`16 KiB`).
+pub const MAX_HISTORY_ENTRY_BYTES: usize = 16 * 1024;
+
+/// Persistent bounded in-session history ring for Ex commands (`:`) or searches (`/` / `?`).
 #[derive(Clone, Debug, Default)]
 pub struct History {
-    entries: Vec<String>,
+    entries: VecDeque<String>,
     cursor: Option<usize>,
     draft: String,
 }
@@ -15,11 +22,23 @@ impl History {
         Self::default()
     }
 
-    /// Appends a non-empty entry (deduplicating consecutive identical entries) and resets cursor.
+    /// Appends a non-empty entry (deduplicating consecutive identical entries), bounds length &
+    /// size, and resets navigation cursor.
     pub fn push(&mut self, entry: impl Into<String>) {
-        let entry = entry.into();
-        if !entry.is_empty() && self.entries.last().map(String::as_str) != Some(entry.as_str()) {
-            self.entries.push(entry);
+        let mut entry = entry.into();
+        if entry.len() > MAX_HISTORY_ENTRY_BYTES {
+            let mut end = MAX_HISTORY_ENTRY_BYTES;
+            while end > 0 && !entry.is_char_boundary(end) {
+                end -= 1;
+            }
+            entry.truncate(end);
+        }
+        if !entry.is_empty() && self.entries.back().map(String::as_str) != Some(entry.as_str()) {
+            if self.entries.len() >= MAX_HISTORY_ENTRIES {
+                self.entries.pop_front();
+            }
+            self.entries.push_back(entry);
+            self.entries.make_contiguous();
         }
         self.reset_navigation();
     }
@@ -64,7 +83,7 @@ impl History {
     /// Returns all stored entries from oldest to newest.
     #[must_use]
     pub fn entries(&self) -> &[String] {
-        &self.entries
+        self.entries.as_slices().0
     }
 }
 

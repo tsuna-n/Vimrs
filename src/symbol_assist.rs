@@ -245,7 +245,11 @@ struct SymbolInfo {
     kind: CompletionKind,
 }
 
-/// Scans a bounded window of [`Buffer`] lines and collects identifier statistics.
+const MAX_SYMBOL_SCAN_BYTES: usize = 512 * 1024;
+const MAX_SYMBOL_LINE_BYTES: usize = 8 * 1024;
+
+/// Scans a bounded line and byte window of [`Buffer`] without copying the entire slice into one
+/// giant `String`, reusing a token-range vector across lines.
 fn collect_symbols(
     buffer: &Buffer,
     cursor_line: usize,
@@ -253,18 +257,20 @@ fn collect_symbols(
 ) -> HashMap<String, SymbolInfo> {
     let total_lines = buffer.len_lines();
     let (start_line, end_line) = scan_window(total_lines, cursor_line);
-    let rope = buffer.rope();
-    let start_byte = rope.line_to_byte(start_line.min(total_lines));
-    let end_byte = if end_line >= total_lines {
-        rope.len_bytes()
-    } else {
-        rope.line_to_byte(end_line)
-    };
-    let chunk = rope.byte_slice(start_byte..end_byte).to_string();
 
     let mut symbols: HashMap<String, SymbolInfo> = HashMap::new();
-    for line in chunk.lines() {
-        collect_line_symbols(line, lang, &mut symbols);
+    let mut bytes_scanned = 0usize;
+    let mut token_ranges: Vec<(usize, usize)> = Vec::with_capacity(32);
+
+    for line_idx in start_line..end_line {
+        if bytes_scanned >= MAX_SYMBOL_SCAN_BYTES {
+            break;
+        }
+        let Some(line) = buffer.line_byte_window(line_idx, 0, MAX_SYMBOL_LINE_BYTES) else {
+            continue;
+        };
+        bytes_scanned = bytes_scanned.saturating_add(line.len());
+        collect_line_symbols(&line, lang, &mut symbols, &mut token_ranges);
     }
     symbols
 }
@@ -279,28 +285,38 @@ fn scan_window(total_lines: usize, cursor_line: usize) -> (usize, usize) {
     (start, end)
 }
 
-/// Collects identifier tokens from a single line, classifying declaration keywords.
-fn collect_line_symbols(line: &str, lang: LanguageId, symbols: &mut HashMap<String, SymbolInfo>) {
-    let tokens = tokenize(line);
-    for (idx, (_, end, token)) in tokens.iter().enumerate() {
+/// Collects identifier tokens from a single line without allocating per token until inserted.
+fn collect_line_symbols(
+    line: &str,
+    lang: LanguageId,
+    symbols: &mut HashMap<String, SymbolInfo>,
+    token_ranges: &mut Vec<(usize, usize)>,
+) {
+    tokenize_into(line, token_ranges);
+    for (idx, &(s, end)) in token_ranges.iter().enumerate() {
+        let token = &line[s..end];
         if !is_candidate_ident(token) || is_keyword(lang, token) {
             continue;
         }
-        let prev = idx.checked_sub(1).and_then(|i| tokens.get(i));
-        let kind = classify_token(token, *end, line, prev.map(|(_, _, t)| t.as_str()));
-        let entry = symbols
-            .entry((*token).to_owned())
-            .or_insert(SymbolInfo { count: 0, kind });
-        entry.count = entry.count.saturating_add(1);
-        if kind_rank(kind) > kind_rank(entry.kind) {
-            entry.kind = kind;
+        let prev = idx
+            .checked_sub(1)
+            .and_then(|i| token_ranges.get(i))
+            .map(|&(ps, pe)| &line[ps..pe]);
+        let kind = classify_token(token, end, line, prev);
+        if let Some(entry) = symbols.get_mut(token) {
+            entry.count = entry.count.saturating_add(1);
+            if kind_rank(kind) > kind_rank(entry.kind) {
+                entry.kind = kind;
+            }
+        } else {
+            symbols.insert(token.to_owned(), SymbolInfo { count: 1, kind });
         }
     }
 }
 
-/// Splits `line` into identifier token spans without allocating per token.
-fn tokenize(line: &str) -> Vec<(usize, usize, String)> {
-    let mut tokens = Vec::new();
+/// Splits `line` into identifier token byte spans `(start, end)` without heap-allocating `String`s.
+fn tokenize_into(line: &str, out: &mut Vec<(usize, usize)>) {
+    out.clear();
     let mut start: Option<usize> = None;
     for (idx, ch) in line.char_indices() {
         if is_ident_char(ch) {
@@ -308,13 +324,12 @@ fn tokenize(line: &str) -> Vec<(usize, usize, String)> {
                 start = Some(idx);
             }
         } else if let Some(s) = start.take() {
-            tokens.push((s, idx, line[s..idx].to_owned()));
+            out.push((s, idx));
         }
     }
     if let Some(s) = start {
-        tokens.push((s, line.len(), line[s..].to_owned()));
+        out.push((s, line.len()));
     }
-    tokens
 }
 
 /// Classifies a token by its declaration keyword and the character that follows it.

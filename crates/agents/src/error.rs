@@ -226,6 +226,14 @@ pub enum AgentsError {
     /// Execution was halted by Stop All.
     #[error("execution cancelled by Stop All")]
     StoppedAll,
+
+    /// Security policy blocked access to a sensitive file or protected resource.
+    #[error("security policy blocked operation: {0}")]
+    SecurityBlocked(String),
+
+    /// Human-in-the-loop execution gate denied or had no responder for a command.
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
 }
 
 impl From<agent_client_protocol::Error> for AgentsError {

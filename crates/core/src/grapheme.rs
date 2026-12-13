@@ -200,13 +200,19 @@ fn ceil_char_boundary(s: &str, byte_offset: usize) -> usize {
 /// Returns the UTF-8 byte offset of the next grapheme boundary strictly after `byte_offset`.
 #[must_use]
 pub fn next_grapheme_boundary(s: &str, byte_offset: usize) -> usize {
-    if byte_offset >= s.len() {
-        return s.len();
-    }
-    if is_simple_ascii(s) {
-        return byte_offset + 1;
+    let bytes = s.as_bytes();
+    if byte_offset >= bytes.len() {
+        return bytes.len();
     }
     let start = floor_char_boundary(s, byte_offset);
+    // O(1) fast path: an ASCII byte (other than '\r') followed by EOF or an ASCII byte cannot join
+    // any combining/ZWJ/SpacingMark cluster under UAX #29.
+    if bytes[start] < 0x80
+        && bytes[start] != b'\r'
+        && bytes.get(start + 1).is_none_or(|&next| next < 0x80)
+    {
+        return start + 1;
+    }
     let mut cursor = GraphemeCursor::new(start, s.len(), true);
     cursor.next_boundary(s, 0).ok().flatten().unwrap_or(s.len())
 }
@@ -214,21 +220,53 @@ pub fn next_grapheme_boundary(s: &str, byte_offset: usize) -> usize {
 /// Returns the UTF-8 byte offset of the previous grapheme boundary strictly before `byte_offset`.
 #[must_use]
 pub fn prev_grapheme_boundary(s: &str, byte_offset: usize) -> usize {
-    if byte_offset == 0 || s.is_empty() {
+    let bytes = s.as_bytes();
+    if byte_offset == 0 || bytes.is_empty() {
         return 0;
     }
-    if is_simple_ascii(s) {
-        return byte_offset.min(s.len()) - 1;
-    }
     let start = ceil_char_boundary(s, byte_offset);
+    // O(1) fast path: if `prev` and its immediate predecessor are plain ASCII (no '\r'/'\n' and no
+    // non-ASCII Prepend/Extend neighbor), `start - 1` is an exact UAX #29 grapheme boundary.
+    if start >= 1 {
+        let prev = bytes[start - 1];
+        let is_plain_prev = prev < 0x80 && prev != b'\r' && prev != b'\n';
+        let is_safe_before = start == 1
+            || (bytes[start - 2] < 0x80 && bytes[start - 2] != b'\r' && bytes[start - 2] != b'\n');
+        let is_safe_at = bytes.get(start).is_none_or(|&b| b < 0x80);
+        if is_plain_prev && is_safe_before && is_safe_at {
+            return start - 1;
+        }
+    }
     let mut cursor = GraphemeCursor::new(start, s.len(), true);
     cursor.prev_boundary(s, 0).ok().flatten().unwrap_or(0)
+}
+
+/// Converts a 0-based grapheme index within `line` into a UTF-16 code-unit offset for LSP coordinates.
+#[must_use]
+pub fn utf16_offset_of_grapheme(line: &str, col_grapheme: usize) -> usize {
+    if is_simple_ascii(line) {
+        return col_grapheme.min(line.len());
+    }
+    let byte_end = grapheme_to_byte_offset(line, col_grapheme);
+    line[..byte_end].encode_utf16().count()
 }
 
 /// Returns the display column of `col_grapheme` within `line`, expanding `\t` to `tabstop`.
 #[must_use]
 pub fn visual_col_of_grapheme(line: &str, col_grapheme: usize, tabstop: usize) -> usize {
     let tabstop = tabstop.max(1);
+    if is_simple_ascii(line) {
+        let limit = col_grapheme.min(line.len());
+        let mut col = 0usize;
+        for &b in &line.as_bytes()[..limit] {
+            if b == b'\t' {
+                col += tabstop - (col % tabstop);
+            } else if (0x20..=0x7E).contains(&b) {
+                col += 1;
+            }
+        }
+        return col;
+    }
     let mut col = 0;
     for (idx, g) in UnicodeSegmentation::graphemes(line, true).enumerate() {
         if idx == col_grapheme {
@@ -250,6 +288,24 @@ pub fn grapheme_from_visual_col(line: &str, visual_col: usize, tabstop: usize) -
         return 0;
     }
     let tabstop = tabstop.max(1);
+    if is_simple_ascii(line) {
+        let mut col = 0usize;
+        for (idx, &b) in line.as_bytes().iter().enumerate() {
+            let width = if b == b'\t' {
+                tabstop - (col % tabstop)
+            } else if (0x20..=0x7E).contains(&b) {
+                1
+            } else {
+                0
+            };
+            let next_col = col + width;
+            if next_col > visual_col {
+                return idx;
+            }
+            col = next_col;
+        }
+        return line.len();
+    }
     let mut col = 0;
     let mut count = 0;
     for (idx, g) in UnicodeSegmentation::graphemes(line, true).enumerate() {
@@ -487,5 +543,29 @@ mod tests {
         assert_eq!(grapheme_from_visual_col(mixed, 5, 4), 3);
         assert_eq!(grapheme_from_visual_col(mixed, 6, 4), 4);
         assert_eq!(grapheme_from_visual_col(mixed, 7, 4), 5);
+    }
+
+    #[test]
+    fn utf16_offsets_and_unicode_prepend_match_reference() {
+        let samples = ["\u{0600}ab", "a👍🏽b\r\nc", "ก้x👨‍👩‍👧‍👦y"];
+        for sample in samples {
+            for offset in 0..=sample.len() {
+                assert_eq!(
+                    next_grapheme_boundary(sample, offset),
+                    reference_next_boundary(sample, offset),
+                    "next boundary mismatch on {sample:?}@{offset}"
+                );
+                assert_eq!(
+                    prev_grapheme_boundary(sample, offset),
+                    reference_prev_boundary(sample, offset),
+                    "prev boundary mismatch on {sample:?}@{offset}"
+                );
+            }
+        }
+        // Surrogate pair '👍' (2 UTF-16 units) + '🏽' (2 UTF-16 units) => 4 UTF-16 units.
+        assert_eq!(utf16_offset_of_grapheme("a👍🏽b", 0), 0);
+        assert_eq!(utf16_offset_of_grapheme("a👍🏽b", 1), 1);
+        assert_eq!(utf16_offset_of_grapheme("a👍🏽b", 2), 5);
+        assert_eq!(utf16_offset_of_grapheme("a👍🏽b", 3), 6);
     }
 }

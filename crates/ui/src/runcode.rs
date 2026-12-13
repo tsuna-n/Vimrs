@@ -222,6 +222,22 @@ pub fn run_file_in_kitty(file: &Path, args: &[String]) -> Result<String, String>
     Ok(format!("Runcode: running {basename} in Kitty"))
 }
 
+/// Offloads [`run_file_in_kitty`] onto the bounded [`crate::worker_pool::UiWorkerPool`] so
+/// executable discovery, upward manifest walks, and `Command::spawn` never block the UI thread.
+pub fn spawn_runcode_async(
+    pool: &crate::worker_pool::UiWorkerPool,
+    file: PathBuf,
+    args: Vec<String>,
+    tx: tokio::sync::mpsc::Sender<Result<String, String>>,
+    wake: egui::Context,
+) {
+    pool.spawn_blocking_io(move || {
+        let res = run_file_in_kitty(&file, &args);
+        let _ = tx.try_send(res);
+        wake.request_repaint();
+    });
+}
+
 fn find_executable(candidates: &[&str]) -> Option<String> {
     let path_var = std::env::var_os("PATH")?;
     for &name in candidates {

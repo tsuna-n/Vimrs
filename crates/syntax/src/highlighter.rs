@@ -1,17 +1,26 @@
 //! Highlight groups, spans, stateless visible-range highlighter, and incremental [`Highlighter`].
 
 use std::cmp::Reverse;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
+use lru::LruCache;
 use tree_sitter::{
-    InputEdit, Language, Node, Parser, Point, QueryCursor, StreamingIterator, TextProvider, Tree,
-    TreeCursor,
+    InputEdit, Language, Node, ParseOptions, Parser, Point, QueryCursor, StreamingIterator,
+    TextProvider, Tree, TreeCursor,
 };
 use tree_sitter_highlight::HighlightConfiguration;
-use vimrs_core::{Buffer, Position, Range};
+use vimrs_core::{Buffer, IncrementalEdit, Position, Range};
 
 use crate::language::LanguageId;
 use crate::SyntaxError;
+
+/// Maximum buffer byte size (`4 MiB`) eligible for full Tree-sitter AST construction; larger
+/// files automatically use viewport-bounded lexical highlighting for instant frames and flat RAM.
+pub const MAX_TREESITTER_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MD_INLINE_CACHE: usize = 64;
 
 /// Semantic syntax highlight token category mapped to theme colors by the UI.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -95,6 +104,19 @@ pub struct TreeEdit {
     pub old_end_point: (usize, usize),
     /// New end `(row, col_byte)` after the edit.
     pub new_end_point: (usize, usize),
+}
+
+impl From<&IncrementalEdit> for TreeEdit {
+    fn from(value: &IncrementalEdit) -> Self {
+        Self {
+            start_byte: value.start_byte,
+            old_end_byte: value.old_end_byte,
+            new_end_byte: value.new_end_byte,
+            start_point: value.start_point,
+            old_end_point: value.old_end_point,
+            new_end_point: value.new_end_point,
+        }
+    }
 }
 
 /// Canonical highlight capture names registered with [`HighlightConfiguration::configure`].
@@ -373,8 +395,24 @@ fn parse_buffer_rope(
     buffer: &Buffer,
     old_tree: Option<&Tree>,
 ) -> Result<Tree, SyntaxError> {
+    parse_buffer_rope_with_options(parser, buffer, old_tree, None, None)
+}
+
+fn parse_buffer_rope_with_options(
+    parser: &mut Parser,
+    buffer: &Buffer,
+    old_tree: Option<&Tree>,
+    cancel_flag: Option<&AtomicBool>,
+    timeout: Option<Duration>,
+) -> Result<Tree, SyntaxError> {
     let rope = buffer.rope();
     let len_bytes = rope.len_bytes();
+    if len_bytes > MAX_TREESITTER_BYTES
+        || cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed))
+    {
+        return Err(SyntaxError::ParseFailed);
+    }
+    let started = Instant::now();
     let mut callback = |byte_offset: usize, _point: Point| -> &[u8] {
         if byte_offset >= len_bytes {
             return &[];
@@ -385,9 +423,22 @@ fn parse_buffer_rope(
         let rel = byte_offset.saturating_sub(chunk_byte_idx);
         chunk.as_bytes().get(rel..).unwrap_or(&[])
     };
-    parser
-        .parse_with_options(&mut callback, old_tree, None)
-        .ok_or(SyntaxError::ParseFailed)
+
+    if cancel_flag.is_some() || timeout.is_some() {
+        let mut progress = |_state: &tree_sitter::ParseState| -> bool {
+            let cancelled = cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed));
+            let timed_out = timeout.is_some_and(|limit| started.elapsed() >= limit);
+            cancelled || timed_out
+        };
+        let opts = ParseOptions::new().progress_callback(&mut progress);
+        parser
+            .parse_with_options(&mut callback, old_tree, Some(opts))
+            .ok_or(SyntaxError::ParseFailed)
+    } else {
+        parser
+            .parse_with_options(&mut callback, old_tree, None)
+            .ok_or(SyntaxError::ParseFailed)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -671,6 +722,7 @@ pub struct Highlighter {
     cursor: QueryCursor,
     last_version: Option<u64>,
     tree: Option<Tree>,
+    inline_tree_cache: LruCache<(u64, usize, usize), Tree>,
 }
 
 impl std::fmt::Debug for Highlighter {
@@ -690,6 +742,7 @@ impl Highlighter {
     ///
     /// Returns [`SyntaxError`] if the language grammar or highlight query fails to initialize.
     pub fn new(language: LanguageId) -> Result<Self, SyntaxError> {
+        let cap = NonZeroUsize::new(MAX_MD_INLINE_CACHE).unwrap_or(NonZeroUsize::MIN);
         let mut highlighter = Self {
             language: LanguageId::PlainText,
             parser: Parser::new(),
@@ -697,6 +750,7 @@ impl Highlighter {
             cursor: QueryCursor::new(),
             last_version: None,
             tree: None,
+            inline_tree_cache: LruCache::new(cap),
         };
         highlighter.set_language(language)?;
         Ok(highlighter)
@@ -706,6 +760,12 @@ impl Highlighter {
     #[must_use]
     pub const fn language(&self) -> LanguageId {
         self.language
+    }
+
+    /// Returns the buffer revision matched by the cached syntax tree, if any.
+    #[must_use]
+    pub const fn cached_version(&self) -> Option<u64> {
+        self.last_version
     }
 
     /// Switches the highlighter to a different language, discarding any cached tree.
@@ -720,6 +780,7 @@ impl Highlighter {
             self.language = LanguageId::PlainText;
             self.tree = None;
             self.last_version = None;
+            self.inline_tree_cache.clear();
             return Ok(());
         }
 
@@ -729,6 +790,7 @@ impl Highlighter {
             self.language = language;
             self.tree = None;
             self.last_version = None;
+            self.inline_tree_cache.clear();
             return Ok(());
         };
         let mut next_inline = None;
@@ -756,6 +818,7 @@ impl Highlighter {
         self.language = language;
         self.tree = None;
         self.last_version = None;
+        self.inline_tree_cache.clear();
         Ok(())
     }
 
@@ -765,29 +828,127 @@ impl Highlighter {
     ///
     /// Returns [`SyntaxError`] if incremental re-parsing fails.
     pub fn apply_edit(&mut self, buffer: &Buffer, edit: TreeEdit) -> Result<(), SyntaxError> {
-        if matches!(language_spec(self.language), Ok(None)) {
+        self.apply_edits_with_cancel(buffer, &[edit], None, None)
+    }
+
+    /// Applies a sequence of [`TreeEdit`]s and re-parses `buffer`, honoring optional cancellation
+    /// flag and parse timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyntaxError`] if incremental re-parsing fails, times out, or is cancelled.
+    pub fn apply_edits_with_cancel(
+        &mut self,
+        buffer: &Buffer,
+        edits: &[TreeEdit],
+        cancel_flag: Option<&AtomicBool>,
+        timeout: Option<Duration>,
+    ) -> Result<(), SyntaxError> {
+        if matches!(language_spec(self.language), Ok(None))
+            || buffer.len_bytes() > MAX_TREESITTER_BYTES
+        {
             self.tree = None;
             self.last_version = Some(buffer.version());
+            self.inline_tree_cache.clear();
             return Ok(());
         }
-
-        let input_edit = InputEdit {
-            start_byte: edit.start_byte,
-            old_end_byte: edit.old_end_byte,
-            new_end_byte: edit.new_end_byte,
-            start_position: Point::new(edit.start_point.0, edit.start_point.1),
-            old_end_position: Point::new(edit.old_end_point.0, edit.old_end_point.1),
-            new_end_position: Point::new(edit.new_end_point.0, edit.new_end_point.1),
-        };
-
-        if let Some(tree) = self.tree.as_mut() {
-            tree.edit(&input_edit);
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(SyntaxError::ParseFailed);
         }
 
-        match parse_buffer_rope(&mut self.parser, buffer, self.tree.as_ref()) {
+        if let Some(tree) = self.tree.as_mut() {
+            for edit in edits {
+                let input_edit = InputEdit {
+                    start_byte: edit.start_byte,
+                    old_end_byte: edit.old_end_byte,
+                    new_end_byte: edit.new_end_byte,
+                    start_position: Point::new(edit.start_point.0, edit.start_point.1),
+                    old_end_position: Point::new(edit.old_end_point.0, edit.old_end_point.1),
+                    new_end_position: Point::new(edit.new_end_point.0, edit.new_end_point.1),
+                };
+                tree.edit(&input_edit);
+            }
+        }
+        self.inline_tree_cache.clear();
+
+        match parse_buffer_rope_with_options(
+            &mut self.parser,
+            buffer,
+            self.tree.as_ref(),
+            cancel_flag,
+            timeout,
+        ) {
             Ok(new_tree) => {
                 self.tree = Some(new_tree);
                 self.last_version = Some(buffer.version());
+                Ok(())
+            }
+            Err(err) => {
+                if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    return Err(err);
+                }
+                self.tree = None;
+                self.last_version = None;
+                Err(err)
+            }
+        }
+    }
+
+    /// Synchronizes the syntax tree to `buffer.version()`, automatically using contiguous
+    /// [`Buffer::edits_since`] deltas for fast incremental Tree-sitter updates when available.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyntaxError`] if parsing fails, times out, or is cancelled.
+    pub fn sync_tree_from_buffer(
+        &mut self,
+        buffer: &Buffer,
+        cancel_flag: Option<&AtomicBool>,
+        timeout: Option<Duration>,
+    ) -> Result<(), SyntaxError> {
+        if self.language == LanguageId::PlainText || buffer.is_empty() {
+            return Ok(());
+        }
+        if matches!(language_spec(self.language), Ok(None))
+            || buffer.len_bytes() > MAX_TREESITTER_BYTES
+        {
+            self.tree = None;
+            self.last_version = Some(buffer.version());
+            self.inline_tree_cache.clear();
+            return Ok(());
+        }
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(SyntaxError::ParseFailed);
+        }
+
+        let target_ver = buffer.version();
+        if self.tree.is_some() && self.last_version == Some(target_ver) {
+            return Ok(());
+        }
+
+        if let (Some(prev_ver), true) = (self.last_version, self.tree.is_some()) {
+            if let Some(batches) = buffer.edits_since(prev_ver) {
+                let mut tree_edits = Vec::new();
+                for batch in batches {
+                    for edit in &batch.edits {
+                        tree_edits.push(TreeEdit::from(edit));
+                    }
+                }
+                return self.apply_edits_with_cancel(buffer, &tree_edits, cancel_flag, timeout);
+            }
+        }
+
+        self.inline_tree_cache.clear();
+        match parse_buffer_rope_with_options(
+            &mut self.parser,
+            buffer,
+            None,
+            cancel_flag,
+            timeout,
+        ) {
+            Ok(new_tree) => {
+                self.tree = Some(new_tree);
+                self.last_version = Some(target_ver);
                 Ok(())
             }
             Err(err) => {
@@ -798,8 +959,61 @@ impl Highlighter {
         }
     }
 
-    /// Ensures the cached syntax tree is up to date with `buffer.version()` and returns
-    /// highlight [`Span`]s restricted to `visible`.
+    /// Queries highlight [`Span`]s strictly from an already up-to-date syntax tree (or lexical
+    /// fallback for non-Tree-sitter / oversized buffers) WITHOUT invoking a Tree-sitter parse.
+    #[must_use]
+    pub fn query_visible_cached(
+        &mut self,
+        buffer: &Buffer,
+        visible: Range,
+    ) -> Option<Vec<Span>> {
+        if self.language == LanguageId::PlainText || buffer.is_empty() {
+            return Some(Vec::new());
+        }
+
+        let visible = visible.normalized();
+        if visible.is_empty() || visible.start.line >= buffer.len_lines() {
+            return Some(Vec::new());
+        }
+
+        let spec = match language_spec(self.language) {
+            Ok(Some(_)) if buffer.len_bytes() > MAX_TREESITTER_BYTES => {
+                return Some(crate::lexical::highlight_lexical_lines(
+                    buffer,
+                    visible,
+                    self.language,
+                ));
+            }
+            Ok(Some(spec)) => spec,
+            Ok(None) => {
+                return Some(crate::lexical::highlight_lexical_lines(
+                    buffer,
+                    visible,
+                    self.language,
+                ));
+            }
+            Err(_) => return Some(Vec::new()),
+        };
+
+        if self.last_version != Some(buffer.version()) || self.tree.is_none() {
+            return None;
+        }
+
+        let tree = self.tree.as_ref()?;
+        Some(Self::collect_spans_from_tree(
+            &mut self.cursor,
+            self.inline_parser.as_mut(),
+            &mut self.inline_tree_cache,
+            self.language,
+            spec,
+            tree,
+            buffer,
+            visible,
+        ))
+    }
+
+    /// Ensures the cached syntax tree is up to date with `buffer.version()` (incrementally via
+    /// [`Buffer::edits_since`] when contiguous) and returns highlight [`Span`]s restricted to `visible`.
     #[must_use]
     pub fn highlight_range(&mut self, buffer: &Buffer, visible: Range) -> Vec<Span> {
         if self.language == LanguageId::PlainText || buffer.is_empty() {
@@ -812,6 +1026,9 @@ impl Highlighter {
         }
 
         let spec = match language_spec(self.language) {
+            Ok(Some(_)) if buffer.len_bytes() > MAX_TREESITTER_BYTES => {
+                return crate::lexical::highlight_lexical_lines(buffer, visible, self.language);
+            }
             Ok(Some(spec)) => spec,
             Ok(None) => {
                 return crate::lexical::highlight_lexical_lines(buffer, visible, self.language);
@@ -826,29 +1043,42 @@ impl Highlighter {
             }
         };
 
-        if self.tree.is_none() || self.last_version != Some(buffer.version()) {
-            match parse_buffer_rope(&mut self.parser, buffer, None) {
-                Ok(new_tree) => {
-                    self.tree = Some(new_tree);
-                    self.last_version = Some(buffer.version());
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        language = self.language.display_name(),
-                        error = %err,
-                        "failed to parse buffer for syntax highlighting"
-                    );
-                    self.tree = None;
-                    self.last_version = None;
-                    return Vec::new();
-                }
-            }
+        if let Err(err) = self.sync_tree_from_buffer(buffer, None, None) {
+            tracing::warn!(
+                language = self.language.display_name(),
+                error = %err,
+                "failed to parse buffer for syntax highlighting"
+            );
+            return Vec::new();
         }
 
         let Some(tree) = self.tree.as_ref() else {
             return Vec::new();
         };
 
+        Self::collect_spans_from_tree(
+            &mut self.cursor,
+            self.inline_parser.as_mut(),
+            &mut self.inline_tree_cache,
+            self.language,
+            spec,
+            tree,
+            buffer,
+            visible,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_spans_from_tree(
+        cursor: &mut QueryCursor,
+        inline_parser: Option<&mut Parser>,
+        inline_cache: &mut LruCache<(u64, usize, usize), Tree>,
+        language: LanguageId,
+        spec: &LanguageSpec,
+        tree: &Tree,
+        buffer: &Buffer,
+        visible: Range,
+    ) -> Vec<Span> {
         let len_bytes = buffer.len_bytes();
         let vis_start = buffer.pos_to_byte(visible.start).min(len_bytes);
         let vis_end = if visible.end.line >= buffer.len_lines() {
@@ -861,22 +1091,29 @@ impl Highlighter {
         }
 
         let mut collector = CaptureCollector::new(buffer, vis_start, vis_end);
-        collector.collect(&mut self.cursor, spec, tree, 0);
+        collector.collect(cursor, spec, tree, 0);
 
-        if self.language == LanguageId::Markdown {
-            if let (Ok(inline_spec), Some(inline_parser)) =
-                (markdown_inline_spec(), self.inline_parser.as_mut())
-            {
+        if language == LanguageId::Markdown {
+            if let (Ok(inline_spec), Some(inline_p)) = (markdown_inline_spec(), inline_parser) {
+                let ver = buffer.version();
                 let inline_range_sets =
                     collect_visible_markdown_inline_ranges(tree, vis_start, vis_end);
                 for ranges in inline_range_sets {
-                    if inline_parser.set_included_ranges(&ranges).is_ok() {
-                        if let Ok(inline_tree) = parse_buffer_rope(inline_parser, buffer, None) {
-                            collector.collect(&mut self.cursor, inline_spec, &inline_tree, 1);
+                    let key_start = ranges.first().map_or(0, |r| r.start_byte);
+                    let key_end = ranges.last().map_or(0, |r| r.end_byte);
+                    let cache_key = (ver, key_start, key_end);
+                    if let Some(cached_inline) = inline_cache.get(&cache_key) {
+                        collector.collect(cursor, inline_spec, cached_inline, 1);
+                        continue;
+                    }
+                    if inline_p.set_included_ranges(&ranges).is_ok() {
+                        if let Ok(inline_tree) = parse_buffer_rope(inline_p, buffer, None) {
+                            collector.collect(cursor, inline_spec, &inline_tree, 1);
+                            inline_cache.put(cache_key, inline_tree);
                         }
                     }
                 }
-                let _ = inline_parser.set_included_ranges(&[]);
+                let _ = inline_p.set_included_ranges(&[]);
             }
         }
 
@@ -1528,5 +1765,41 @@ pub fn greet<'a>(user: &'a User) -> bool {
         assert!(tokens
             .iter()
             .any(|(t, g)| t == "// ข้อความภาษาไทย 555 🚀" && *g == HighlightGroup::Comment));
+    }
+
+    #[test]
+    fn incremental_sync_and_cancel_flag_work_cleanly() {
+        let mut buf = Buffer::from_text(BufferId(21), "fn alpha() {\n    let x = 1;\n}\n");
+        let mut hl = Highlighter::new(LanguageId::Rust).unwrap();
+
+        // Not synced yet => query_visible_cached returns None without parsing.
+        assert!(hl.query_visible_cached(&buf, Range::lines(0, 3)).is_none());
+
+        // Sync first tree.
+        hl.sync_tree_from_buffer(&buf, None, None).unwrap();
+        assert_eq!(hl.cached_version(), Some(buf.version()));
+        let spans = hl.query_visible_cached(&buf, Range::lines(0, 3)).unwrap();
+        assert!(spans.iter().any(|s| s.group == HighlightGroup::Function));
+
+        // Edit buffer without calling Highlighter directly; sync_tree_from_buffer uses Buffer::edits_since.
+        let tx = vimrs_core::Transaction::single(
+            vimrs_core::Edit::insert(Position::new(1, 14), " + 2"),
+            Position::new(1, 14),
+            Position::new(1, 18),
+        );
+        buf.apply(tx).unwrap();
+        hl.sync_tree_from_buffer(&buf, None, None).unwrap();
+        assert_eq!(hl.cached_version(), Some(buf.version()));
+
+        // Cancelled parse aborts cleanly without replacing cached state with garbage.
+        let tx2 = vimrs_core::Transaction::single(
+            vimrs_core::Edit::insert(Position::new(1, 18), " + 3"),
+            Position::new(1, 18),
+            Position::new(1, 22),
+        );
+        buf.apply(tx2).unwrap();
+        let cancel = AtomicBool::new(true);
+        let res = hl.sync_tree_from_buffer(&buf, Some(&cancel), None);
+        assert!(matches!(res, Err(SyntaxError::ParseFailed)));
     }
 }

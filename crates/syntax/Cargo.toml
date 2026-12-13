@@ -7,6 +7,8 @@ description = "Tree-sitter incremental syntax highlighting over visible line ran
 
 [dependencies]
 vimrs-core.workspace = true
+ignore.workspace = true
+lru.workspace = true
 tree-sitter.workspace = true
 tree-sitter-highlight.workspace = true
 tree-sitter-rust.workspace = true
@@ -15,6 +17,9 @@ tree-sitter-toml-ng.workspace = true
 tree-sitter-json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

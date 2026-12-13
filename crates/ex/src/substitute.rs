@@ -32,6 +32,25 @@ pub fn substitute(
     replacement: &str,
     flags: SubstituteFlags,
 ) -> Result<SubstituteResult, ExError> {
+    let (tx, result) = plan_substitute(buffer, current_line, range, pattern, replacement, flags)?;
+    buffer.apply(tx)?;
+    Ok(result)
+}
+
+/// Computes an atomic [`Transaction`] and [`SubstituteResult`] for `:s` / `:%s` without
+/// mutating `buffer` (enables offloading large regex substitutions onto worker threads).
+///
+/// # Errors
+///
+/// Returns [`ExError::InvalidRegex`], [`ExError::InvalidRange`], or [`ExError::PatternNotFound`].
+pub fn plan_substitute(
+    buffer: &Buffer,
+    current_line: usize,
+    range: LineRange,
+    pattern: &str,
+    replacement: &str,
+    flags: SubstituteFlags,
+) -> Result<(Transaction, SubstituteResult), ExError> {
     if pattern.is_empty() {
         return Err(ExError::InvalidRegex(
             "empty substitution pattern".to_string(),
@@ -40,6 +59,8 @@ pub fn substitute(
 
     let regex = RegexBuilder::new(pattern)
         .case_insensitive(flags.case_insensitive)
+        .size_limit(4 * 1024 * 1024)
+        .dfa_size_limit(4 * 1024 * 1024)
         .build()
         .map_err(|err| ExError::InvalidRegex(err.to_string()))?;
 
@@ -60,7 +81,7 @@ pub fn substitute(
     let mut added_newlines_before_last = 0usize;
 
     for line_idx in start_line..=end_line {
-        let Some(line_text) = buffer.line_text(line_idx) else {
+        let Some(line_text) = buffer.borrow_line_without_newline(line_idx) else {
             continue;
         };
 
@@ -113,13 +134,15 @@ pub fn substitute(
     let cursor_after = Position::new(last_modified_line + added_newlines_before_last, 0);
     let tx = Transaction::new(edits, cursor_before, cursor_after)
         .with_description(format!("s/{pattern}/{replacement}/"));
-    buffer.apply(tx)?;
 
-    Ok(SubstituteResult {
-        replacements,
-        lines_changed,
-        cursor_after,
-    })
+    Ok((
+        tx,
+        SubstituteResult {
+            replacements,
+            lines_changed,
+            cursor_after,
+        },
+    ))
 }
 
 fn resolve_line_range(

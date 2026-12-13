@@ -266,9 +266,11 @@ impl SessionStore {
             fs::create_dir_all(parent)?;
         }
 
-        // Always scrub message text before touching disk.
+        // Always scrub & bound message text before touching disk.
         let mut safe_msg = message.clone();
-        safe_msg.content = redact_sensitive_text(&safe_msg.content);
+        let redacted = redact_sensitive_text(&safe_msg.content);
+        safe_msg.content =
+            crate::bounds::truncate_with_head_tail_summary(&redacted, 64 * 1024).into_owned();
 
         let mut line = serde_json::to_string(&safe_msg)
             .map_err(|err| AgentsError::Config(format!("failed to encode JSONL message: {err}")))?;
@@ -418,6 +420,19 @@ impl SessionStore {
         Ok((ctx, loaded))
     }
 
+    /// Clears (or removes) the persisted JSONL log for `channel` when `/clear` is requested.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentsError`] if the slug is invalid or file removal fails.
+    pub fn clear_channel_log(&self, team_name: &str, channel: &str) -> Result<(), AgentsError> {
+        let path = self.channel_log_path(team_name, channel)?;
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
     /// Atomically saves [`TeamSessionManifest`] to `.agents/sessions/<team>/session_state.json`.
     ///
     /// # Errors
@@ -425,16 +440,10 @@ impl SessionStore {
     /// Returns [`AgentsError`] if serialization or atomic temp-file rename fails.
     pub fn save_manifest(&self, manifest: &TeamSessionManifest) -> Result<PathBuf, AgentsError> {
         let path = self.manifest_path(&manifest.team_name)?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
         let json = serde_json::to_string_pretty(manifest).map_err(|err| {
             AgentsError::Config(format!("failed to serialize session manifest: {err}"))
         })?;
-        let tmp_path = path.with_extension("json.tmp");
-        fs::write(&tmp_path, json)?;
-        fs::rename(&tmp_path, &path)?;
+        crate::file_tools::atomic_write_text_file(&path, &json)?;
         Ok(path)
     }
 

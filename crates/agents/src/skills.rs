@@ -410,7 +410,7 @@ pub enum SlashCommand {
         /// Remainder of the input line after the skill name.
         args: String,
     },
-    /// Switch active channel/team orchestration mode (`/mode chat|lead|debate|parallel`).
+    /// Switch active channel/team orchestration mode (`/mode chat|lead|debate|parallel|pipeline`).
     Mode(TeamMode),
     /// Connect a named agent or all compliant team members (`/connect [agent]`).
     Connect(Option<String>),
@@ -434,8 +434,8 @@ pub enum SlashCommand {
 const BUILTIN_SLASH_SPECS: [(&str, &str, Option<&str>); 7] = [
     (
         "mode",
-        "Switch team mode (chat, lead, debate, parallel)",
-        Some("<chat|lead|debate|parallel>"),
+        "Switch team mode (chat, lead, debate, parallel, pipeline)",
+        Some("<chat|lead|debate|parallel|pipeline>"),
     ),
     (
         "connect",
@@ -986,6 +986,7 @@ fn parse_team_mode_token(token: &str) -> Option<TeamMode> {
         "lead" | "lead_workers" => Some(TeamMode::Lead),
         "debate" => Some(TeamMode::Debate),
         "parallel" => Some(TeamMode::Parallel),
+        "pipeline" | "structured_pipeline" => Some(TeamMode::StructuredPipeline),
         _ => None,
     }
 }
@@ -1455,6 +1456,14 @@ Body instructions
         assert_eq!(
             parse_slash_command("/mode debate", &reg),
             Some(SlashCommand::Mode(TeamMode::Debate))
+        );
+        assert_eq!(
+            parse_slash_command("/mode pipeline", &reg),
+            Some(SlashCommand::Mode(TeamMode::StructuredPipeline))
+        );
+        assert_eq!(
+            parse_slash_command("/mode structured_pipeline", &reg),
+            Some(SlashCommand::Mode(TeamMode::StructuredPipeline))
         );
         assert_eq!(
             parse_slash_command("/connect agy", &reg),

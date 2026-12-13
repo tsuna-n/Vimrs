@@ -9,7 +9,7 @@
 //! - [`AgentManager`] is the **sole** process-spawning API in this crate and unconditionally
 //!   enforces the non-optional [`ComplianceGuard`] and [`RateGuard`] on every spawn and prompt.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +19,7 @@ use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, Implementation, InitializeRequest, LoadSessionRequest,
     McpServer, NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
     RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionId,
-    SessionNotification, SessionUpdate, StopReason, TextContent,
+    SessionNotification, SessionUpdate, StopReason, TextContent, ToolKind,
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{Agent, ByteStreams, Client};
@@ -29,7 +29,11 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+use vimrs_config::SecretRedactor;
 
+use crate::bounds::{
+    sanitize_session_update_bounds, truncate_with_head_tail_summary, MAX_ACTIVE_TURN_BYTES,
+};
 use crate::compliance::{
     looks_like_rate_limit_error, redact_sensitive_text, ApprovedLaunch, ComplianceGuard,
     OfficialProvider, RateGuard, RateGuardSnapshot,
@@ -126,10 +130,87 @@ pub enum PermissionDecision {
 pub struct PermissionRequestEvent {
     /// Name of the agent requesting permission.
     pub agent_name: String,
+    /// Working directory associated with the agent session.
+    pub working_dir: PathBuf,
     /// Full ACP permission request (session ID, tool call update, available options).
     pub request: RequestPermissionRequest,
     /// Oneshot sender used by the UI to reply with [`PermissionDecision`].
     pub respond_tx: oneshot::Sender<PermissionDecision>,
+}
+
+/// Extracts an exact `(working_dir, command)` preview from an ACP `session/request_permission`
+/// payload when the tool call represents a shell or terminal execution.
+#[must_use]
+pub fn extract_shell_command_preview(
+    request: &RequestPermissionRequest,
+    default_cwd: &Path,
+) -> Option<(PathBuf, String)> {
+    let fields = &request.tool_call.fields;
+    let is_execute_kind = matches!(fields.kind, Some(ToolKind::Execute));
+
+    let mut extracted_cwd: Option<PathBuf> = None;
+    let mut extracted_cmd: Option<String> = None;
+
+    if let Some(raw_input) = &fields.raw_input {
+        if let Some(obj) = raw_input.as_object() {
+            for cwd_key in ["cwd", "working_dir", "workdir", "directory", "dir"] {
+                if let Some(val) = obj.get(cwd_key).and_then(serde_json::Value::as_str) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        extracted_cwd = Some(PathBuf::from(trimmed));
+                        break;
+                    }
+                }
+            }
+            for cmd_key in ["command", "cmd", "script", "shell_command"] {
+                if let Some(val) = obj.get(cmd_key) {
+                    if let Some(s) = val.as_str() {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            extracted_cmd = Some(trimmed.to_owned());
+                            break;
+                        }
+                    } else if let Some(arr) = val.as_array() {
+                        let parts: Vec<&str> = arr
+                            .iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .collect();
+                        if !parts.is_empty() {
+                            extracted_cmd = Some(parts.join(" "));
+                            break;
+                        }
+                    }
+                }
+            }
+            if let (Some(cmd), Some(args_val)) = (&mut extracted_cmd, obj.get("args")) {
+                if let Some(arr) = args_val.as_array() {
+                    for arg in arr.iter().filter_map(serde_json::Value::as_str) {
+                        cmd.push(' ');
+                        cmd.push_str(arg);
+                    }
+                }
+            }
+        }
+    }
+
+    if extracted_cmd.is_none() && is_execute_kind {
+        if let Some(title) = fields.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            extracted_cmd = Some(title.to_owned());
+        }
+    }
+
+    if !is_execute_kind && extracted_cmd.is_none() {
+        return None;
+    }
+
+    let cwd = extracted_cwd.unwrap_or_else(|| default_cwd.to_path_buf());
+    let cmd = extracted_cmd.unwrap_or_else(|| {
+        fields
+            .title
+            .clone()
+            .unwrap_or_else(|| "Shell command execution".to_owned())
+    });
+    Some((cwd, cmd))
 }
 
 impl PermissionRequestEvent {
@@ -366,6 +447,7 @@ impl AcpSession {
         let exit_agent_name = agent_name.clone();
         let notif_agent_name = agent_name.clone();
         let perm_agent_name = agent_name.clone();
+        let perm_working_dir = cwd.clone();
         let notif_event_tx = event_tx.clone();
         let exit_event_tx = event_tx.clone();
 
@@ -379,7 +461,9 @@ impl AcpSession {
                 .name(task_agent_name.clone())
                 .on_receive_notification(
                     async move |notification: SessionNotification, _cx| {
-                        if let SessionUpdate::AgentMessageChunk(chunk) = &notification.update {
+                        let mut update = notification.update;
+                        sanitize_session_update_bounds(&mut update);
+                        if let SessionUpdate::AgentMessageChunk(chunk) = &update {
                             if let ContentBlock::Text(text) = &chunk.content {
                                 {
                                     let mut buf = notif_turn_text
@@ -387,6 +471,13 @@ impl AcpSession {
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     if let Some(acc) = buf.as_mut() {
                                         acc.push_str(&text.text);
+                                        if acc.len() > MAX_ACTIVE_TURN_BYTES {
+                                            *acc = truncate_with_head_tail_summary(
+                                                acc,
+                                                MAX_ACTIVE_TURN_BYTES,
+                                            )
+                                            .into_owned();
+                                        }
                                     }
                                 }
                                 if !text.text.is_empty() {
@@ -404,7 +495,7 @@ impl AcpSession {
                             .send(AgentEvent::Update {
                                 agent_name: notif_agent_name.clone(),
                                 session_id: notification.session_id.to_string(),
-                                update: Box::new(notification.update),
+                                update: Box::new(update),
                             })
                             .await;
                         Ok(())
@@ -418,6 +509,7 @@ impl AcpSession {
                         let (respond_tx, respond_rx) = oneshot::channel();
                         let event = PermissionRequestEvent {
                             agent_name: perm_agent_name.clone(),
+                            working_dir: perm_working_dir.clone(),
                             request: request.clone(),
                             respond_tx,
                         };
@@ -565,9 +657,10 @@ impl AcpSession {
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     *sink = chunk_tx;
                                 }
+                                let safe_text = SecretRedactor::redact(&text);
                                 let prompt_req = PromptRequest::new(
                                     session_id.clone(),
-                                    vec![ContentBlock::Text(TextContent::new(text))],
+                                    vec![ContentBlock::Text(TextContent::new(safe_text))],
                                 );
                                 let outcome =
                                     connection.send_request(prompt_req).block_task().await;

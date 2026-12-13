@@ -419,6 +419,7 @@ fn show_compact_header(
             (TeamMode::Lead, "Lead"),
             (TeamMode::Debate, "Debate"),
             (TeamMode::Parallel, "Parallel"),
+            (TeamMode::StructuredPipeline, "Pipeline"),
         ];
         if segmented_tabs(ui, palette, &mut mode, &items) {
             ctrl.set_team_mode(mode);

@@ -27,26 +27,38 @@ pub mod ai_team_view;
 pub mod skills_ui;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use agent_client_protocol::v1::schema::{
     ContentBlock, PlanEntryStatus, SessionUpdate, ToolCallContent,
 };
 use egui::{Color32, Rect};
-use tokio::sync::mpsc;
-use vimrs::config::Theme;
+use lru::LruCache;
+use tokio::sync::{mpsc, watch};
+use vimrs::config::{EnterpriseConfig, SecretRedactor, SecurityPolicy, Theme};
 use vimrs_agents::{
-    build_preset_team, parse_embedded_skill_invocation, parse_slash_command,
-    probe_installed_providers_fast, render_skill_injection, AgentEvent, AgentManager,
-    AgentWorktree, AuthMode, ChannelConfig, ChannelContext, CodeContext, ComplianceGuard,
-    DetectedProvider, EmbeddedMcpHost, LoginCommand, ManagedAgent, ManagedAgentPool, MessageAuthor,
-    OfficialProvider, PermissionDecision, PermissionRequestEvent, PersistedAuthorKind,
-    PolicyDecision, PolicyTable, PromptExtras, RoomEvent, RoomMcpHub, RunOutcome, SafetyLevel,
-    SessionStore, SkillRegistry, SlashCommand, StopController, TeamConfig, TeamMember, TeamMode,
-    TeamPresetId, TeamRoom, TeamSessionManifest, UserMessageRequest, WorktreeManager,
-    DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_PERMISSION_CHANNEL_CAPACITY, MAX_MESSAGES_IN_RAM,
+    build_preset_team, expand_at_file_references, extract_shell_command_preview,
+    parse_embedded_skill_invocation, parse_slash_command, probe_installed_providers_fast,
+    probe_installed_providers_verified, render_skill_injection, truncate_with_head_tail_summary,
+    AgentEvent, AgentManager, AgentTelemetrySnapshot, AgentWorktree, AgentsError, AiTeamPipeline,
+    AuthMode, CachedLspDiagnosticChecker, ChannelConfig, ChannelContext, CodeContext,
+    ComplianceGuard, CompositeDiagnosticChecker, DetectedProvider, EmbeddedMcpHost,
+    EnterpriseCoderModel, EnterpriseEndpointClient, EnterprisePlannerModel,
+    EnterpriseReviewerModel, LoginCommand, LspDiagnosticEntry, ManagedAgent, ManagedAgentPool,
+    MessageAuthor, OfficialProvider, PendingShellApproval, PermissionDecision,
+    PermissionRequestEvent, PersistedAuthorKind, PersistedMessage, PipelineOutcome,
+    PolicyDecision, PolicyTable, PromptExtras, RoomEvent, RoomMcpHub, RoomMessage, RunOutcome,
+    SafetyLevel, SessionStore, ShellApprovalDecision, ShellExecutionGate, SkillDiscoveryReport,
+    SkillRegistry, SlashCommand, StagedDiffStore, StopController, SubtaskStatus, TeamConfig,
+    TeamMember, TeamMode, TeamPresetId, TeamRoom, TeamSessionManifest, ToolOutputRing,
+    ToolRegistry, UserMessageRequest, WorkspaceRepoMap, WorktreeManager,
+    DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_PERMISSION_CHANNEL_CAPACITY,
+    DEFAULT_SHELL_GATE_CHANNEL_CAPACITY, MAX_ACTIVE_TURN_BYTES, MAX_CHANNEL_RAM_BYTES,
+    MAX_MESSAGES_IN_RAM, MAX_TOOL_OUTPUT_BYTES,
 };
 
 use crate::agents_panel::ai_team_chat::ComposerAutocompleteState;
@@ -59,6 +71,16 @@ use crate::agents_panel::ai_team_view::{
 };
 use crate::agents_panel::skills_ui::{show_skill_preview_modal, SkillsUiState};
 use crate::ui_theme::{apply_egui_theme_visuals, member_text_color, AiPalette};
+use crate::worker_pool::UiWorkerPool;
+
+/// Bounded capacity for async background events sent to the AI Team UI frame loop.
+const UI_EVENT_CHANNEL_CAP: usize = 256;
+/// Bounded capacity for the ordered disk persistence worker queue.
+const PERSISTENCE_CHANNEL_CAP: usize = 256;
+/// Maximum active task/plan entries retained across agents.
+const MAX_PLAN_ITEMS: usize = 200;
+/// Bounded LRU capacity for cached tool card file-existence lookups.
+const TOOL_PATH_CACHE_CAP: usize = 256;
 
 /// Action emitted by [`AiTeamController::show`] for the host editor (`app.rs`) to execute.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -726,7 +748,13 @@ pub enum MemberRuntimeStatus {
     Error(String),
 }
 
-/// Pending ACP `session/request_permission` card waiting for user approval.
+enum PendingPermissionSource {
+    Acp(Box<PermissionRequestEvent>),
+    ShellGate(PendingShellApproval),
+}
+
+/// Pending ACP `session/request_permission` or human-in-the-loop `run_command` card waiting for
+/// explicit user confirmation.
 pub struct PendingPermissionCard {
     /// Monotonic card ID.
     pub id: u64,
@@ -734,10 +762,35 @@ pub struct PendingPermissionCard {
     pub agent_name: String,
     /// Tool call title.
     pub tool_title: String,
-    /// Optional preview of tool call input parameters.
+    /// Optional preview of tool call input parameters or rationale.
     pub detail_preview: String,
-    /// Underlying permission event carrying the `oneshot` responder.
-    event: PermissionRequestEvent,
+    /// Exact working directory associated with the requested command/tool.
+    pub working_dir: PathBuf,
+    /// Exact shell command string when this card gates a shell execution (`run_command` / `Execute`).
+    pub shell_command: Option<String>,
+    /// Underlying permission/shell-gate event carrying the `oneshot` responder.
+    source: PendingPermissionSource,
+}
+
+impl PendingPermissionCard {
+    fn respond(self, decision: PermissionDecision) {
+        match self.source {
+            PendingPermissionSource::Acp(event) => {
+                let _ = event.respond(decision);
+            }
+            PendingPermissionSource::ShellGate(pending) => {
+                let gate_decision = match decision {
+                    PermissionDecision::Allow | PermissionDecision::AllowAlways => {
+                        ShellApprovalDecision::ApproveOnce
+                    }
+                    PermissionDecision::Deny | PermissionDecision::DenyAlways => {
+                        ShellApprovalDecision::Deny
+                    }
+                };
+                let _ = pending.respond(gate_decision);
+            }
+        }
+    }
 }
 
 /// Autocomplete suggestion for the `@` mention composer popup.
@@ -926,15 +979,36 @@ fn find_in_path(bin: &str) -> Option<PathBuf> {
 struct PendingAutoConnect {
     spec: vimrs_agents::AgentSpec,
     name: String,
-    cwd: PathBuf,
-    worktree: Option<AgentWorktree>,
+    use_worktree: bool,
     resume_id: Option<String>,
+}
+
+enum PersistJob {
+    AppendRoomMessage {
+        store: SessionStore,
+        team_name: String,
+        message: RoomMessage,
+    },
+    SaveManifest {
+        store: SessionStore,
+        manifest: TeamSessionManifest,
+    },
+    ClearChannel {
+        store: SessionStore,
+        team_name: String,
+        channel: String,
+    },
 }
 
 enum UiAsyncMessage {
     Agent(AgentEvent),
     Room(RoomEvent),
     Permission(Box<PermissionRequestEvent>),
+    ShellApproval(Box<PendingShellApproval>),
+    SecurityNotice {
+        channel: String,
+        notice: String,
+    },
     MemberConnected {
         name: String,
         version: String,
@@ -949,6 +1023,32 @@ enum UiAsyncMessage {
     RunDone {
         channel: String,
         summary_text: String,
+    },
+    PipelineProgress {
+        channel: String,
+        role: String,
+        detail: String,
+    },
+    PipelineDone {
+        channel: String,
+        summary_markdown: String,
+        is_error: bool,
+    },
+    SkillsDiscovered(SkillRegistry),
+    ProvidersDetected(Vec<DetectedProvider>),
+    TeamsDiscovered(Vec<PathBuf>),
+    TeamSaved {
+        file_name: Result<String, String>,
+    },
+    WorkspaceLoaded {
+        team_name: String,
+        manifest: Option<TeamSessionManifest>,
+        restored_channels: Vec<(String, u64, VecDeque<PersistedMessage>)>,
+    },
+    ToolCardPathResolved {
+        channel: String,
+        card_id: String,
+        path: PathBuf,
     },
 }
 
@@ -989,25 +1089,31 @@ pub struct AiTeamController {
 
     /// Non-optional mandatory Compliance Guard (`policies.toml` + `RateGuard`).
     pub(crate) compliance: Arc<ComplianceGuard>,
-    /// Auto-detected locally installed official CLIs (`probe_installed_providers_fast`).
+    /// Auto-detected locally installed official CLIs (`probe_installed_providers_*`).
     pub(crate) detected_providers: Vec<DetectedProvider>,
     /// Active team configuration.
     pub(crate) team: TeamConfig,
     /// Active channel name (without `#`).
     pub(crate) active_channel: String,
-    /// Isolated bounded timelines per channel (max 500 entries in RAM each).
+    /// Isolated bounded timelines per channel (max 500 entries and 2 MiB RAM each).
     pub(crate) timelines: HashMap<String, VecDeque<TimelineEntry>>,
+    /// Tracks approximate RAM weight per channel timeline to keep memory strictly bounded.
+    timeline_bytes: HashMap<String, usize>,
     /// Evicted entry counters per channel.
     pub(crate) evicted_counts: HashMap<String, u64>,
-    /// Live streaming buffers keyed by `(channel_lower, agent_lower)`.
+    /// Live streaming buffers keyed by `(channel_lower, agent_lower)` (each <= 256 KiB).
     pub(crate) streaming_buffers: HashMap<(String, String), String>,
+    /// Bounded ring buffer of tool execution outputs truncated to <= 8 KiB each.
+    pub(crate) tool_logs: ToolOutputRing,
+    /// Bounded LRU cache of resolved tool card paths.
+    tool_path_cache: Arc<Mutex<LruCache<String, Option<PathBuf>>>>,
     /// Next timeline entry ID.
     next_entry_id: u64,
     /// Pending ACP permission request cards.
     pub(crate) pending_permissions: Vec<PendingPermissionCard>,
     /// Next permission card ID.
     next_perm_id: u64,
-    /// Plan / task entries reported via ACP `SessionUpdate::Plan`.
+    /// Plan / task entries reported via ACP `SessionUpdate::Plan` (bounded to 200 items).
     pub(crate) plan_items: Vec<PlanTaskItem>,
     /// Member runtime connection status map.
     pub(crate) member_status: HashMap<String, MemberRuntimeStatus>,
@@ -1045,32 +1151,78 @@ pub struct AiTeamController {
     /// Short transient banner/toast message shown inside the AI Team header.
     pub(crate) status_notice: Option<String>,
 
-    /// Lazily initialized Tokio runtime (created ONLY when connecting/running agents).
-    runtime: Option<tokio::runtime::Runtime>,
+    /// Shared bounded Tokio worker pool (replaces per-controller runtime).
+    worker_pool: Option<Arc<UiWorkerPool>>,
+    /// Enables off-thread async disk/scan offload (true in GUI app, false in standalone sync tests).
+    pool_offload_io: bool,
     /// Shared embedded `rmcp` room hub (created lazily on first runtime use).
     pub(crate) mcp_hub: Option<Arc<RoomMcpHub>>,
-    /// Running loopback embedded `rmcp` server host.
-    mcp_host: Option<EmbeddedMcpHost>,
+    /// Async-initialized loopback embedded `rmcp` server host.
+    mcp_host: Arc<tokio::sync::Mutex<Option<EmbeddedMcpHost>>>,
+    /// Tracks whether `persistent_room` has already hydrated historical JSONL messages.
+    room_hydrated: Arc<AtomicBool>,
     /// Persistent [`TeamRoom`] per active team preserving multi-turn channel memory.
     persistent_room: Option<Arc<tokio::sync::Mutex<TeamRoom>>>,
     /// Connected live `ManagedAgent` pool shared with the async orchestrator.
     agent_pool: Arc<Mutex<HashMap<String, Arc<ManagedAgent>>>>,
-    /// Cooperative Stop All handle (`:AgentStop` and `/stop`).
-    stop_controller: StopController,
-    /// True while a routed prompt run is actively executing.
+    /// Shared cooperative Stop All handle (`:AgentStop`, `/stop`, and `VimrsApp.single_agent_stop`).
+    stop_controller: Arc<StopController>,
+    /// True while a routed prompt run or structured pipeline is actively executing.
     pub(crate) is_running: bool,
-    /// Inbound queue from background async tasks to the GUI frame loop.
-    ui_rx: Option<std::sync::mpsc::Receiver<UiAsyncMessage>>,
-    /// Sender cloned into background tasks.
-    ui_tx: Option<std::sync::mpsc::Sender<UiAsyncMessage>>,
+    /// Active structured [`AiTeamPipeline`] background task handle (aborted on shutdown/drop).
+    pipeline_task: Option<tokio::task::JoinHandle<()>>,
+    /// Sender backing the active pipeline's live telemetry stream so `stop_all()` clears it immediately.
+    pipeline_telemetry_tx: Option<watch::Sender<AgentTelemetrySnapshot>>,
+    /// Cached `egui::Context` woken when background shell-gate approval cards arrive.
+    wake_ctx: Arc<Mutex<Option<egui::Context>>>,
+    /// Bounded inbound queue from background async tasks to the GUI frame loop.
+    ui_rx: mpsc::Receiver<UiAsyncMessage>,
+    /// Bounded sender cloned into background tasks.
+    ui_tx: mpsc::Sender<UiAsyncMessage>,
+    /// Ordered bounded persistence queue (`append_room_message` / `save_manifest` / `clear_channel_log`).
+    persist_tx: Option<mpsc::Sender<PersistJob>>,
+    /// Set when background discovery updates skills so `app.rs` can sync UI counters.
+    skills_dirty: bool,
+    /// Active enterprise file/secret [`SecurityPolicy`] propagated from layered config.
+    security_policy: SecurityPolicy,
+    /// Active enterprise endpoint & per-role model configuration.
+    enterprise_config: EnterpriseConfig,
+    /// Human-in-the-loop execution gate guarding MCP and Reviewer `run_command` tool calls.
+    shell_gate: Option<ShellExecutionGate>,
+    /// Background forwarder pumping `PendingShellApproval` requests to `ui_tx`.
+    shell_gate_fwd_task: Option<tokio::task::JoinHandle<()>>,
+    /// Shared in-memory staged inline diff store coordinated with the editor UI and MCP `patch_file`.
+    staged_diffs: Arc<RwLock<StagedDiffStore>>,
+    /// Shared incremental Tree-sitter RepoMap shared with `RoomMcpHub` and `AiTeamPipeline`.
+    repo_map: WorkspaceRepoMap,
+    /// Live LSP diagnostic cache bridged into `CompositeDiagnosticChecker` alongside Tree-sitter.
+    lsp_diagnostics: Arc<CachedLspDiagnosticChecker>,
+    /// Live turn/step counter for the floating telemetry bar during AI Team runs.
+    active_step: u32,
+    /// Latest active tool or agent phase description for the floating telemetry bar.
+    active_tool_label: Option<String>,
+    /// Optional lock-free telemetry stream from a running [`vimrs_agents::SingleAgentToolLoop`] or [`AiTeamPipeline`].
+    single_agent_telemetry: Option<watch::Receiver<AgentTelemetrySnapshot>>,
+}
+
+impl Drop for AiTeamController {
+    fn drop(&mut self) {
+        if let Some(task) = self.shell_gate_fwd_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.pipeline_task.take() {
+            task.abort();
+        }
+        self.stop_controller.stop_all();
+        self.shutdown_all_agents();
+    }
 }
 
 impl AiTeamController {
     /// Creates a new [`AiTeamController`] with **zero background threads** and **0% idle CPU**.
     ///
-    /// Automatically detects locally installed official CLIs via [`probe_installed_providers_fast`]
-    /// and builds a compliant starter team from installed providers (`SmartAuto`), while scanning
-    /// local `SKILL.md` skills from workspace and user directories.
+    /// Note: synchronous constructor preserved for standalone headless tests; GUI startup uses
+    /// [`Self::new_with_pool`] so workspace skills, manifests, and chat logs load off-thread.
     #[must_use]
     pub fn new(workspace_root: PathBuf) -> Self {
         let policies = PolicyTable::load_default()
@@ -1107,6 +1259,9 @@ impl AiTeamController {
             .find(|d| d.is_ready_for_orchestration())
             .map_or(OfficialProvider::OpenCode, |d| d.provider);
 
+        let (ui_tx, ui_rx) = mpsc::channel(UI_EVENT_CHANNEL_CAP);
+        let path_cap = NonZeroUsize::new(TOOL_PATH_CACHE_CAP).unwrap_or(NonZeroUsize::MIN);
+
         let mut controller = Self {
             workspace_open: false,
             menu_open: false,
@@ -1128,8 +1283,11 @@ impl AiTeamController {
             team: default_team,
             active_channel,
             timelines: HashMap::new(),
+            timeline_bytes: HashMap::new(),
             evicted_counts: HashMap::new(),
             streaming_buffers: HashMap::new(),
+            tool_logs: ToolOutputRing::default(),
+            tool_path_cache: Arc::new(Mutex::new(LruCache::new(path_cap))),
             next_entry_id: 1,
             pending_permissions: Vec::new(),
             next_perm_id: 1,
@@ -1157,28 +1315,304 @@ impl AiTeamController {
                 false,
             ),
             status_notice: None,
-            runtime: None,
+            worker_pool: None,
+            pool_offload_io: false,
             mcp_hub: None,
-            mcp_host: None,
+            mcp_host: Arc::new(tokio::sync::Mutex::new(None)),
+            room_hydrated: Arc::new(AtomicBool::new(false)),
             persistent_room: None,
             agent_pool: Arc::new(Mutex::new(HashMap::new())),
-            stop_controller: StopController::new(),
+            stop_controller: Arc::new(StopController::new()),
             is_running: false,
-            ui_rx: None,
-            ui_tx: None,
+            pipeline_task: None,
+            pipeline_telemetry_tx: None,
+            wake_ctx: Arc::new(Mutex::new(None)),
+            ui_rx,
+            ui_tx,
+            persist_tx: None,
+            skills_dirty: false,
+            security_policy: SecurityPolicy::default(),
+            enterprise_config: EnterpriseConfig::default(),
+            shell_gate: None,
+            shell_gate_fwd_task: None,
+            staged_diffs: Arc::new(RwLock::new(StagedDiffStore::new())),
+            repo_map: WorkspaceRepoMap::default(),
+            lsp_diagnostics: Arc::new(CachedLspDiagnosticChecker::new()),
+            active_step: 0,
+            active_tool_label: None,
+            single_agent_telemetry: None,
         };
         controller.sync_member_statuses_from_policy();
         controller.restore_persisted_channels();
         controller
     }
 
-    /// Updates the workspace root (e.g. when the user opens a file in another folder) and reloads
-    /// workspace-scoped local skills and saved team discovery.
+    /// Creates a non-blocking [`AiTeamController`] attached to `pool`, performing **zero**
+    /// synchronous disk scans, JSONL loads, or CLI probes on the UI thread at startup.
+    #[must_use]
+    pub fn new_with_pool(workspace_root: PathBuf, pool: Arc<UiWorkerPool>) -> Self {
+        let policies = PolicyTable::load_default()
+            .or_else(|_| PolicyTable::bundled_default())
+            .unwrap_or(PolicyTable {
+                schema_version: 1,
+                rate_guard: vimrs_agents::RateGuardDefaults::default(),
+                rules: Vec::new(),
+            });
+        let compliance = Arc::new(ComplianceGuard::new(policies));
+        let default_team = build_preset_team(TeamPresetId::SmartAuto, &[], SafetyLevel::Standard);
+        let active_channel = default_team
+            .channels
+            .first()
+            .map(|c| c.normalized_name().to_string())
+            .unwrap_or_else(|| "general".to_string());
+        let session_store = SessionStore::new(workspace_root.clone());
+        let session_manifest = TeamSessionManifest::new(&default_team.name, &active_channel);
+        let (ui_tx, ui_rx) = mpsc::channel(UI_EVENT_CHANNEL_CAP);
+        let path_cap = NonZeroUsize::new(TOOL_PATH_CACHE_CAP).unwrap_or(NonZeroUsize::MIN);
+
+        let mut controller = Self {
+            workspace_open: false,
+            menu_open: false,
+            overlay: AiTeamOverlay::None,
+            wizard: NewTeamWizard::default(),
+            docked: true,
+            drawer_width_px: DEFAULT_DRAWER_WIDTH,
+            rendered_drawer_width_px: None,
+            drawer_focused: false,
+            last_panel_rect: None,
+            header_menu_anchor: None,
+            active_tab: AiTeamTab::Chat,
+            team_switcher_open: false,
+            team_switcher_anchor: None,
+            auto_connect: true,
+            last_applied_theme: None,
+            compliance,
+            detected_providers: Vec::new(),
+            team: default_team,
+            active_channel,
+            timelines: HashMap::new(),
+            timeline_bytes: HashMap::new(),
+            evicted_counts: HashMap::new(),
+            streaming_buffers: HashMap::new(),
+            tool_logs: ToolOutputRing::default(),
+            tool_path_cache: Arc::new(Mutex::new(LruCache::new(path_cap))),
+            next_entry_id: 1,
+            pending_permissions: Vec::new(),
+            next_perm_id: 1,
+            plan_items: Vec::new(),
+            member_status: HashMap::new(),
+            composer_text: String::new(),
+            composer_target: ComposerTarget::Auto,
+            target_menu_open: false,
+            composer_autocomplete: ComposerAutocompleteState::default(),
+            focus_composer_next_frame: false,
+            attached_context: None,
+            skills: SkillRegistry::from_report(SkillDiscoveryReport::default()),
+            skills_ui: SkillsUiState::default(),
+            workspace_root,
+            session_store,
+            session_manifest,
+            active_worktrees: HashMap::new(),
+            discovered_teams: Vec::new(),
+            add_member_draft: WizardMemberDraft::new(
+                OfficialProvider::OpenCode.binary_name(),
+                "Reviewer",
+                OfficialProvider::OpenCode,
+                OfficialProvider::OpenCode.default_safe_auth(),
+                "#EC4899",
+                false,
+            ),
+            status_notice: None,
+            worker_pool: None,
+            pool_offload_io: true,
+            mcp_hub: None,
+            mcp_host: Arc::new(tokio::sync::Mutex::new(None)),
+            room_hydrated: Arc::new(AtomicBool::new(false)),
+            persistent_room: None,
+            agent_pool: Arc::new(Mutex::new(HashMap::new())),
+            stop_controller: Arc::new(StopController::new()),
+            is_running: false,
+            pipeline_task: None,
+            pipeline_telemetry_tx: None,
+            wake_ctx: Arc::new(Mutex::new(None)),
+            ui_rx,
+            ui_tx,
+            persist_tx: None,
+            skills_dirty: false,
+            security_policy: SecurityPolicy::default(),
+            enterprise_config: EnterpriseConfig::default(),
+            shell_gate: None,
+            shell_gate_fwd_task: None,
+            staged_diffs: Arc::new(RwLock::new(StagedDiffStore::new())),
+            repo_map: WorkspaceRepoMap::default(),
+            lsp_diagnostics: Arc::new(CachedLspDiagnosticChecker::new()),
+            active_step: 0,
+            active_tool_label: None,
+            single_agent_telemetry: None,
+        };
+        controller.sync_member_statuses_from_policy();
+        controller.set_worker_pool(pool);
+        controller.refresh_detected_providers();
+        controller.reload_skills();
+        controller.refresh_discovered_teams();
+        controller.restore_persisted_channels_async();
+        controller
+    }
+
+    /// Attaches the shared [`UiWorkerPool`] and starts the ordered bounded persistence actor.
+    pub fn set_worker_pool(&mut self, pool: Arc<UiWorkerPool>) {
+        self.pool_offload_io = true;
+        if self.persist_tx.is_none() {
+            let (tx, mut rx) = mpsc::channel::<PersistJob>(PERSISTENCE_CHANNEL_CAP);
+            let dispatcher = pool.dispatcher();
+            pool.spawn(async move {
+                while let Some(job) = rx.recv().await {
+                    let _ = dispatcher
+                        .spawn_blocking_io(move || match job {
+                            PersistJob::AppendRoomMessage {
+                                store,
+                                team_name,
+                                message,
+                            } => {
+                                let _ = store.append_room_message(&team_name, &message);
+                            }
+                            PersistJob::SaveManifest { store, manifest } => {
+                                let _ = store.save_manifest(&manifest);
+                            }
+                            PersistJob::ClearChannel {
+                                store,
+                                team_name,
+                                channel,
+                            } => {
+                                let _ = store.clear_channel_log(&team_name, &channel);
+                            }
+                        })
+                        .await;
+                }
+            });
+            self.persist_tx = Some(tx);
+        }
+        self.worker_pool = Some(pool);
+    }
+
+    fn worker_handle(&mut self) -> Option<Arc<UiWorkerPool>> {
+        if let Some(pool) = &self.worker_pool {
+            return Some(Arc::clone(pool));
+        }
+        let built = UiWorkerPool::new().ok().map(Arc::new)?;
+        self.worker_pool = Some(Arc::clone(&built));
+        Some(built)
+    }
+
+    /// Updates the workspace root (e.g. when the user opens a file in another folder), resets the
+    /// shared [`WorkspaceRepoMap`] and [`RoomMcpHub`] root cleanly, and reloads workspace-scoped
+    /// local skills and saved team discovery asynchronously when pooled.
     pub fn set_workspace_root(&mut self, root: PathBuf) {
         self.session_store = SessionStore::new(root.clone());
-        self.workspace_root = root;
+        self.workspace_root = root.clone();
+        self.repo_map = WorkspaceRepoMap::default();
+        if let Some(hub) = &self.mcp_hub {
+            hub.set_workspace_root(root);
+            hub.set_repo_map(self.repo_map.clone());
+        }
+        if let Ok(mut cache) = self.tool_path_cache.lock() {
+            cache.clear();
+        }
         self.reload_skills();
         self.refresh_discovered_teams();
+    }
+
+    /// Returns a cloned handle to the shared incremental [`WorkspaceRepoMap`].
+    #[must_use]
+    pub fn repo_map(&self) -> WorkspaceRepoMap {
+        self.repo_map.clone()
+    }
+
+    /// Incrementally updates `path` in the shared [`WorkspaceRepoMap`] off the UI thread via
+    /// [`UiWorkerPool::spawn_blocking_compute_supervised`].
+    ///
+    /// Checks `path.exists()` inside the background worker (never on the UI thread) so deleted
+    /// paths delivered by [`crate::watcher::FileWatcher`] cleanly evict stale entries from both
+    /// the RepoMap and the live LSP diagnostics cache.
+    pub fn notify_file_modified(&self, path: PathBuf) {
+        let repo_map = self.repo_map.clone();
+        let lsp_diagnostics = Arc::clone(&self.lsp_diagnostics);
+        let root = self.workspace_root.clone();
+        let policy = self.security_policy.clone();
+        if let Some(pool) = &self.worker_pool {
+            pool.spawn_blocking_compute_supervised("repo-map-update", move || {
+                if path.exists() {
+                    let _ = repo_map.on_file_modified(&root, &path, None, &policy);
+                } else {
+                    let _ = repo_map.remove_file(&root, &path);
+                    lsp_diagnostics.clear_file(&path);
+                }
+            });
+        } else if !self.pool_offload_io {
+            if path.exists() {
+                let _ = repo_map.on_file_modified(&root, &path, None, &policy);
+            } else {
+                let _ = repo_map.remove_file(&root, &path);
+                lsp_diagnostics.clear_file(&path);
+            }
+        }
+    }
+
+    /// Incrementally evicts a deleted `path` from the shared [`WorkspaceRepoMap`] and cached LSP
+    /// diagnostics off the UI thread via [`UiWorkerPool::spawn_blocking_compute_supervised`].
+    pub fn notify_file_removed(&self, path: PathBuf) {
+        let repo_map = self.repo_map.clone();
+        let lsp_diagnostics = Arc::clone(&self.lsp_diagnostics);
+        let root = self.workspace_root.clone();
+        if let Some(pool) = &self.worker_pool {
+            pool.spawn_blocking_compute_supervised("repo-map-remove", move || {
+                let _ = repo_map.remove_file(&root, &path);
+                lsp_diagnostics.clear_file(&path);
+            });
+        } else if !self.pool_offload_io {
+            let _ = repo_map.remove_file(&root, &path);
+            lsp_diagnostics.clear_file(&path);
+        }
+    }
+
+    /// Replaces cached live LSP diagnostics for `path` in the shared [`CachedLspDiagnosticChecker`]
+    /// bridged into [`CompositeDiagnosticChecker`] alongside Tree-sitter diagnostics.
+    pub fn sync_lsp_diagnostics(&self, path: PathBuf, entries: Vec<LspDiagnosticEntry>) {
+        self.lsp_diagnostics.set_diagnostics(path, entries);
+    }
+
+    /// Clears cached live LSP diagnostics for `path`.
+    pub fn clear_lsp_diagnostics(&self, path: &Path) {
+        self.lsp_diagnostics.clear_file(path);
+    }
+
+    /// Returns a cloned `Arc` handle to the shared [`CachedLspDiagnosticChecker`].
+    #[must_use]
+    pub fn lsp_diagnostics(&self) -> Arc<CachedLspDiagnosticChecker> {
+        Arc::clone(&self.lsp_diagnostics)
+    }
+
+    /// Connects a shared [`StopController`] (such as `VimrsApp.single_agent_stop`) so
+    /// editor-wide `Ctrl+C` / `Esc` abort actions cancel both ACP team runs and structured
+    /// [`AiTeamPipeline`] executions.
+    pub fn set_stop_controller(&mut self, stop: Arc<StopController>) {
+        self.stop_controller = stop;
+    }
+
+    /// Returns a cloned `Arc` handle to the active [`StopController`].
+    #[must_use]
+    pub fn stop_controller(&self) -> Arc<StopController> {
+        Arc::clone(&self.stop_controller)
+    }
+
+    fn record_wake_context(&self, ctx: &egui::Context) {
+        let mut guard = self
+            .wake_ctx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(ctx.clone());
+        }
     }
 
     /// Returns the number of pending ACP permission requests awaiting user approval.
@@ -1390,8 +1824,20 @@ impl AiTeamController {
         false
     }
 
-    /// Reloads all local `SKILL.md` skills from workspace and user directories.
+    /// Reloads all local `SKILL.md` skills asynchronously on [`UiWorkerPool`] when attached,
+    /// or synchronously in standalone unit tests.
     pub fn reload_skills(&mut self) -> usize {
+        if self.pool_offload_io {
+            if let Some(pool) = &self.worker_pool {
+                let root = self.workspace_root.clone();
+                let tx = self.ui_tx.clone();
+                pool.spawn_blocking_io(move || {
+                    let registry = SkillRegistry::discover(Some(&root));
+                    let _ = tx.try_send(UiAsyncMessage::SkillsDiscovered(registry));
+                });
+                return self.skills.len();
+            }
+        }
         let count = self.skills.reload(Some(&self.workspace_root));
         self.skills_ui.prune_missing(&self.skills);
         count
@@ -1403,14 +1849,34 @@ impl AiTeamController {
         &self.skills
     }
 
+    /// Returns and resets the dirty flag indicating background skill discovery updated the
+    /// registry since the previous frame.
+    pub fn take_skills_dirty(&mut self) -> bool {
+        let dirty = self.skills_dirty;
+        self.skills_dirty = false;
+        dirty
+    }
+
     /// Returns the auto-detected local CLI providers.
     #[must_use]
     pub fn detected_providers(&self) -> &[DetectedProvider] {
         &self.detected_providers
     }
 
-    /// Re-scans `PATH` for official CLI binaries (fast synchronous scan, 0% idle CPU).
+    /// Probes installed CLI providers asynchronously via `probe_installed_providers_verified` on
+    /// [`UiWorkerPool`] when attached, or synchronously in standalone tests.
     pub fn refresh_detected_providers(&mut self) {
+        if self.pool_offload_io {
+            if let Some(pool) = &self.worker_pool {
+                let compliance = Arc::clone(&self.compliance);
+                let tx = self.ui_tx.clone();
+                pool.spawn_io(async move {
+                    let detected = probe_installed_providers_verified(&compliance).await;
+                    let _ = tx.try_send(UiAsyncMessage::ProvidersDetected(detected));
+                });
+                return;
+            }
+        }
         self.detected_providers = probe_installed_providers_fast(&self.compliance);
     }
 
@@ -1470,6 +1936,15 @@ impl AiTeamController {
     pub fn stop_all(&mut self) {
         self.stop_controller.stop_all();
         self.is_running = false;
+        self.active_step = 0;
+        self.active_tool_label = None;
+        if let Some(tx) = self.pipeline_telemetry_tx.take() {
+            let mut snap = tx.borrow().clone();
+            snap.active = false;
+            snap.active_tool = None;
+            snap.cancelled = true;
+            let _ = tx.send(snap);
+        }
         self.streaming_buffers.clear();
         {
             let pool = self
@@ -1488,6 +1963,26 @@ impl AiTeamController {
         let ch = self.active_channel.clone();
         self.push_system_entry(&ch, "Stopped all active agents (Stop All).");
         self.status_notice = Some("Stopped all active agents.".to_string());
+    }
+
+    /// Quietly cancels and shuts down all active agents without mutating UI timelines (for app exit).
+    pub fn shutdown_on_exit(&mut self) {
+        if let Some(task) = self.pipeline_task.take() {
+            task.abort();
+        }
+        self.stop_controller.stop_all();
+        self.is_running = false;
+        self.active_step = 0;
+        self.active_tool_label = None;
+        if let Some(tx) = self.pipeline_telemetry_tx.take() {
+            let mut snap = tx.borrow().clone();
+            snap.active = false;
+            snap.active_tool = None;
+            snap.cancelled = true;
+            let _ = tx.send(snap);
+        }
+        self.streaming_buffers.clear();
+        self.shutdown_all_agents();
     }
 
     /// Toggles Safe Mode pause / resume.
@@ -1527,8 +2022,8 @@ impl AiTeamController {
                 false
             };
             if !locked {
-                if let Some(rt) = self.runtime.as_ref() {
-                    rt.spawn(async move {
+                if let Some(pool) = &self.worker_pool {
+                    pool.spawn(async move {
                         let mut room = room_arc.lock().await;
                         room.set_mode(None, mode);
                     });
@@ -1545,7 +2040,18 @@ impl AiTeamController {
     pub(crate) fn select_channel(&mut self, channel: &str) {
         self.active_channel = channel.trim().trim_start_matches('#').to_string();
         self.session_manifest.active_channel = self.active_channel.clone();
-        let _ = self.session_store.save_manifest(&self.session_manifest);
+        self.enqueue_manifest_save();
+    }
+
+    fn enqueue_manifest_save(&self) {
+        if let Some(ptx) = &self.persist_tx {
+            let _ = ptx.try_send(PersistJob::SaveManifest {
+                store: self.session_store.clone(),
+                manifest: self.session_manifest.clone(),
+            });
+        } else {
+            let _ = self.session_store.save_manifest(&self.session_manifest);
+        }
     }
 
     pub(crate) fn insert_skill_into_composer(&mut self, skill_name: &str) {
@@ -1668,8 +2174,34 @@ impl AiTeamController {
         true
     }
 
-    /// Saves the active team configuration to `.agents/teams/<name>.toml` in the workspace.
+    /// Saves the active team configuration to `.agents/teams/<name>.toml` off the UI thread when
+    /// pooled, or synchronously in standalone tests.
     pub fn save_current_team(&mut self) {
+        if self.pool_offload_io {
+            if let Some(pool) = &self.worker_pool {
+                let team = self.team.clone();
+                let root = self.workspace_root.clone();
+                let tx = self.ui_tx.clone();
+                pool.spawn_blocking_io(move || {
+                    let res = match team.save_to_workspace(&root) {
+                        Ok(path) => {
+                            let name = path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("team.toml")
+                                .to_owned();
+                            if let Ok(list) = TeamConfig::list_in_workspace(&root) {
+                                let _ = tx.try_send(UiAsyncMessage::TeamsDiscovered(list));
+                            }
+                            Ok(name)
+                        }
+                        Err(err) => Err(err.to_string()),
+                    };
+                    let _ = tx.try_send(UiAsyncMessage::TeamSaved { file_name: res });
+                });
+                return;
+            }
+        }
         match self.team.save_to_workspace(&self.workspace_root) {
             Ok(path) => {
                 self.refresh_discovered_teams();
@@ -1688,8 +2220,8 @@ impl AiTeamController {
     fn shutdown_agent_arc(&self, agent: Arc<ManagedAgent>) {
         agent.cancel();
         if let Ok(owned) = Arc::try_unwrap(agent) {
-            if let Some(rt) = self.runtime.as_ref() {
-                rt.spawn(async move {
+            if let Some(pool) = self.worker_pool.as_ref() {
+                pool.spawn(async move {
                     owned.shutdown().await;
                 });
             }
@@ -1731,63 +2263,165 @@ impl AiTeamController {
         find_in_path(&member.command).is_some()
     }
 
-    /// Lazily starts the lightweight Tokio runtime and embedded `rmcp` loopback host.
-    fn ensure_runtime_and_mcp(&mut self) -> Result<&tokio::runtime::Runtime, String> {
-        if self.ui_tx.is_none() {
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.ui_tx = Some(tx);
-            self.ui_rx = Some(rx);
+    /// Connects a shared [`StagedDiffStore`] so MCP `patch_file` / `read_file` coordinate directly
+    /// with the editor's inline diff overlay.
+    pub fn set_staged_diffs(&mut self, store: Arc<RwLock<StagedDiffStore>>) {
+        if let Some(hub) = &self.mcp_hub {
+            hub.set_staged_diffs(Arc::clone(&store));
         }
-        if self.runtime.is_none() {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .thread_name("vimrs-agents")
-                .enable_all()
-                .build()
-                .map_err(|err| format!("Failed to initialize async runtime: {err}"))?;
-            self.runtime = Some(rt);
-        }
-        if self.mcp_hub.is_none() {
-            self.mcp_hub = Some(Arc::new(RoomMcpHub::new(
-                self.team.clone(),
-                Arc::clone(&self.compliance),
-            )));
-        }
-        if self.mcp_host.is_none() {
-            if let (Some(rt), Some(hub)) = (self.runtime.as_ref(), self.mcp_hub.as_ref()) {
-                match rt.block_on(EmbeddedMcpHost::start_loopback(Arc::clone(hub))) {
-                    Ok(host) => self.mcp_host = Some(host),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "failed to start embedded MCP loopback host");
-                    }
-                }
-            }
-        }
-        self.runtime
-            .as_ref()
-            .ok_or_else(|| "async runtime unavailable".to_string())
+        self.staged_diffs = store;
     }
 
-    /// Returns (or lazily initializes & hydrates from JSONL) the persistent [`TeamRoom`]
-    /// for the active team so multi-turn memory persists across prompts.
+    /// Attaches a live `watch` telemetry receiver from an active single-agent tool loop.
+    pub fn set_single_agent_telemetry(
+        &mut self,
+        rx: Option<watch::Receiver<AgentTelemetrySnapshot>>,
+    ) {
+        self.single_agent_telemetry = rx;
+    }
+
+    /// Returns `true` while either an AI Team run or a single-agent tool loop is active.
+    #[must_use]
+    pub fn is_task_running(&self) -> bool {
+        self.is_running
+            || self
+                .single_agent_telemetry
+                .as_ref()
+                .is_some_and(|rx| rx.borrow().active)
+    }
+
+    /// Returns a lock-free [`AgentTelemetrySnapshot`] for rendering the floating Live Telemetry Bar.
+    #[must_use]
+    pub fn live_telemetry(&self) -> AgentTelemetrySnapshot {
+        let (staged_files, staged_hunks) = {
+            let store = self
+                .staged_diffs
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (store.staged_file_count(), store.total_pending_hunks())
+        };
+
+        if let Some(rx) = &self.single_agent_telemetry {
+            let mut snap = rx.borrow().clone();
+            snap.staged_files = staged_files;
+            snap.staged_hunks = staged_hunks;
+            if snap.active || snap.staged_hunks > 0 {
+                return snap;
+            }
+        }
+
+        AgentTelemetrySnapshot {
+            active: self.is_running,
+            step: self.active_step.max(u32::from(self.is_running)),
+            max_steps: self.team.limits.max_turns.max(1),
+            active_tool: self.active_tool_label.clone(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            staged_files,
+            staged_hunks,
+            diagnostics_count: 0,
+            cancelled: false,
+        }
+    }
+
+    /// Updates the active [`SecurityPolicy`] and [`EnterpriseConfig`] propagated from layered
+    /// user + project `.vimrs/config.toml` configuration.
+    pub fn set_security_and_enterprise(
+        &mut self,
+        policy: SecurityPolicy,
+        enterprise: EnterpriseConfig,
+    ) {
+        if let Some(hub) = &self.mcp_hub {
+            hub.set_security_policy(policy.clone());
+        }
+        if let Some(gate) = &self.shell_gate {
+            gate.set_require_confirmation(policy.require_shell_confirmation());
+            gate.set_redact_output(policy.redact_outgoing_secrets());
+        }
+        self.security_policy = policy;
+        self.enterprise_config = enterprise;
+    }
+
+    /// Returns the active [`EnterpriseConfig`] loaded from layered configuration.
+    #[must_use]
+    pub const fn enterprise_config(&self) -> &EnterpriseConfig {
+        &self.enterprise_config
+    }
+
+    /// Ensures the shared bounded worker pool, embedded `rmcp` hub, and human-in-the-loop shell
+    /// execution gate exist without blocking on I/O.
+    fn ensure_worker_and_mcp(&mut self) -> Result<Arc<UiWorkerPool>, String> {
+        let pool = self
+            .worker_handle()
+            .ok_or_else(|| "Failed to initialize shared async worker pool".to_string())?;
+        if self.shell_gate.is_none() {
+            let (gate, mut gate_rx) =
+                ShellExecutionGate::channel(DEFAULT_SHELL_GATE_CHANNEL_CAPACITY);
+            gate.set_require_confirmation(self.security_policy.require_shell_confirmation());
+            gate.set_redact_output(self.security_policy.redact_outgoing_secrets());
+            let ui_tx = self.ui_tx.clone();
+            let wake_ctx = Arc::clone(&self.wake_ctx);
+            let fwd = pool.spawn_supervised("shell-gate-forwarder", async move {
+                while let Some(pending) = gate_rx.recv().await {
+                    if ui_tx
+                        .send(UiAsyncMessage::ShellApproval(Box::new(pending)))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if let Some(ctx) = wake_ctx
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                    {
+                        ctx.request_repaint();
+                    }
+                }
+            });
+            self.shell_gate = Some(gate);
+            self.shell_gate_fwd_task = Some(fwd);
+        }
+        if self.mcp_hub.is_none() {
+            let hub = Arc::new(RoomMcpHub::new(
+                self.team.clone(),
+                Arc::clone(&self.compliance),
+            ));
+            hub.set_workspace_root(self.workspace_root.clone());
+            hub.set_security_policy(self.security_policy.clone());
+            hub.set_staged_diffs(Arc::clone(&self.staged_diffs));
+            hub.set_repo_map(self.repo_map.clone());
+            if let Some(gate) = &self.shell_gate {
+                hub.set_shell_gate(gate.clone());
+            }
+            self.mcp_hub = Some(hub);
+        }
+        Ok(pool)
+    }
+
+    /// Returns (or initializes) the persistent [`TeamRoom`] without synchronous disk hydration when
+    /// pooled; async workers hydrate from JSONL off the UI thread.
     fn ensure_persistent_room(&mut self) -> Arc<tokio::sync::Mutex<TeamRoom>> {
         if let Some(existing) = &self.persistent_room {
             return Arc::clone(existing);
         }
         let mut room = TeamRoom::new(self.team.clone(), Arc::clone(&self.compliance));
-        let cap = self
-            .team
-            .limits
-            .max_messages_in_ram
-            .clamp(1, MAX_MESSAGES_IN_RAM);
-        for ch in &self.team.channels {
-            let ch_name = ch.normalized_name();
-            if let Ok((ctx, _)) =
-                self.session_store
-                    .restore_channel_context(&self.team.name, ch_name, cap)
-            {
-                room.hydrate_channel(ch_name, ctx);
+        if !self.pool_offload_io {
+            let cap = self
+                .team
+                .limits
+                .max_messages_in_ram
+                .clamp(1, MAX_MESSAGES_IN_RAM);
+            for ch in &self.team.channels {
+                let ch_name = ch.normalized_name();
+                if let Ok((ctx, _)) =
+                    self.session_store
+                        .restore_channel_context(&self.team.name, ch_name, cap)
+                {
+                    room.hydrate_channel(ch_name, ctx);
+                }
             }
+            self.room_hydrated.store(true, Ordering::Release);
         }
         let arc = Arc::new(tokio::sync::Mutex::new(room));
         self.persistent_room = Some(Arc::clone(&arc));
@@ -1797,16 +2431,15 @@ impl AiTeamController {
     /// Drains any pending background async messages into bounded UI state (non-blocking).
     pub fn poll_events(&mut self) {
         let mut pending = Vec::new();
-        if let Some(rx) = &self.ui_rx {
-            while let Ok(msg) = rx.try_recv() {
-                pending.push(msg);
-            }
+        while let Ok(msg) = self.ui_rx.try_recv() {
+            pending.push(msg);
         }
         for msg in pending {
             self.handle_async_message(msg);
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_async_message(&mut self, msg: UiAsyncMessage) {
         match msg {
             UiAsyncMessage::Agent(evt) => self.handle_agent_event(evt),
@@ -1828,15 +2461,46 @@ impl AiTeamController {
                     .fields
                     .raw_input
                     .as_ref()
-                    .map(|v| v.to_string().chars().take(180).collect::<String>())
+                    .map(|v| {
+                        truncate_with_head_tail_summary(&v.to_string(), 180).into_owned()
+                    })
                     .unwrap_or_default();
+                let (working_dir, shell_command) =
+                    match extract_shell_command_preview(&perm.request, &perm.working_dir) {
+                        Some((cwd, cmd)) => (cwd, Some(cmd)),
+                        None => (perm.working_dir.clone(), None),
+                    };
                 self.pending_permissions.push(PendingPermissionCard {
                     id,
                     agent_name: perm.agent_name.clone(),
                     tool_title,
                     detail_preview,
-                    event: perm,
+                    working_dir,
+                    shell_command,
+                    source: PendingPermissionSource::Acp(Box::new(perm)),
                 });
+            }
+            UiAsyncMessage::ShellApproval(pending) => {
+                let pending = *pending;
+                let id = self.next_perm_id;
+                self.next_perm_id = self.next_perm_id.saturating_add(1);
+                let agent_name = pending.request.agent_name.clone();
+                let working_dir = pending.request.working_dir.clone();
+                let formatted_cmd = pending.request.formatted_command();
+                let detail_preview = pending.request.reason.clone().unwrap_or_default();
+                self.pending_permissions.push(PendingPermissionCard {
+                    id,
+                    agent_name,
+                    tool_title: "Run Shell Command (run_command)".to_string(),
+                    detail_preview,
+                    working_dir,
+                    shell_command: Some(formatted_cmd),
+                    source: PendingPermissionSource::ShellGate(pending),
+                });
+            }
+            UiAsyncMessage::SecurityNotice { channel, notice } => {
+                self.push_system_entry(&channel, &notice);
+                self.set_status_notice(notice);
             }
             UiAsyncMessage::MemberConnected {
                 name,
@@ -1860,7 +2524,7 @@ impl AiTeamController {
                     wt_path,
                     wt_branch.clone(),
                 );
-                let _ = self.session_store.save_manifest(&self.session_manifest);
+                self.enqueue_manifest_save();
 
                 let resume_note = if resumed {
                     format!("resumed session `{session_id}`")
@@ -1889,9 +2553,151 @@ impl AiTeamController {
                 summary_text,
             } => {
                 self.is_running = false;
+                self.active_step = 0;
+                self.active_tool_label = None;
+                self.pipeline_task = None;
+                if let Some(tx) = self.pipeline_telemetry_tx.take() {
+                    let mut snap = tx.borrow().clone();
+                    if snap.active {
+                        snap.active = false;
+                        snap.active_tool = None;
+                        let _ = tx.send(snap);
+                    }
+                }
                 self.streaming_buffers.clear();
                 if !summary_text.is_empty() {
                     self.push_system_entry(&channel, &summary_text);
+                }
+            }
+            UiAsyncMessage::PipelineProgress {
+                channel,
+                role,
+                detail,
+            } => {
+                self.active_step = self.active_step.saturating_add(1);
+                self.active_tool_label = Some(detail.clone());
+                let color = match role.as_str() {
+                    "Planner" => SemanticColor::Accent,
+                    "Coder" => SemanticColor::Success,
+                    "Reviewer" => SemanticColor::Warning,
+                    _ => SemanticColor::Accent,
+                };
+                let id = self.alloc_entry_id();
+                self.push_timeline_entry(
+                    &channel,
+                    TimelineEntry {
+                        id,
+                        author_label: role,
+                        author_role: "Pipeline".to_string(),
+                        author_color: color,
+                        kind: TimelineKind::Message {
+                            text: detail,
+                            depth: 0,
+                            round: None,
+                        },
+                    },
+                );
+            }
+            UiAsyncMessage::PipelineDone {
+                channel,
+                summary_markdown,
+                is_error,
+            } => {
+                self.is_running = false;
+                self.active_step = 0;
+                self.active_tool_label = None;
+                self.pipeline_task = None;
+                if let Some(tx) = self.pipeline_telemetry_tx.take() {
+                    let mut snap = tx.borrow().clone();
+                    if snap.active {
+                        snap.active = false;
+                        snap.active_tool = None;
+                        let _ = tx.send(snap);
+                    }
+                }
+                self.streaming_buffers.clear();
+                if !summary_markdown.is_empty() {
+                    if is_error {
+                        self.push_system_entry(&channel, &summary_markdown);
+                        let first_line = summary_markdown
+                            .lines()
+                            .next()
+                            .unwrap_or("Structured Pipeline error");
+                        self.set_status_notice(first_line.to_owned());
+                    } else {
+                        let id = self.alloc_entry_id();
+                        self.push_timeline_entry(
+                            &channel,
+                            TimelineEntry {
+                                id,
+                                author_label: "AI Pipeline".to_string(),
+                                author_role: "Summary".to_string(),
+                                author_color: SemanticColor::Success,
+                                kind: TimelineKind::Message {
+                                    text: summary_markdown,
+                                    depth: 0,
+                                    round: None,
+                                },
+                            },
+                        );
+                    }
+                }
+            }
+            UiAsyncMessage::SkillsDiscovered(registry) => {
+                self.skills = registry;
+                self.skills_ui.prune_missing(&self.skills);
+                self.skills_dirty = true;
+            }
+            UiAsyncMessage::ProvidersDetected(detected) => {
+                self.detected_providers = detected;
+            }
+            UiAsyncMessage::TeamsDiscovered(list) => {
+                self.discovered_teams = list;
+            }
+            UiAsyncMessage::TeamSaved { file_name } => match file_name {
+                Ok(name) => {
+                    self.set_status_notice(format!("Saved team to .agents/teams/{name}"));
+                }
+                Err(err) => {
+                    self.set_status_notice(format!("Failed to save team: {err}"));
+                }
+            },
+            UiAsyncMessage::WorkspaceLoaded {
+                team_name,
+                manifest,
+                restored_channels,
+            } => {
+                if self.team.name == team_name {
+                    if let Some(m) = manifest {
+                        self.session_manifest = m;
+                        if self
+                            .team
+                            .find_channel(&self.session_manifest.active_channel)
+                            .is_some()
+                        {
+                            self.active_channel = self.session_manifest.active_channel.clone();
+                        }
+                    }
+                    self.apply_restored_channels(restored_channels);
+                }
+            }
+            UiAsyncMessage::ToolCardPathResolved {
+                channel,
+                card_id,
+                path,
+            } => {
+                let ch_key = channel.to_lowercase();
+                if let Some(list) = self.timelines.get_mut(&ch_key) {
+                    if let Some(card) = list.iter_mut().rev().find_map(|entry| {
+                        if let TimelineKind::ToolCard(card) = &mut entry.kind {
+                            if card.id == card_id {
+                                return Some(card);
+                            }
+                        }
+                        None
+                    }) {
+                        card.resolved_path = Some(path);
+                    }
                 }
             }
         }
@@ -1904,13 +2710,24 @@ impl AiTeamController {
                 agent_name, update, ..
             } => match *update {
                 SessionUpdate::ToolCall(tc) => {
+                    self.active_tool_label = Some(format!("{agent_name}: {}", tc.title));
+                    let card_id = tc.tool_call_id.to_string();
+                    let status = format!("{:?}", tc.status);
                     let lines = extract_tool_call_lines(&tc.content);
+                    let joined = lines.join("\n");
+                    self.tool_logs.push_truncated(
+                        &card_id,
+                        &agent_name,
+                        &tc.title,
+                        &status,
+                        &joined,
+                    );
                     let resolved_path =
-                        resolve_tool_card_path(&tc.title, &lines, &self.workspace_root);
+                        self.resolve_or_schedule_tool_path(&ch, &card_id, &tc.title, &lines);
                     let card = ToolDiffCard {
-                        id: tc.tool_call_id.to_string(),
+                        id: card_id,
                         title: tc.title,
-                        status: format!("{:?}", tc.status),
+                        status,
                         lines,
                         resolved_path,
                         expanded: false,
@@ -1924,6 +2741,7 @@ impl AiTeamController {
                     let new_lines = upd.fields.content.as_deref().map(extract_tool_call_lines);
 
                     let ch_key = ch.to_lowercase();
+                    let mut async_lookup_args: Option<(String, Vec<String>)> = None;
                     let updated_in_place = self
                         .timelines
                         .get_mut(&ch_key)
@@ -1952,22 +2770,54 @@ impl AiTeamController {
                                     path_dirty = true;
                                 }
                             }
-                            if path_dirty || existing.resolved_path.is_none() {
-                                existing.resolved_path = resolve_tool_card_path(
-                                    &existing.title,
-                                    &existing.lines,
-                                    &self.workspace_root,
-                                );
+                            let joined = existing.lines.join("\n");
+                            self.tool_logs.push_truncated(
+                                &upd_id,
+                                &agent_name,
+                                &existing.title,
+                                &existing.status,
+                                &joined,
+                            );
+                            if (path_dirty || existing.resolved_path.is_none())
+                                && existing.resolved_path.is_none()
+                            {
+                                async_lookup_args =
+                                    Some((existing.title.clone(), existing.lines.clone()));
                             }
                         })
                         .is_some();
 
-                    if !updated_in_place {
+                    if let Some((title, lines)) = async_lookup_args {
+                        if let Some(found) =
+                            self.resolve_or_schedule_tool_path(&ch, &upd_id, &title, &lines)
+                        {
+                            if let Some(list) = self.timelines.get_mut(&ch_key) {
+                                if let Some(card) = list.iter_mut().rev().find_map(|entry| {
+                                    if let TimelineKind::ToolCard(c) = &mut entry.kind {
+                                        if c.id == upd_id {
+                                            return Some(c);
+                                        }
+                                    }
+                                    None
+                                }) {
+                                    card.resolved_path = Some(found);
+                                }
+                            }
+                        }
+                    } else if !updated_in_place {
                         let title = new_title.unwrap_or_else(|| format!("Tool {upd_id}"));
                         let status = new_status.unwrap_or_else(|| "Updated".to_string());
                         let lines = new_lines.unwrap_or_default();
+                        let joined = lines.join("\n");
+                        self.tool_logs.push_truncated(
+                            &upd_id,
+                            &agent_name,
+                            &title,
+                            &status,
+                            &joined,
+                        );
                         let resolved_path =
-                            resolve_tool_card_path(&title, &lines, &self.workspace_root);
+                            self.resolve_or_schedule_tool_path(&ch, &upd_id, &title, &lines);
                         let card = ToolDiffCard {
                             id: upd_id,
                             title,
@@ -1981,7 +2831,7 @@ impl AiTeamController {
                 }
                 SessionUpdate::Plan(plan) => {
                     self.plan_items.retain(|p| p.agent != agent_name);
-                    for entry in plan.entries {
+                    for entry in plan.entries.into_iter().take(MAX_PLAN_ITEMS) {
                         let status = match entry.status {
                             PlanEntryStatus::Completed => PlanItemStatus::Completed,
                             PlanEntryStatus::InProgress => PlanItemStatus::InProgress,
@@ -1992,6 +2842,10 @@ impl AiTeamController {
                             status,
                             agent: agent_name.clone(),
                         });
+                    }
+                    if self.plan_items.len() > MAX_PLAN_ITEMS {
+                        let drop_count = self.plan_items.len() - MAX_PLAN_ITEMS;
+                        self.plan_items.drain(..drop_count);
                     }
                 }
                 _ => {}
@@ -2033,9 +2887,17 @@ impl AiTeamController {
     pub(crate) fn handle_room_event(&mut self, evt: RoomEvent) {
         match evt {
             RoomEvent::MessagePosted { channel, message } => {
-                let _ = self
-                    .session_store
-                    .append_room_message(&self.team.name, &message);
+                if let Some(ptx) = &self.persist_tx {
+                    let _ = ptx.try_send(PersistJob::AppendRoomMessage {
+                        store: self.session_store.clone(),
+                        team_name: self.team.name.clone(),
+                        message: message.clone(),
+                    });
+                } else {
+                    let _ = self
+                        .session_store
+                        .append_room_message(&self.team.name, &message);
+                }
                 if let MessageAuthor::Agent { ref name, .. } = message.author {
                     self.streaming_buffers
                         .remove(&(channel.to_lowercase(), name.to_lowercase()));
@@ -2065,7 +2927,11 @@ impl AiTeamController {
                         author_role: role,
                         author_color: color,
                         kind: TimelineKind::Message {
-                            text: message.content,
+                            text: truncate_with_head_tail_summary(
+                                &message.content,
+                                MAX_ACTIVE_TURN_BYTES,
+                            )
+                            .into_owned(),
                             depth: message.depth,
                             round: message.round,
                         },
@@ -2092,6 +2958,11 @@ impl AiTeamController {
                     .entry((channel.to_lowercase(), agent.to_lowercase()))
                     .or_default();
                 buf.push_str(&text_delta);
+                if buf.len() > MAX_ACTIVE_TURN_BYTES {
+                    let bounded =
+                        truncate_with_head_tail_summary(buf, MAX_ACTIVE_TURN_BYTES).into_owned();
+                    *buf = bounded;
+                }
             }
             RoomEvent::TurnCompleted { channel, agent, .. } => {
                 let key = agent.to_lowercase();
@@ -2187,7 +3058,8 @@ impl AiTeamController {
         id
     }
 
-    /// Appends a timeline entry to `channel`, strictly capping RAM at `MAX_MESSAGES_IN_RAM` (500).
+    /// Appends a timeline entry to `channel`, strictly capping RAM at BOTH `MAX_MESSAGES_IN_RAM`
+    /// (500) and `MAX_CHANNEL_RAM_BYTES` (2 MiB).
     pub fn push_timeline_entry(&mut self, channel: &str, entry: TimelineEntry) {
         let key = channel.to_lowercase();
         let cap = self
@@ -2195,12 +3067,21 @@ impl AiTeamController {
             .limits
             .max_messages_in_ram
             .clamp(1, MAX_MESSAGES_IN_RAM);
+        let weight = entry_ram_bytes(&entry);
         let list = self.timelines.entry(key.clone()).or_default();
-        if list.len() >= cap {
-            list.pop_front();
-            let ev = self.evicted_counts.entry(key).or_insert(0);
-            *ev = ev.saturating_add(1);
+        let total_b = self.timeline_bytes.entry(key.clone()).or_insert(0);
+        while list.len() >= cap
+            || (!list.is_empty() && total_b.saturating_add(weight) > MAX_CHANNEL_RAM_BYTES)
+        {
+            if let Some(old) = list.pop_front() {
+                *total_b = total_b.saturating_sub(entry_ram_bytes(&old));
+                let ev = self.evicted_counts.entry(key.clone()).or_insert(0);
+                *ev = ev.saturating_add(1);
+            } else {
+                break;
+            }
         }
+        *total_b = total_b.saturating_add(weight);
         list.push_back(entry);
     }
 
@@ -2241,7 +3122,7 @@ impl AiTeamController {
         );
     }
 
-    /// Resolves a pending permission card with `Allow` or `Deny`.
+    /// Resolves a pending permission or shell execution confirmation card with `Allow` or `Deny`.
     pub fn respond_permission(&mut self, card_id: u64, decision: PermissionDecision) {
         self.compliance.rate_guard().record_user_interaction();
         if let Some(idx) = self
@@ -2255,11 +3136,19 @@ impl AiTeamController {
                 PermissionDecision::Deny | PermissionDecision::DenyAlways => "Denied",
             };
             let ch = self.active_channel.clone();
-            let notice = format!(
-                "Permission '{}' for '{}': {label}",
-                card.tool_title, card.agent_name
-            );
-            let _ = card.event.respond(decision);
+            let notice = if let Some(cmd) = &card.shell_command {
+                format!(
+                    "Shell command `{cmd}` in `{}` for '{}': {label}",
+                    card.working_dir.display(),
+                    card.agent_name
+                )
+            } else {
+                format!(
+                    "Permission '{}' for '{}': {label}",
+                    card.tool_title, card.agent_name
+                )
+            };
+            card.respond(decision);
             self.push_system_entry(&ch, &notice);
         }
     }
@@ -2272,9 +3161,19 @@ impl AiTeamController {
             self.stop_controller.stop_all();
             self.is_running = false;
         }
+        if let Some(task) = self.pipeline_task.take() {
+            task.abort();
+        }
+        if let Some(tx) = self.pipeline_telemetry_tx.take() {
+            let mut snap = tx.borrow().clone();
+            snap.active = false;
+            snap.active_tool = None;
+            snap.cancelled = true;
+            let _ = tx.send(snap);
+        }
         self.shutdown_all_agents();
         for card in self.pending_permissions.drain(..) {
-            let _ = card.event.respond(PermissionDecision::Deny);
+            card.respond(PermissionDecision::Deny);
         }
         self.plan_items.clear();
         self.active_worktrees.clear();
@@ -2291,25 +3190,35 @@ impl AiTeamController {
         }
         self.team = team;
         self.timelines.clear();
+        self.timeline_bytes.clear();
         self.evicted_counts.clear();
         self.streaming_buffers.clear();
         self.member_status.clear();
         self.persistent_room = None;
-        self.session_manifest = self
-            .session_store
-            .load_manifest(&self.team.name)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| TeamSessionManifest::new(&self.team.name, &self.active_channel));
-        if self
-            .team
-            .find_channel(&self.session_manifest.active_channel)
-            .is_some()
-        {
-            self.active_channel = self.session_manifest.active_channel.clone();
-        }
+        self.room_hydrated.store(false, Ordering::Release);
+        self.session_manifest = TeamSessionManifest::new(&self.team.name, &self.active_channel);
         self.sync_member_statuses_from_policy();
-        self.restore_persisted_channels();
+
+        if self.pool_offload_io && self.worker_pool.is_some() {
+            self.restore_persisted_channels_async();
+        } else {
+            self.session_manifest = self
+                .session_store
+                .load_manifest(&self.team.name)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| {
+                    TeamSessionManifest::new(&self.team.name, &self.active_channel)
+                });
+            if self
+                .team
+                .find_channel(&self.session_manifest.active_channel)
+                .is_some()
+            {
+                self.active_channel = self.session_manifest.active_channel.clone();
+            }
+            self.restore_persisted_channels();
+        }
     }
 
     pub(crate) fn load_team_from_path(&mut self, path: &Path) {
@@ -2352,6 +3261,82 @@ impl AiTeamController {
         self.set_status_notice(format!("Added teammate '@{name}'"));
     }
 
+    fn restore_persisted_channels_async(&self) {
+        let Some(pool) = &self.worker_pool else {
+            return;
+        };
+        let cap = self
+            .team
+            .limits
+            .max_messages_in_ram
+            .clamp(1, MAX_MESSAGES_IN_RAM);
+        let channel_names: Vec<String> = self
+            .team
+            .channels
+            .iter()
+            .map(|c| c.normalized_name().to_string())
+            .collect();
+        let store = self.session_store.clone();
+        let team_name = self.team.name.clone();
+        let tx = self.ui_tx.clone();
+        pool.spawn_blocking_io(move || {
+            let manifest = store.load_manifest(&team_name).ok().flatten();
+            let mut restored_channels = Vec::with_capacity(channel_names.len());
+            for ch_name in channel_names {
+                if let Ok(loaded) = store.load_tail(&team_name, &ch_name, cap) {
+                    restored_channels.push((ch_name, loaded.archived_on_disk, loaded.messages));
+                }
+            }
+            let _ = tx.try_send(UiAsyncMessage::WorkspaceLoaded {
+                team_name,
+                manifest,
+                restored_channels,
+            });
+        });
+    }
+
+    fn apply_restored_channels(
+        &mut self,
+        restored: Vec<(String, u64, VecDeque<PersistedMessage>)>,
+    ) {
+        for (ch_name, archived_on_disk, messages) in restored {
+            if archived_on_disk > 0 {
+                self.evicted_counts
+                    .insert(ch_name.to_lowercase(), archived_on_disk);
+            }
+            for msg in messages {
+                let color = match msg.author_kind {
+                    PersistedAuthorKind::User => SemanticColor::Accent,
+                    PersistedAuthorKind::System => SemanticColor::Warning,
+                    PersistedAuthorKind::Agent => self
+                        .team
+                        .find_member(&msg.author_name)
+                        .and_then(|m| parse_hex_color32(&m.color))
+                        .map_or(SemanticColor::Success, SemanticColor::Member),
+                };
+                let entry_id = self.alloc_entry_id();
+                self.push_timeline_entry(
+                    &ch_name,
+                    TimelineEntry {
+                        id: entry_id,
+                        author_label: msg.author_name,
+                        author_role: msg.author_role,
+                        author_color: color,
+                        kind: TimelineKind::Message {
+                            text: truncate_with_head_tail_summary(
+                                &msg.content,
+                                MAX_ACTIVE_TURN_BYTES,
+                            )
+                            .into_owned(),
+                            depth: msg.depth,
+                            round: msg.round,
+                        },
+                    },
+                );
+            }
+        }
+    }
+
     fn restore_persisted_channels(&mut self) {
         let cap = self
             .team
@@ -2364,40 +3349,13 @@ impl AiTeamController {
             .iter()
             .map(|c| c.normalized_name().to_string())
             .collect();
+        let mut restored = Vec::with_capacity(channel_names.len());
         for ch_name in channel_names {
             if let Ok(loaded) = self.session_store.load_tail(&self.team.name, &ch_name, cap) {
-                if loaded.archived_on_disk > 0 {
-                    self.evicted_counts
-                        .insert(ch_name.to_lowercase(), loaded.archived_on_disk);
-                }
-                for msg in loaded.messages {
-                    let color = match msg.author_kind {
-                        PersistedAuthorKind::User => SemanticColor::Accent,
-                        PersistedAuthorKind::System => SemanticColor::Warning,
-                        PersistedAuthorKind::Agent => self
-                            .team
-                            .find_member(&msg.author_name)
-                            .and_then(|m| parse_hex_color32(&m.color))
-                            .map_or(SemanticColor::Success, SemanticColor::Member),
-                    };
-                    let entry_id = self.alloc_entry_id();
-                    self.push_timeline_entry(
-                        &ch_name,
-                        TimelineEntry {
-                            id: entry_id,
-                            author_label: msg.author_name,
-                            author_role: msg.author_role,
-                            author_color: color,
-                            kind: TimelineKind::Message {
-                                text: msg.content,
-                                depth: msg.depth,
-                                round: msg.round,
-                            },
-                        },
-                    );
-                }
+                restored.push((ch_name, loaded.archived_on_disk, loaded.messages));
             }
         }
+        self.apply_restored_channels(restored);
     }
 
     fn sync_member_statuses_from_policy(&mut self) {
@@ -2416,6 +3374,17 @@ impl AiTeamController {
     }
 
     pub(crate) fn refresh_discovered_teams(&mut self) {
+        if self.pool_offload_io {
+            if let Some(pool) = &self.worker_pool {
+                let root = self.workspace_root.clone();
+                let tx = self.ui_tx.clone();
+                pool.spawn_blocking_io(move || {
+                    let list = TeamConfig::list_in_workspace(&root).unwrap_or_default();
+                    let _ = tx.try_send(UiAsyncMessage::TeamsDiscovered(list));
+                });
+                return;
+            }
+        }
         self.discovered_teams =
             TeamConfig::list_in_workspace(&self.workspace_root).unwrap_or_default();
     }
@@ -2436,22 +3405,25 @@ impl AiTeamController {
     /// Connects a single compliant team member via `AgentManager::spawn_agent_resuming`,
     /// injecting the embedded `rmcp` MCP server through ACP `session/new`.
     pub(crate) fn connect_member(&mut self, member_name: &str, egui_ctx: &egui::Context) {
+        self.record_wake_context(egui_ctx);
         self.compliance.rate_guard().record_user_interaction();
         let Some(member) = self.team.find_member(member_name).cloned() else {
             return;
         };
         let spec = member.to_agent_spec();
-        if let Err(err) = self.ensure_runtime_and_mcp() {
-            self.status_notice = Some(err);
-            return;
-        }
-        let mcp_servers = self.build_mcp_servers_arg();
+        let worker = match self.ensure_worker_and_mcp() {
+            Ok(w) => w,
+            Err(err) => {
+                self.status_notice = Some(err);
+                return;
+            }
+        };
         self.member_status
             .insert(member.name.to_lowercase(), MemberRuntimeStatus::Connecting);
 
         let policies = self.compliance.policies().clone();
         let rate_guard = self.compliance.rate_guard();
-        let (cwd, assigned_worktree) = self.resolve_member_cwd(&member);
+        let use_worktree = self.team.should_use_worktree(&member);
         let resume_session_id = self
             .session_manifest
             .saved_session_id(&member.name)
@@ -2459,19 +3431,20 @@ impl AiTeamController {
         let pool = Arc::clone(&self.agent_pool);
         let ctx_wake = egui_ctx.clone();
         let name = member.name.clone();
-        let Some(rt) = self.runtime.as_ref() else {
-            return;
-        };
-        let Some(ui_tx) = self.ui_tx.clone() else {
-            return;
-        };
+        let ui_tx = self.ui_tx.clone();
+        let workspace_root = self.workspace_root.clone();
+        let team_name = self.team.name.clone();
+        let mcp_hub = self.mcp_hub.clone();
+        let mcp_host = Arc::clone(&self.mcp_host);
 
         let req = SpawnMemberRequest {
             spec,
             name,
-            cwd,
-            assigned_worktree,
-            mcp_servers,
+            workspace_root,
+            team_name,
+            use_worktree,
+            mcp_hub,
+            mcp_host,
             resume_session_id,
             policies,
             rate_guard,
@@ -2479,40 +3452,79 @@ impl AiTeamController {
             ui_tx,
             ctx_wake,
         };
-        rt.spawn(async move {
+        worker.spawn_supervised("ai-team-connect", async move {
             spawn_and_register_member(req).await;
         });
     }
 
-    fn build_mcp_servers_arg(&self) -> Vec<agent_client_protocol::v1::schema::McpServer> {
-        self.mcp_host
-            .as_ref()
-            .and_then(|host| {
-                std::env::current_exe()
-                    .ok()
-                    .map(|exe| vec![host.acp_stdio_server(exe, vec!["--mcp-bridge".to_string()])])
-            })
-            .unwrap_or_default()
-    }
-
-    fn resolve_member_cwd(&mut self, member: &TeamMember) -> (PathBuf, Option<AgentWorktree>) {
-        let mut cwd = self.workspace_root.clone();
-        let mut assigned_worktree: Option<AgentWorktree> = None;
-        if self.team.should_use_worktree(member) && WorktreeManager::is_git_repo(&cwd) {
-            match WorktreeManager::ensure_worktree(&cwd, &self.team.name, &member.name) {
-                Ok(wt) => {
-                    cwd = wt.path.clone();
-                    assigned_worktree = Some(wt);
-                }
-                Err(err) => {
-                    self.status_notice = Some(format!(
-                        "Failed to create git worktree for '{}' (using main workspace): {err}",
-                        member.name
-                    ));
+    fn resolve_or_schedule_tool_path(
+        &self,
+        channel: &str,
+        card_id: &str,
+        title: &str,
+        lines: &[String],
+    ) -> Option<PathBuf> {
+        let candidates = extract_candidate_tool_paths(title, lines, &self.workspace_root);
+        if candidates.is_empty() {
+            return None;
+        }
+        let mut missing = Vec::new();
+        if let Ok(mut cache) = self.tool_path_cache.lock() {
+            for cand in &candidates {
+                let key = cand.to_string_lossy().into_owned();
+                if let Some(hit) = cache.get(&key) {
+                    if let Some(path) = hit {
+                        return Some(path.clone());
+                    }
+                } else {
+                    missing.push((key, cand.clone()));
                 }
             }
         }
-        (cwd, assigned_worktree)
+        if missing.is_empty() {
+            return None;
+        }
+        if self.pool_offload_io {
+            if let Some(pool) = &self.worker_pool {
+                let cache_arc = Arc::clone(&self.tool_path_cache);
+                let tx = self.ui_tx.clone();
+                let channel = channel.to_owned();
+                let card_id = card_id.to_owned();
+                pool.spawn_blocking_io(move || {
+                    let mut found: Option<PathBuf> = None;
+                    for (key, cand) in missing {
+                        let exists = cand.is_file();
+                        let val = if exists { Some(cand) } else { None };
+                        if let Ok(mut guard) = cache_arc.lock() {
+                            guard.put(key, val.clone());
+                        }
+                        if found.is_none() && exists {
+                            found = val;
+                        }
+                    }
+                    if let Some(path) = found {
+                        let _ = tx.try_send(UiAsyncMessage::ToolCardPathResolved {
+                            channel,
+                            card_id,
+                            path,
+                        });
+                    }
+                });
+                return None;
+            }
+        }
+        // Standalone sync test fallback when no worker pool is attached.
+        let mut found = None;
+        if let Ok(mut guard) = self.tool_path_cache.lock() {
+            for (key, cand) in missing {
+                let val = if cand.is_file() { Some(cand) } else { None };
+                if found.is_none() {
+                    found.clone_from(&val);
+                }
+                guard.put(key, val);
+            }
+        }
+        found
     }
 
     /// Executes a composer submission: handles built-in slash commands (`/mode`, `/stop`,
@@ -2520,6 +3532,7 @@ impl AiTeamController {
     /// `@agent /skill-name [args]` invocations, pinned skill injection, attached `CodeContext`,
     /// auto-connect on send, and persistent [`TeamRoom`] streaming dispatch.
     pub(crate) fn submit_composer(&mut self, egui_ctx: &egui::Context) {
+        self.record_wake_context(egui_ctx);
         let text = self.composer_text.trim().to_string();
         if text.is_empty() {
             return;
@@ -2580,7 +3593,7 @@ impl AiTeamController {
                     let ch = self.active_channel.clone();
                     let help_md = [
                         "**AI Team Commands & Mentions**",
-                        "- `/mode <chat|lead|debate|parallel>` — switch collaboration mode",
+                        "- `/mode <chat|lead|debate|parallel|pipeline>` — switch collaboration mode",
                         "- `/connect [agent]` — connect all ready agents or a specific member",
                         "- `/stop` — immediately stop all active agent turns",
                         "- `/clear` — clear messages in the current channel",
@@ -2651,22 +3664,45 @@ impl AiTeamController {
             return;
         }
 
-        // 2. Build PromptExtras from invoked skill + pinned active skills + attached CodeContext.
-        //    Note: `TeamRoom` (`router.rs`) emits `RoomEvent::SkillInvoked` with exact resolved targets.
+        // 2. Build PromptExtras from invoked skill + pinned active skills + attached CodeContext,
+        //    enforcing SecurityPolicy on any attached editor file before sending.
+        if let Some(ctx) = &self.attached_context {
+            if let Err(err) =
+                ctx.sanitized_for_policy(Some(&self.workspace_root), &self.security_policy)
+            {
+                let ch = self.active_channel.clone();
+                let notice = format!("SecurityPolicy omitted attached editor context: {err}");
+                self.push_system_entry(&ch, &notice);
+                self.set_status_notice(notice);
+            }
+        }
         let extras = self.build_prompt_extras(invoked_skill_name.as_deref(), &invoked_skill_args);
         // Clear attached selection context once packaged for dispatch so stale context isn't reused.
         self.attached_context = None;
 
-        // 3. Ensure lazy runtime + persistent TeamRoom.
-        if let Err(err) = self.ensure_runtime_and_mcp() {
-            self.status_notice = Some(err);
+        // 2b. Structured AI Team Pipeline (Planner -> Coder -> Reviewer) backed by `[enterprise]`
+        //     endpoints, shared WorkspaceRepoMap, StagedDiffStore, ShellExecutionGate, and Auto-LSP.
+        if self.effective_channel_mode() == TeamMode::StructuredPipeline {
+            self.run_structured_pipeline(dispatch_text, extras, egui_ctx);
             return;
         }
+
+        // 3. Ensure shared bounded worker pool + persistent TeamRoom (no UI-thread blocking).
+        let worker = match self.ensure_worker_and_mcp() {
+            Ok(w) => w,
+            Err(err) => {
+                self.status_notice = Some(err);
+                return;
+            }
+        };
         let room_arc = self.ensure_persistent_room();
 
         // 4. Identify any installed, policy-allowed members that need auto-connect before dispatch.
         let members_to_autoconnect = self.prepare_autoconnect_members();
-        let mcp_servers = self.build_mcp_servers_arg();
+        let mcp_hub = self.mcp_hub.clone();
+        let mcp_host = Arc::clone(&self.mcp_host);
+        let workspace_root = self.workspace_root.clone();
+        let team_name = self.team.name.clone();
         let policies = self.compliance.policies().clone();
         let rate_guard = self.compliance.rate_guard();
 
@@ -2677,6 +3713,8 @@ impl AiTeamController {
         self.stop_controller.reset();
         let stop_shared = self.stop_controller.clone();
         self.is_running = true;
+        self.active_step = 1;
+        self.active_tool_label = Some("Dispatching".to_owned());
 
         if !members_to_autoconnect.is_empty() {
             self.set_status_notice(format!(
@@ -2685,129 +3723,567 @@ impl AiTeamController {
             ));
         }
 
-        let Some(rt) = self.runtime.as_ref() else {
-            self.is_running = false;
-            return;
-        };
-        let Some(ui_tx) = self.ui_tx.clone() else {
-            self.is_running = false;
-            return;
-        };
+        let ui_tx = self.ui_tx.clone();
+        let room_hydrated = Arc::clone(&self.room_hydrated);
+        let hydrate_store = self.session_store.clone();
+        let hydrate_channels: Vec<String> = self
+            .team
+            .channels
+            .iter()
+            .map(|c| c.normalized_name().to_string())
+            .collect();
+        let hydrate_cap = self
+            .team
+            .limits
+            .max_messages_in_ram
+            .clamp(1, MAX_MESSAGES_IN_RAM);
 
-        rt.spawn(async move {
-            // Auto-connect any disconnected compliant installed agents concurrently first!
-            if !members_to_autoconnect.is_empty() {
-                let mut join_set = tokio::task::JoinSet::new();
-                for item in members_to_autoconnect {
-                    let req = SpawnMemberRequest {
-                        spec: item.spec,
-                        name: item.name,
-                        cwd: item.cwd,
-                        assigned_worktree: item.worktree,
-                        mcp_servers: mcp_servers.clone(),
-                        resume_session_id: item.resume_id,
-                        policies: policies.clone(),
-                        rate_guard: Arc::clone(&rate_guard),
-                        pool: Arc::clone(&agent_pool_arc),
-                        ui_tx: ui_tx.clone(),
-                        ctx_wake: ctx_wake.clone(),
-                    };
-                    join_set.spawn(async move {
-                        spawn_and_register_member(req).await;
-                    });
+        let security_policy = self.security_policy.clone();
+        let dispatcher = worker.dispatcher();
+        let panic_channel = channel.clone();
+        let panic_ui_tx = ui_tx.clone();
+        let panic_wake = ctx_wake.clone();
+
+        worker.spawn_supervised("ai-team-dispatch", async move {
+            let inner = dispatcher.spawn(async move {
+                // Expand any `@file:<path>` references off the UI thread with SecurityPolicy enforced.
+                let final_dispatch_text = if dispatch_text.contains("@file:") {
+                    let ws_for_at = workspace_root.clone();
+                    let pol_for_at = security_policy.clone();
+                    let raw_prompt = dispatch_text.clone();
+                    let expansion = tokio::task::spawn_blocking(move || {
+                        expand_at_file_references(&raw_prompt, &ws_for_at, &pol_for_at)
+                    })
+                    .await
+                    .ok();
+                    if let Some(exp) = expansion {
+                        if !exp.blocked_files.is_empty() {
+                            let blocked_list: Vec<String> = exp
+                                .blocked_files
+                                .iter()
+                                .map(|(p, r)| format!("{p} ({r})"))
+                                .collect();
+                            let _ = ui_tx
+                                .send(UiAsyncMessage::SecurityNotice {
+                                    channel: channel.clone(),
+                                    notice: format!(
+                                        "SecurityPolicy blocked @file reference(s): {}",
+                                        blocked_list.join(", ")
+                                    ),
+                                })
+                                .await;
+                            ctx_wake.request_repaint();
+                        }
+                        exp.expanded_prompt
+                    } else {
+                        dispatch_text
+                    }
+                } else {
+                    dispatch_text
+                };
+
+                // Ensure embedded loopback MCP host is active cleanly off the UI thread.
+                let _ = ensure_mcp_servers_async(mcp_hub.clone(), Arc::clone(&mcp_host)).await;
+
+                // Auto-connect any disconnected compliant installed agents concurrently first!
+                if !members_to_autoconnect.is_empty() {
+                    let mut join_set = tokio::task::JoinSet::new();
+                    for item in members_to_autoconnect {
+                        let req = SpawnMemberRequest {
+                            spec: item.spec,
+                            name: item.name,
+                            workspace_root: workspace_root.clone(),
+                            team_name: team_name.clone(),
+                            use_worktree: item.use_worktree,
+                            mcp_hub: mcp_hub.clone(),
+                            mcp_host: Arc::clone(&mcp_host),
+                            resume_session_id: item.resume_id,
+                            policies: policies.clone(),
+                            rate_guard: Arc::clone(&rate_guard),
+                            pool: Arc::clone(&agent_pool_arc),
+                            ui_tx: ui_tx.clone(),
+                            ctx_wake: ctx_wake.clone(),
+                        };
+                        join_set.spawn(async move {
+                            spawn_and_register_member(req).await;
+                        });
+                    }
+                    while join_set.join_next().await.is_some() {}
                 }
-                while join_set.join_next().await.is_some() {}
-            }
 
-            let pool_snapshot: Vec<Arc<ManagedAgent>> = agent_pool_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .values()
-                .cloned()
-                .collect();
+                let pool_snapshot: Vec<Arc<ManagedAgent>> = agent_pool_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .values()
+                    .cloned()
+                    .collect();
 
-            if pool_snapshot.is_empty() {
-                let _ = ui_tx.send(UiAsyncMessage::RunDone {
-                    channel,
-                    summary_text:
-                        "No agents are connected. Check installed CLIs in the Team tab or Accounts & Safe Mode."
-                            .to_string(),
+                if pool_snapshot.is_empty() {
+                    let _ = ui_tx
+                        .send(UiAsyncMessage::RunDone {
+                            channel,
+                            summary_text:
+                                "No agents are connected. Check installed CLIs in the Team tab or Accounts & Safe Mode."
+                                    .to_string(),
+                        })
+                        .await;
+                    ctx_wake.request_repaint();
+                    return;
+                }
+
+                let mut exec_pool = ManagedAgentPool::new();
+                for agent in pool_snapshot {
+                    exec_pool.insert(agent);
+                }
+
+                // Lazily hydrate JSONL history into PersistentRoom once off the UI thread.
+                if !room_hydrated.swap(true, Ordering::AcqRel) {
+                    let tname = team_name.clone();
+                    let restored = tokio::task::spawn_blocking(move || {
+                        let mut out = Vec::with_capacity(hydrate_channels.len());
+                        for ch_name in hydrate_channels {
+                            if let Ok((ctx, _)) =
+                                hydrate_store.restore_channel_context(&tname, &ch_name, hydrate_cap)
+                            {
+                                out.push((ch_name, ctx));
+                            }
+                        }
+                        out
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let mut room = room_arc.lock().await;
+                    for (ch_name, ctx) in restored {
+                        room.hydrate_channel(&ch_name, ctx);
+                    }
+                }
+
+                let mut room = room_arc.lock().await;
+                let room_stop = room.stop_controller();
+                let mut ext_stop_sig = stop_shared.signal();
+                let stop_bridge = tokio::spawn(async move {
+                    ext_stop_sig.cancelled().await;
+                    room_stop.stop_all();
                 });
+
+                let (room_tx, mut room_rx) = mpsc::channel(128);
+                let ui_tx_room = ui_tx.clone();
+                let wake_room = ctx_wake.clone();
+                let fwd = tokio::spawn(async move {
+                    while let Some(evt) = room_rx.recv().await {
+                        let _ = ui_tx_room.send(UiAsyncMessage::Room(evt)).await;
+                        wake_room.request_repaint();
+                    }
+                });
+
+                let user_req = UserMessageRequest {
+                    channel: &channel,
+                    sender_label: "You",
+                    content: &final_dispatch_text,
+                    mode_override: None,
+                    extras: &extras,
+                };
+                let outcome_msg = match room
+                    .send_user_message_with_extras(user_req, &exec_pool, Some(&room_tx))
+                    .await
+                {
+                    Ok(summary) => match summary.outcome {
+                        RunOutcome::Completed => String::new(),
+                        RunOutcome::NoMentionTarget => {
+                            "Chat mode requires an @mention (e.g. @all, @ทุกคน, or @agent). Switch to Lead mode for automatic routing."
+                                .to_string()
+                        }
+                        RunOutcome::AllTargetsBlockedByCompliance => {
+                            "All targeted members are blocked by Safe Mode policy. Review Accounts & Safe Mode."
+                                .to_string()
+                        }
+                        RunOutcome::StoppedByLoopGuard(v) => {
+                            format!("Loop Guard stopped execution: {v}")
+                        }
+                        RunOutcome::StoppedAll => "Stopped all active agents.".to_string(),
+                    },
+                    Err(err) => format!("Dispatch error: {err}"),
+                };
+
+                drop(room);
+                drop(room_tx);
+                let _ = fwd.await;
+                stop_bridge.abort();
+                let _ = ui_tx
+                    .send(UiAsyncMessage::RunDone {
+                        channel,
+                        summary_text: outcome_msg,
+                    })
+                    .await;
                 ctx_wake.request_repaint();
-                return;
-            }
-
-            let mut exec_pool = ManagedAgentPool::new();
-            for agent in pool_snapshot {
-                exec_pool.insert(agent);
-            }
-
-            let mut room = room_arc.lock().await;
-            let room_stop = room.stop_controller();
-            let mut ext_stop_sig = stop_shared.signal();
-            let stop_bridge = tokio::spawn(async move {
-                ext_stop_sig.cancelled().await;
-                room_stop.stop_all();
             });
 
-            let (room_tx, mut room_rx) = mpsc::channel(128);
-            let ui_tx_room = ui_tx.clone();
-            let wake_room = ctx_wake.clone();
-            let fwd = tokio::spawn(async move {
-                while let Some(evt) = room_rx.recv().await {
-                    let _ = ui_tx_room.send(UiAsyncMessage::Room(evt));
-                    wake_room.request_repaint();
+            if let Err(err) = inner.await {
+                if err.is_panic() {
+                    let msg = "AI Team background task panicked safely (isolated)".to_owned();
+                    dispatcher.report_failure("ai-team-dispatch", &msg);
+                    let _ = panic_ui_tx
+                        .send(UiAsyncMessage::RunDone {
+                            channel: panic_channel,
+                            summary_text: msg,
+                        })
+                        .await;
+                    panic_wake.request_repaint();
                 }
-            });
-
-            let user_req = UserMessageRequest {
-                channel: &channel,
-                sender_label: "You",
-                content: &dispatch_text,
-                mode_override: None,
-                extras: &extras,
-            };
-            let outcome_msg = match room
-                .send_user_message_with_extras(user_req, &exec_pool, Some(&room_tx))
-                .await
-            {
-                Ok(summary) => match summary.outcome {
-                    RunOutcome::Completed => String::new(),
-                    RunOutcome::NoMentionTarget => {
-                        "Chat mode requires an @mention (e.g. @all, @ทุกคน, or @agent). Switch to Lead mode for automatic routing."
-                            .to_string()
-                    }
-                    RunOutcome::AllTargetsBlockedByCompliance => {
-                        "All targeted members are blocked by Safe Mode policy. Review Accounts & Safe Mode."
-                            .to_string()
-                    }
-                    RunOutcome::StoppedByLoopGuard(v) => {
-                        format!("Loop Guard stopped execution: {v}")
-                    }
-                    RunOutcome::StoppedAll => "Stopped all active agents.".to_string(),
-                },
-                Err(err) => format!("Dispatch error: {err}"),
-            };
-
-            drop(room);
-            drop(room_tx);
-            let _ = fwd.await;
-            stop_bridge.abort();
-            let _ = ui_tx.send(UiAsyncMessage::RunDone {
-                channel,
-                summary_text: outcome_msg,
-            });
-            ctx_wake.request_repaint();
+            }
         });
     }
 
-    /// Clears the active channel timeline, streaming buffers, and persistent room channel context.
+    /// Executes a structured **Planner -> Coder -> Reviewer** [`AiTeamPipeline`] run completely off
+    /// the UI thread on [`UiWorkerPool::spawn_supervised`].
+    ///
+    /// Resolves per-role endpoints (`planner`, `coder`, `reviewer`) from [`EnterpriseConfig`],
+    /// builds [`EnterpriseEndpointClient`] + concrete role models, wires the shared
+    /// [`StagedDiffStore`], [`WorkspaceRepoMap`], [`ShellExecutionGate`],
+    /// [`CompositeDiagnosticChecker::with_treesitter_and_lsp`], shared [`StopController`], and
+    /// live telemetry updates to [`Self::set_single_agent_telemetry`].
+    ///
+    /// When no `[enterprise]` endpoint is configured, posts a clear, actionable setup notice in
+    /// the active channel timeline without panicking.
+    #[allow(clippy::too_many_lines)]
+    pub fn run_structured_pipeline(
+        &mut self,
+        task: String,
+        extras: PromptExtras,
+        egui_ctx: &egui::Context,
+    ) {
+        self.record_wake_context(egui_ctx);
+        let channel = self.active_channel.clone();
+
+        let planner_ep = self
+            .enterprise_config
+            .resolve_for_role("planner")
+            .or_else(|| self.enterprise_config.resolve_for_role("architect"))
+            .or_else(|| self.enterprise_config.resolve_for_role("lead"));
+        let coder_ep = self.enterprise_config.resolve_for_role("coder");
+        let reviewer_ep = self.enterprise_config.resolve_for_role("reviewer");
+
+        let mut missing_roles = Vec::new();
+        if planner_ep.is_none() {
+            missing_roles.push("planner");
+        }
+        if coder_ep.is_none() {
+            missing_roles.push("coder");
+        }
+        if reviewer_ep.is_none() {
+            missing_roles.push("reviewer");
+        }
+
+        let (Some(planner_ep), Some(coder_ep), Some(reviewer_ep)) =
+            (planner_ep, coder_ep, reviewer_ep)
+        else {
+            let notice = missing_enterprise_endpoint_notice(&missing_roles);
+            self.push_system_entry(&channel, &notice);
+            self.set_status_notice(
+                "Configure [enterprise] endpoint in config.toml to run Pipeline mode.".to_owned(),
+            );
+            return;
+        };
+
+        let worker = match self.ensure_worker_and_mcp() {
+            Ok(w) => w,
+            Err(err) => {
+                self.push_system_entry(&channel, &err);
+                self.set_status_notice(err);
+                return;
+            }
+        };
+
+        if let Some(old_task) = self.pipeline_task.take() {
+            old_task.abort();
+        }
+
+        // Post user's task into the channel timeline immediately.
+        let user_entry_id = self.alloc_entry_id();
+        self.push_timeline_entry(
+            &channel,
+            TimelineEntry {
+                id: user_entry_id,
+                author_label: "You".to_string(),
+                author_role: "User".to_string(),
+                author_color: SemanticColor::Accent,
+                kind: TimelineKind::Message {
+                    text: truncate_with_head_tail_summary(&task, MAX_ACTIVE_TURN_BYTES)
+                        .into_owned(),
+                    depth: 0,
+                    round: None,
+                },
+            },
+        );
+
+        let composed_task = compose_pipeline_task_prompt(&task, &extras);
+
+        // Reset shared StopController so a prior Stop All does not cancel this fresh pipeline run.
+        self.stop_controller.reset();
+        let stop_shared = Arc::clone(&self.stop_controller);
+
+        let (staged_files, staged_hunks) = {
+            let store = self
+                .staged_diffs
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (store.staged_file_count(), store.total_pending_hunks())
+        };
+        let (telemetry_tx, telemetry_rx) = watch::channel(AgentTelemetrySnapshot {
+            active: true,
+            step: 1,
+            max_steps: 1,
+            active_tool: Some("Planner: initializing".to_owned()),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            staged_files,
+            staged_hunks,
+            diagnostics_count: 0,
+            cancelled: false,
+        });
+        self.pipeline_telemetry_tx = Some(telemetry_tx.clone());
+        self.set_single_agent_telemetry(Some(telemetry_rx));
+
+        self.is_running = true;
+        self.active_step = 1;
+        self.active_tool_label = Some("Planner: initializing".to_owned());
+
+        let workspace_root = self.workspace_root.clone();
+        let security_policy = self.security_policy.clone();
+        let staged_diffs = Arc::clone(&self.staged_diffs);
+        let repo_map = self.repo_map.clone();
+        let lsp_diagnostics = Arc::clone(&self.lsp_diagnostics);
+        let shell_gate = self.shell_gate.clone();
+        let ui_tx = self.ui_tx.clone();
+        let ctx_wake = egui_ctx.clone();
+
+        let handle = worker.spawn_supervised("ai-team-pipeline", async move {
+            let mut cleanup = PipelineCleanupGuard {
+                completed: false,
+                telemetry_tx: telemetry_tx.clone(),
+                ui_tx: ui_tx.clone(),
+                channel: channel.clone(),
+                wake: ctx_wake.clone(),
+            };
+
+            // Expand `@file:<path>` references off the UI thread with SecurityPolicy enforced.
+            let final_task = if composed_task.contains("@file:") {
+                let ws_for_at = workspace_root.clone();
+                let pol_for_at = security_policy.clone();
+                let raw_prompt = composed_task.clone();
+                let expansion = tokio::task::spawn_blocking(move || {
+                    expand_at_file_references(&raw_prompt, &ws_for_at, &pol_for_at)
+                })
+                .await
+                .ok();
+                if let Some(exp) = expansion {
+                    if !exp.blocked_files.is_empty() {
+                        let blocked_list: Vec<String> = exp
+                            .blocked_files
+                            .iter()
+                            .map(|(p, r)| format!("{p} ({r})"))
+                            .collect();
+                        let _ = ui_tx
+                            .send(UiAsyncMessage::SecurityNotice {
+                                channel: channel.clone(),
+                                notice: format!(
+                                    "SecurityPolicy blocked @file reference(s): {}",
+                                    blocked_list.join(", ")
+                                ),
+                            })
+                            .await;
+                        ctx_wake.request_repaint();
+                    }
+                    exp.expanded_prompt
+                } else {
+                    composed_task
+                }
+            } else {
+                composed_task
+            };
+
+            let policy_arc = Arc::new(RwLock::new(security_policy.clone()));
+
+            // Construct enterprise HTTP clients off the UI thread (reads optional CA/mTLS PEM files).
+            let policy_for_clients = Arc::clone(&policy_arc);
+            let clients_res = tokio::task::spawn_blocking(move || {
+                let planner =
+                    EnterpriseEndpointClient::new(planner_ep, Arc::clone(&policy_for_clients))
+                        .map_err(|e| format!("planner endpoint: {e}"))?;
+                let coder =
+                    EnterpriseEndpointClient::new(coder_ep, Arc::clone(&policy_for_clients))
+                        .map_err(|e| format!("coder endpoint: {e}"))?;
+                let reviewer =
+                    EnterpriseEndpointClient::new(reviewer_ep, policy_for_clients)
+                        .map_err(|e| format!("reviewer endpoint: {e}"))?;
+                Ok::<_, String>((planner, coder, reviewer))
+            })
+            .await;
+
+            let (planner_client, coder_client, reviewer_client) = match clients_res {
+                Ok(Ok(clients)) => clients,
+                Ok(Err(err)) => {
+                    let safe_err = SecretRedactor::redact(&err);
+                    let mut snap = telemetry_tx.borrow().clone();
+                    snap.active = false;
+                    snap.active_tool = None;
+                    let _ = telemetry_tx.send(snap);
+                    let _ = ui_tx
+                        .send(UiAsyncMessage::PipelineDone {
+                            channel: channel.clone(),
+                            summary_markdown: format!(
+                                "Structured Pipeline configuration error: {safe_err}"
+                            ),
+                            is_error: true,
+                        })
+                        .await;
+                    cleanup.completed = true;
+                    ctx_wake.request_repaint();
+                    return;
+                }
+                Err(join_err) => {
+                    let mut snap = telemetry_tx.borrow().clone();
+                    snap.active = false;
+                    snap.active_tool = None;
+                    let _ = telemetry_tx.send(snap);
+                    let _ = ui_tx
+                        .send(UiAsyncMessage::PipelineDone {
+                            channel: channel.clone(),
+                            summary_markdown: format!(
+                                "Structured Pipeline failed to initialize HTTP clients: {join_err}"
+                            ),
+                            is_error: true,
+                        })
+                        .await;
+                    cleanup.completed = true;
+                    ctx_wake.request_repaint();
+                    return;
+                }
+            };
+
+            let diag_checker = Arc::new(CompositeDiagnosticChecker::with_treesitter_and_lsp(
+                lsp_diagnostics,
+            ));
+            let registry = Arc::new(
+                ToolRegistry::new(
+                    workspace_root.clone(),
+                    Arc::clone(&policy_arc),
+                    staged_diffs,
+                    shell_gate,
+                )
+                .with_diagnostic_checker(diag_checker)
+                .with_repo_map(repo_map.clone()),
+            );
+
+            let stop_val = (*stop_shared).clone();
+            let planner_model =
+                EnterprisePlannerModel::new(planner_client).with_stop_controller(stop_val.clone());
+            let coder_model =
+                EnterpriseCoderModel::new(coder_client).with_stop_controller(stop_val.clone());
+            let reviewer_model = EnterpriseReviewerModel::new(reviewer_client)
+                .with_stop_controller(stop_val.clone());
+
+            let last_phase = Arc::new(Mutex::new(Option::<String>::None));
+            let cb_ui_tx = ui_tx.clone();
+            let cb_channel = channel.clone();
+            let cb_wake = ctx_wake.clone();
+            let telemetry_cb: vimrs_agents::TelemetryCallback = Arc::new(move |snap| {
+                if let Some(tool_label) = snap.active_tool.as_ref() {
+                    let mut prev = last_phase
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if prev.as_deref() != Some(tool_label.as_str()) {
+                        *prev = Some(tool_label.clone());
+                        drop(prev);
+                        let role = classify_pipeline_role(tool_label).to_owned();
+                        let total_tok = snap.prompt_tokens.saturating_add(snap.completion_tokens);
+                        let detail = if total_tok > 0 || snap.diagnostics_count > 0 {
+                            format!(
+                                "[Step {}/{}] {} ({total_tok} tok, {} diag)",
+                                snap.step, snap.max_steps, tool_label, snap.diagnostics_count
+                            )
+                        } else {
+                            format!("[Step {}/{}] {}", snap.step, snap.max_steps, tool_label)
+                        };
+                        let _ = cb_ui_tx.try_send(UiAsyncMessage::PipelineProgress {
+                            channel: cb_channel.clone(),
+                            role,
+                            detail,
+                        });
+                    }
+                }
+                cb_wake.request_repaint();
+            });
+
+            let (pipeline, _unused_rx) = AiTeamPipeline::new(
+                workspace_root,
+                policy_arc,
+                registry,
+                repo_map,
+                stop_val,
+            );
+            let pipeline = pipeline
+                .with_telemetry_sender(telemetry_tx.clone())
+                .with_telemetry_callback(telemetry_cb);
+
+            let (summary_markdown, is_error) = match pipeline
+                .run(&final_task, &planner_model, &coder_model, &reviewer_model)
+                .await
+            {
+                Ok(outcome) => (format_pipeline_outcome(&outcome), false),
+                Err(AgentsError::StoppedAll) => {
+                    let mut snap = telemetry_tx.borrow().clone();
+                    snap.active = false;
+                    snap.active_tool = None;
+                    snap.cancelled = true;
+                    let _ = telemetry_tx.send(snap);
+                    ("Structured Pipeline cancelled (Stop All).".to_owned(), true)
+                }
+                Err(err) => {
+                    let mut snap = telemetry_tx.borrow().clone();
+                    snap.active = false;
+                    snap.active_tool = None;
+                    let _ = telemetry_tx.send(snap);
+                    let safe_err = SecretRedactor::redact(&err.to_string());
+                    (format!("Structured Pipeline error: {safe_err}"), true)
+                }
+            };
+
+            let _ = ui_tx
+                .send(UiAsyncMessage::PipelineDone {
+                    channel: channel.clone(),
+                    summary_markdown,
+                    is_error,
+                })
+                .await;
+            cleanup.completed = true;
+            ctx_wake.request_repaint();
+        });
+
+        self.pipeline_task = Some(handle);
+    }
+
+    /// Clears the active channel timeline, streaming buffers, JSONL persistence log (via async
+    /// ordered persistence queue), and persistent room channel context.
     pub fn clear_active_channel(&mut self) {
         let ch = self.active_channel.clone();
         let ch_key = ch.to_lowercase();
         self.timelines.remove(&ch_key);
+        self.timeline_bytes.remove(&ch_key);
         self.evicted_counts.remove(&ch_key);
         self.streaming_buffers.retain(|(c, _), _| c != &ch_key);
+
+        if let Some(ptx) = &self.persist_tx {
+            let _ = ptx.try_send(PersistJob::ClearChannel {
+                store: self.session_store.clone(),
+                team_name: self.team.name.clone(),
+                channel: ch.clone(),
+            });
+        } else {
+            let _ = self
+                .session_store
+                .clear_channel_log(&self.team.name, &ch);
+        }
 
         let cap = self
             .team
@@ -2823,8 +4299,8 @@ impl AiTeamController {
                 Some(fresh_ctx)
             };
             if let Some(ctx_for_task) = pending_ctx {
-                if let Some(rt) = self.runtime.as_ref() {
-                    rt.spawn(async move {
+                if let Some(pool) = self.worker_pool.as_ref() {
+                    pool.spawn(async move {
                         let mut room = room_arc.lock().await;
                         room.hydrate_channel(&ch, ctx_for_task);
                     });
@@ -2862,9 +4338,14 @@ impl AiTeamController {
             }
         }
 
+        let editor_context = self.attached_context.as_ref().and_then(|ctx| {
+            ctx.sanitized_for_policy(Some(&self.workspace_root), &self.security_policy)
+                .ok()
+        });
+
         PromptExtras {
             skill_blocks,
-            editor_context: self.attached_context.clone(),
+            editor_context,
         }
     }
 
@@ -2947,7 +4428,7 @@ impl AiTeamController {
             self.member_status
                 .insert(member.name.to_lowercase(), MemberRuntimeStatus::Connecting);
             let spec = member.to_agent_spec();
-            let (cwd, worktree) = self.resolve_member_cwd(&member);
+            let use_worktree = self.team.should_use_worktree(&member);
             let resume_id = self
                 .session_manifest
                 .saved_session_id(&member.name)
@@ -2955,8 +4436,7 @@ impl AiTeamController {
             out.push(PendingAutoConnect {
                 spec,
                 name: member.name,
-                cwd,
-                worktree,
+                use_worktree,
                 resume_id,
             });
         }
@@ -2975,6 +4455,7 @@ impl AiTeamController {
         ai_menu_anchor: Rect,
         theme: &Theme,
     ) -> Option<AiTeamAction> {
+        self.record_wake_context(ctx);
         self.poll_events();
 
         if !self.is_any_ui_open() {
@@ -3021,27 +4502,228 @@ impl AiTeamController {
     }
 }
 
+struct PipelineCleanupGuard {
+    completed: bool,
+    telemetry_tx: watch::Sender<AgentTelemetrySnapshot>,
+    ui_tx: mpsc::Sender<UiAsyncMessage>,
+    channel: String,
+    wake: egui::Context,
+}
+
+impl Drop for PipelineCleanupGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            let mut snap = self.telemetry_tx.borrow().clone();
+            snap.active = false;
+            snap.active_tool = None;
+            snap.cancelled = true;
+            let _ = self.telemetry_tx.send(snap);
+            let _ = self.ui_tx.try_send(UiAsyncMessage::PipelineDone {
+                channel: self.channel.clone(),
+                summary_markdown: "Structured Pipeline stopped.".to_owned(),
+                is_error: true,
+            });
+            self.wake.request_repaint();
+        }
+    }
+}
+
+fn missing_enterprise_endpoint_notice(missing_roles: &[&str]) -> String {
+    let roles_str = if missing_roles.is_empty() {
+        "planner, coder, reviewer".to_owned()
+    } else {
+        missing_roles.join(", ")
+    };
+    format!(
+        "Structured Pipeline mode requires an `[enterprise]` endpoint in `~/.config/vimrs/config.toml` or `.vimrs/config.toml`.\n\
+         Missing role endpoint(s): {roles_str}.\n\n\
+         Configure a provider (`OpenAiCompatible` / `AzureOpenAi` / `Ollama` / `AnthropicCompatible`), for example:\n\
+         ```toml\n\
+         [enterprise]\n\
+         default_endpoint = \"local\"\n\n\
+         [enterprise.endpoints.local]\n\
+         provider = \"ollama\" # or \"openai_compatible\", \"azure_openai\", \"anthropic_compatible\"\n\
+         base_url = \"http://127.0.0.1:11434\"\n\
+         default_model = \"qwen2.5-coder:32b\"\n\
+         # api_key_env = \"OPENAI_API_KEY\"\n\n\
+         [enterprise.role_models.planner]\n\
+         model = \"qwen2.5-coder:32b\"\n\
+         [enterprise.role_models.coder]\n\
+         model = \"qwen2.5-coder:32b\"\n\
+         [enterprise.role_models.reviewer]\n\
+         model = \"qwen2.5-coder:32b\"\n\
+         ```"
+    )
+}
+
+fn compose_pipeline_task_prompt(task: &str, extras: &PromptExtras) -> String {
+    let mut parts = Vec::new();
+    parts.push(task.to_owned());
+
+    if let Some(ctx) = &extras.editor_context {
+        let mut header = String::from("Attached editor context:");
+        if let Some(path) = &ctx.file_path {
+            use std::fmt::Write as _;
+            let _ = write!(header, " {} (line {})", path.display(), ctx.cursor_line + 1);
+        }
+        if let Some(sel) = &ctx.selected_text {
+            if !sel.trim().is_empty() {
+                let bounded = truncate_with_head_tail_summary(sel, 4096);
+                header.push_str("\n```\n");
+                header.push_str(&bounded);
+                header.push_str("\n```");
+            }
+        }
+        parts.push(header);
+    }
+
+    for block in &extras.skill_blocks {
+        if !block.trim().is_empty() {
+            parts.push(block.clone());
+        }
+    }
+
+    parts.join("\n\n")
+}
+
+fn classify_pipeline_role(label: &str) -> &'static str {
+    let trimmed = label.trim_start();
+    if trimmed.starts_with("Planner") {
+        "Planner"
+    } else if trimmed.starts_with("Coder") {
+        "Coder"
+    } else if trimmed.starts_with("Reviewer") {
+        "Reviewer"
+    } else {
+        "Pipeline"
+    }
+}
+
+fn format_pipeline_outcome(outcome: &PipelineOutcome) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    match outcome {
+        PipelineOutcome::Completed {
+            plan,
+            subtask_reports,
+            total_tokens,
+            staged_files,
+            staged_hunks,
+        } => {
+            let approved = subtask_reports
+                .iter()
+                .filter(|r| matches!(r.status, SubtaskStatus::Approved { .. }))
+                .count();
+            let _ = writeln!(
+                out,
+                "**Structured Pipeline Completed** ({approved}/{} subtask(s) approved, {total_tokens} tok)",
+                subtask_reports.len()
+            );
+            if !plan.summary.trim().is_empty() {
+                let _ = writeln!(out, "Plan: {}", plan.summary.trim());
+            }
+            for rep in subtask_reports {
+                match &rep.status {
+                    SubtaskStatus::Approved { notes } => {
+                        let note_str = if notes.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!(" — {}", notes.trim())
+                        };
+                        let _ = writeln!(
+                            out,
+                            "- [Approved] #{} {} ({} attempt(s)){}",
+                            rep.subtask.id, rep.subtask.title, rep.attempts, note_str
+                        );
+                    }
+                    SubtaskStatus::FailedAfterRetries { last_failure } => {
+                        let _ = writeln!(
+                            out,
+                            "- [Failed after retries] #{} {} ({} attempt(s)) — {}",
+                            rep.subtask.id,
+                            rep.subtask.title,
+                            rep.attempts,
+                            last_failure.summary.trim()
+                        );
+                    }
+                    SubtaskStatus::Cancelled => {
+                        let _ = writeln!(out, "- [Cancelled] #{} {}", rep.subtask.id, rep.subtask.title);
+                    }
+                }
+            }
+            if *staged_hunks > 0 {
+                let _ = write!(
+                    out,
+                    "\nStaged {staged_hunks} hunk(s) across {staged_files} file(s) in RAM (disk untouched). Review inline with Alt+Y / Alt+N or Ctrl+Shift+Y / Ctrl+Shift+N."
+                );
+            }
+        }
+        PipelineOutcome::Cancelled {
+            plan,
+            subtask_reports,
+            total_tokens,
+        } => {
+            let planned = plan.as_ref().map_or(subtask_reports.len(), |p| p.subtasks.len());
+            let _ = write!(
+                out,
+                "**Structured Pipeline Cancelled** ({}/{planned} subtask(s) finished before stop, {total_tokens} tok)",
+                subtask_reports.len()
+            );
+        }
+    }
+    SecretRedactor::redact(out.trim_end())
+}
+
 struct SpawnMemberRequest {
     spec: vimrs_agents::AgentSpec,
     name: String,
-    cwd: PathBuf,
-    assigned_worktree: Option<AgentWorktree>,
-    mcp_servers: Vec<agent_client_protocol::v1::schema::McpServer>,
+    workspace_root: PathBuf,
+    team_name: String,
+    use_worktree: bool,
+    mcp_hub: Option<Arc<RoomMcpHub>>,
+    mcp_host: Arc<tokio::sync::Mutex<Option<EmbeddedMcpHost>>>,
     resume_session_id: Option<String>,
     policies: PolicyTable,
     rate_guard: Arc<vimrs_agents::RateGuard>,
     pool: Arc<Mutex<HashMap<String, Arc<ManagedAgent>>>>,
-    ui_tx: std::sync::mpsc::Sender<UiAsyncMessage>,
+    ui_tx: mpsc::Sender<UiAsyncMessage>,
     ctx_wake: egui::Context,
+}
+
+async fn ensure_mcp_servers_async(
+    hub: Option<Arc<RoomMcpHub>>,
+    mcp_host: Arc<tokio::sync::Mutex<Option<EmbeddedMcpHost>>>,
+) -> Vec<agent_client_protocol::v1::schema::McpServer> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Vec::new();
+    };
+    let mut guard = mcp_host.lock().await;
+    if guard.is_none() {
+        if let Some(hub_arc) = hub {
+            match EmbeddedMcpHost::start_loopback(hub_arc).await {
+                Ok(host) => *guard = Some(host),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to start embedded MCP loopback host");
+                }
+            }
+        }
+    }
+    guard
+        .as_ref()
+        .map(|host| vec![host.acp_stdio_server(exe, vec!["--mcp-bridge".to_string()])])
+        .unwrap_or_default()
 }
 
 async fn spawn_and_register_member(req: SpawnMemberRequest) {
     let SpawnMemberRequest {
         spec,
         name,
-        cwd,
-        assigned_worktree,
-        mcp_servers,
+        workspace_root,
+        team_name,
+        use_worktree,
+        mcp_hub,
+        mcp_host,
         resume_session_id,
         policies,
         rate_guard,
@@ -3049,6 +4731,28 @@ async fn spawn_and_register_member(req: SpawnMemberRequest) {
         ui_tx,
         ctx_wake,
     } = req;
+
+    let mcp_servers = ensure_mcp_servers_async(mcp_hub, mcp_host).await;
+
+    // Resolve optional per-agent git worktree off the UI thread.
+    let (cwd, assigned_worktree) = if use_worktree {
+        let root_clone = workspace_root.clone();
+        let tname = team_name.clone();
+        let mname = name.clone();
+        tokio::task::spawn_blocking(move || {
+            if WorktreeManager::is_git_repo(&root_clone) {
+                if let Ok(wt) = WorktreeManager::ensure_worktree(&root_clone, &tname, &mname) {
+                    return (wt.path.clone(), Some(wt));
+                }
+            }
+            (root_clone, None)
+        })
+        .await
+        .unwrap_or((workspace_root, None))
+    } else {
+        (workspace_root, None)
+    };
+
     let (event_tx, mut event_rx) = mpsc::channel(DEFAULT_EVENT_CHANNEL_CAPACITY);
     let (perm_tx, mut perm_rx) = mpsc::channel(DEFAULT_PERMISSION_CHANNEL_CAPACITY);
 
@@ -3056,7 +4760,7 @@ async fn spawn_and_register_member(req: SpawnMemberRequest) {
     let wake_evt = ctx_wake.clone();
     tokio::spawn(async move {
         while let Some(evt) = event_rx.recv().await {
-            let _ = ui_tx_evt.send(UiAsyncMessage::Agent(evt));
+            let _ = ui_tx_evt.send(UiAsyncMessage::Agent(evt)).await;
             wake_evt.request_repaint();
         }
     });
@@ -3065,7 +4769,9 @@ async fn spawn_and_register_member(req: SpawnMemberRequest) {
     let wake_perm = ctx_wake.clone();
     tokio::spawn(async move {
         while let Some(perm) = perm_rx.recv().await {
-            let _ = ui_tx_perm.send(UiAsyncMessage::Permission(Box::new(perm)));
+            let _ = ui_tx_perm
+                .send(UiAsyncMessage::Permission(Box::new(perm)))
+                .await;
             wake_perm.request_repaint();
         }
     });
@@ -3094,36 +4800,57 @@ async fn spawn_and_register_member(req: SpawnMemberRequest) {
             pool.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(name.to_lowercase(), Arc::new(agent));
-            let _ = ui_tx.send(UiAsyncMessage::MemberConnected {
-                name,
-                version,
-                session_id,
-                resumed,
-                worktree: assigned_worktree,
-            });
+            let _ = ui_tx
+                .send(UiAsyncMessage::MemberConnected {
+                    name,
+                    version,
+                    session_id,
+                    resumed,
+                    worktree: assigned_worktree,
+                })
+                .await;
         }
         Err(err) => {
-            let _ = ui_tx.send(UiAsyncMessage::MemberConnectFailed {
-                name,
-                error: err.to_string(),
-            });
+            let _ = ui_tx
+                .send(UiAsyncMessage::MemberConnectFailed {
+                    name,
+                    error: err.to_string(),
+                })
+                .await;
         }
     }
     ctx_wake.request_repaint();
 }
 
-fn resolve_tool_card_path(title: &str, lines: &[String], workspace_root: &Path) -> Option<PathBuf> {
+fn entry_ram_bytes(entry: &TimelineEntry) -> usize {
+    let body = match &entry.kind {
+        TimelineKind::Message { text, .. } => text.len(),
+        TimelineKind::ToolCard(card) => {
+            card.id.len()
+                + card.title.len()
+                + card.status.len()
+                + card.lines.iter().map(String::len).sum::<usize>()
+        }
+    };
+    entry.author_label.len() + entry.author_role.len() + body + 96
+}
+
+fn extract_candidate_tool_paths(
+    title: &str,
+    lines: &[String],
+    workspace_root: &Path,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
     for token in title.split_whitespace() {
-        let cleaned = token.trim_matches(|c| matches!(c, '`' | '\'' | '"' | '(' | ')' | ',' | ':'));
+        let cleaned =
+            token.trim_matches(|c| matches!(c, '`' | '\'' | '"' | '(' | ')' | ',' | ':'));
         if cleaned.contains('/') || cleaned.contains('.') {
             let candidate = if Path::new(cleaned).is_absolute() {
                 PathBuf::from(cleaned)
             } else {
                 workspace_root.join(cleaned)
             };
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+            candidates.push(candidate);
         }
     }
     for line in lines {
@@ -3138,13 +4865,11 @@ fn resolve_tool_card_path(title: &str, lines: &[String], workspace_root: &Path) 
                 } else {
                     workspace_root.join(cleaned)
                 };
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
+                candidates.push(candidate);
             }
         }
     }
-    None
+    candidates
 }
 
 fn extract_tool_call_lines(contents: &[ToolCallContent]) -> Vec<String> {
@@ -3164,13 +4889,22 @@ fn extract_tool_call_lines(contents: &[ToolCallContent]) -> Vec<String> {
             }
             ToolCallContent::Content(c) => {
                 if let ContentBlock::Text(t) = &c.content {
-                    for l in t.text.lines().take(25) {
+                    let bounded =
+                        truncate_with_head_tail_summary(&t.text, MAX_TOOL_OUTPUT_BYTES);
+                    for l in bounded.lines().take(40) {
                         lines.push(l.to_string());
                     }
                 }
             }
             _ => {}
         }
+    }
+    // Guarantee total payload stays within 8 KiB budget.
+    let total_bytes: usize = lines.iter().map(String::len).sum();
+    if total_bytes > MAX_TOOL_OUTPUT_BYTES {
+        let joined = lines.join("\n");
+        let capped = truncate_with_head_tail_summary(&joined, MAX_TOOL_OUTPUT_BYTES);
+        return capped.lines().map(str::to_owned).collect();
     }
     lines
 }
@@ -3297,6 +5031,7 @@ mod tests {
         ctrl.handle_async_message(UiAsyncMessage::Permission(Box::new(
             PermissionRequestEvent {
                 agent_name: "codex".to_string(),
+                working_dir: dir.path().to_path_buf(),
                 request: RequestPermissionRequest::new(
                     "s1",
                     ToolCallUpdate::new(
@@ -3327,6 +5062,7 @@ mod tests {
         ctrl.handle_async_message(UiAsyncMessage::Permission(Box::new(
             PermissionRequestEvent {
                 agent_name: "agy".to_string(),
+                working_dir: dir.path().to_path_buf(),
                 request: RequestPermissionRequest::new(
                     "s2",
                     ToolCallUpdate::new(ToolCallId::new("t2"), ToolCallUpdateFields::new()),
@@ -3341,6 +5077,51 @@ mod tests {
             rx2.blocking_recv().expect("decision"),
             PermissionDecision::Deny
         );
+    }
+
+    #[test]
+    fn shell_gate_confirmation_card_displays_exact_cwd_and_command_and_enforces_approval() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let expected_cwd = dir.path().canonicalize().expect("canonicalize");
+        let mut ctrl = AiTeamController::new(expected_cwd.clone());
+
+        let (gate, mut gate_rx) = ShellExecutionGate::channel(4);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        // Request shell execution in background and verify PendingPermissionCard exposes exact cwd + cmd.
+        let cwd_for_cmd = expected_cwd.clone();
+        let gate_clone = gate.clone();
+        let exec_task = rt.spawn(async move {
+            gate_clone
+                .request_and_execute(
+                    "coder",
+                    cwd_for_cmd,
+                    "echo denied-by-ui".to_owned(),
+                    Vec::new(),
+                    Some("run check".to_owned()),
+                    None,
+                )
+                .await
+        });
+
+        let pending = rt.block_on(gate_rx.recv()).expect("pending shell approval");
+        ctrl.handle_async_message(UiAsyncMessage::ShellApproval(Box::new(pending)));
+        assert_eq!(ctrl.pending_permission_count(), 1);
+        let card = &ctrl.pending_permissions[0];
+        assert_eq!(card.working_dir, expected_cwd);
+        assert_eq!(card.shell_command.as_deref(), Some("echo denied-by-ui"));
+        let card_id = card.id;
+
+        // Denying via UI blocks execution.
+        ctrl.respond_permission(card_id, PermissionDecision::Deny);
+        let err = rt
+            .block_on(exec_task)
+            .expect("join")
+            .expect_err("UI deny must block shell command");
+        assert!(matches!(err, vimrs_agents::AgentsError::PermissionDenied(_)));
     }
 
     #[test]
@@ -3897,5 +5678,363 @@ mod tests {
 
         // Third Esc is a no-op.
         assert!(!ctrl.dismiss_top_layer());
+    }
+
+    #[test]
+    fn workspace_repo_map_async_notification_updates_evicts_and_shares_with_mcp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_dir = dir.path().join("src");
+        std::fs::create_dir_all(&src_dir).expect("mkdir src");
+        let file_a = src_dir.join("alpha.rs");
+        let file_b = src_dir.join("beta.rs");
+        std::fs::write(&file_a, "pub fn initial_alpha() -> usize { 1 }\n").expect("write alpha");
+        std::fs::write(&file_b, "pub fn initial_beta() -> usize { 2 }\n").expect("write beta");
+
+        let pool = Arc::new(UiWorkerPool::new().expect("worker pool"));
+        let mut ctrl = AiTeamController::new_with_pool(dir.path().to_path_buf(), Arc::clone(&pool));
+        let _ = ctrl.ensure_worker_and_mcp().expect("ensure mcp");
+        let hub_map = ctrl.mcp_hub.as_ref().expect("mcp hub").repo_map();
+
+        // Incremental async notification updates BOTH controller RepoMap and RoomMcpHub's shared RepoMap.
+        ctrl.notify_file_modified(file_a.clone());
+        ctrl.notify_file_modified(file_b.clone());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if ctrl.repo_map().get("src/alpha.rs").is_some()
+                && ctrl.repo_map().get("src/beta.rs").is_some()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(
+            hub_map
+                .render_for_planner(4096)
+                .contains("initial_alpha"),
+            "RoomMcpHub must share the live WorkspaceRepoMap instance"
+        );
+
+        // Overwrite alpha.rs and verify incremental refresh picks up the new symbol.
+        std::fs::write(&file_a, "pub fn renamed_alpha() -> usize { 99 }\n")
+            .expect("rewrite alpha");
+        ctrl.notify_file_modified(file_a.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if ctrl.repo_map().render_for_planner(4096).contains("renamed_alpha") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(ctrl.repo_map().render_for_planner(4096).contains("renamed_alpha"));
+        assert!(!ctrl.repo_map().render_for_planner(4096).contains("initial_alpha"));
+
+        // Deleting alpha.rs and calling notify_file_modified evicts it cleanly inside the worker.
+        std::fs::remove_file(&file_a).expect("remove alpha");
+        ctrl.notify_file_modified(file_a);
+        // Explicitly calling notify_file_removed evicts beta.rs cleanly as well.
+        ctrl.notify_file_removed(file_b);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if ctrl.repo_map().get("src/alpha.rs").is_none()
+                && ctrl.repo_map().get("src/beta.rs").is_none()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(ctrl.repo_map().get("src/alpha.rs").is_none());
+        assert!(ctrl.repo_map().get("src/beta.rs").is_none());
+
+        // Switching workspace root resets WorkspaceRepoMap and updates RoomMcpHub cleanly.
+        let other = tempfile::tempdir().expect("other tempdir");
+        ctrl.set_workspace_root(other.path().to_path_buf());
+        let new_hub_map = ctrl.mcp_hub.as_ref().expect("mcp hub").repo_map();
+        assert_eq!(ctrl.workspace_root, other.path());
+        assert_eq!(new_hub_map.stats().tracked_files, 0);
+    }
+
+    #[test]
+    fn cached_lsp_diagnostics_sync_bridges_into_composite_diagnostic_checker() {
+        use vimrs_agents::{DiagnosticChecker, DiagnosticSeverity};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("lib.rs");
+        std::fs::write(&file, "pub fn ok() {}\n").expect("write lib.rs");
+
+        let ctrl = AiTeamController::new(dir.path().to_path_buf());
+        ctrl.sync_lsp_diagnostics(
+            file.clone(),
+            vec![LspDiagnosticEntry {
+                line: 4,
+                col: 9,
+                severity: DiagnosticSeverity::Error,
+                message: "mismatched types: expected u32, found &str".to_owned(),
+            }],
+        );
+
+        let checker = CompositeDiagnosticChecker::with_treesitter_and_lsp(ctrl.lsp_diagnostics());
+        let combined = checker.check(dir.path(), &file, "pub fn broken( {\n");
+        assert!(
+            combined.iter().any(|d| d.message.contains("mismatched types")),
+            "expected bridged LSP diagnostic in CompositeDiagnosticChecker: {combined:?}"
+        );
+        assert!(
+            combined.len() >= 2,
+            "expected both Tree-sitter syntax diagnostic and bridged LSP diagnostic: {combined:?}"
+        );
+
+        ctrl.clear_lsp_diagnostics(&file);
+        let after_clear = checker.check(dir.path(), &file, "pub fn clean() {}\n");
+        assert!(after_clear.is_empty(), "expected cleared diagnostics, got {after_clear:?}");
+    }
+
+    #[test]
+    fn structured_pipeline_missing_enterprise_endpoint_posts_actionable_notice() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ctrl = AiTeamController::new(dir.path().to_path_buf());
+        let ctx = egui::Context::default();
+
+        // Switch via `/mode pipeline` slash command.
+        ctrl.composer_text = "/mode pipeline".to_owned();
+        ctrl.submit_composer(&ctx);
+        assert_eq!(ctrl.team.mode, TeamMode::StructuredPipeline);
+
+        // Submitting a task with no `[enterprise]` endpoints configured must not panic or hang.
+        ctrl.composer_text = "Implement structured logging".to_owned();
+        ctrl.submit_composer(&ctx);
+        assert!(!ctrl.is_running);
+
+        let entries = ctrl.timelines.get("general").expect("general timeline");
+        let notice = entries
+            .iter()
+            .rev()
+            .find_map(|e| match &e.kind {
+                TimelineKind::Message { text, .. } if text.contains("[enterprise]") => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .expect("actionable [enterprise] guidance message in timeline");
+        assert!(notice.contains("OpenAiCompatible"));
+        assert!(notice.contains("AzureOpenAi"));
+        assert!(notice.contains("Ollama"));
+        assert!(notice.contains("AnthropicCompatible"));
+    }
+
+    #[test]
+    fn structured_pipeline_live_dispatch_and_single_agent_stop_cancellation() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use vimrs::config::{EndpointProfile, EndpointProviderKind};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_dir = dir.path().join("src");
+        std::fs::create_dir_all(&src_dir).expect("mkdir src");
+        let target_file = src_dir.join("calc.rs");
+        std::fs::write(&target_file, "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n")
+            .expect("write calc.rs");
+
+        let pool = Arc::new(UiWorkerPool::new().expect("worker pool"));
+
+        // Local mock OpenAI-compatible HTTP server driving Planner -> Coder (patch_file) -> Reviewer.
+        let (addr, server_handle) = pool.runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback mock server");
+            let addr = listener.local_addr().expect("local addr");
+            let step = Arc::new(AtomicUsize::new(0));
+            let step_clone = Arc::clone(&step);
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let call_idx = step_clone.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 32 * 1024];
+                        let _ = stream.read(&mut buf).await;
+
+                        let body = match call_idx {
+                            // 0: Planner returns structured 1-subtask plan.
+                            0 => serde_json::json!({
+                                "choices": [{
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "{\"summary\":\"Fix add implementation\",\"subtasks\":[{\"id\":1,\"title\":\"Fix subtraction bug in add\",\"target_files\":[\"src/calc.rs\"],\"acceptance_criteria\":\"add returns a + b\"}]}"
+                                    }
+                                }],
+                                "usage": { "prompt_tokens": 100, "completion_tokens": 40 }
+                            }),
+                            // 1: Coder invokes `patch_file` to stage the fix in RAM.
+                            1 => serde_json::json!({
+                                "choices": [{
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "",
+                                        "tool_calls": [{
+                                            "id": "call_patch_1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "patch_file",
+                                                "arguments": "{\"path\":\"src/calc.rs\",\"edits\":[{\"search\":\"a - b\",\"replace\":\"a + b\"}]}"
+                                            }
+                                        }]
+                                    }
+                                }],
+                                "usage": { "prompt_tokens": 80, "completion_tokens": 30 }
+                            }),
+                            // 2: Coder finishes with concise JSON summary.
+                            2 => serde_json::json!({
+                                "choices": [{
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "{\"summary\":\"Fixed add to return a + b\",\"modified_files\":[\"src/calc.rs\"]}"
+                                    }
+                                }],
+                                "usage": { "prompt_tokens": 90, "completion_tokens": 25 }
+                            }),
+                            // 3: Reviewer approves the staged diff.
+                            _ => serde_json::json!({
+                                "choices": [{
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "{\"verdict\":\"approved\",\"notes\":\"Staged diff fixes add cleanly\"}"
+                                    }
+                                }],
+                                "usage": { "prompt_tokens": 70, "completion_tokens": 20 }
+                            }),
+                        };
+
+                        let payload = body.to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (addr, task)
+        });
+
+        let mut endpoints = BTreeMap::new();
+        endpoints.insert(
+            "mock".to_owned(),
+            EndpointProfile {
+                provider: EndpointProviderKind::OpenAiCompatible,
+                base_url: format!("http://{addr}"),
+                default_model: Some("mock-model".to_owned()),
+                timeout_secs: 10,
+                ..EndpointProfile::default()
+            },
+        );
+        let enterprise = EnterpriseConfig {
+            default_endpoint: Some("mock".to_owned()),
+            endpoints,
+            role_models: BTreeMap::new(),
+        };
+
+        let staged_diffs = Arc::new(RwLock::new(StagedDiffStore::new()));
+        let single_agent_stop = Arc::new(StopController::new());
+        let mut ctrl = AiTeamController::new_with_pool(dir.path().to_path_buf(), Arc::clone(&pool));
+        ctrl.set_security_and_enterprise(SecurityPolicy::default(), enterprise);
+        ctrl.set_staged_diffs(Arc::clone(&staged_diffs));
+        ctrl.set_stop_controller(Arc::clone(&single_agent_stop));
+        ctrl.set_team_mode(TeamMode::StructuredPipeline);
+
+        let ctx = egui::Context::default();
+        ctrl.composer_text = "Fix add in src/calc.rs".to_owned();
+        ctrl.submit_composer(&ctx);
+        assert!(ctrl.is_running);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ctrl.is_running && std::time::Instant::now() < deadline {
+            ctrl.poll_events();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        ctrl.poll_events();
+        assert!(!ctrl.is_running, "pipeline should finish cleanly");
+
+        // Verify staged diff in RAM (disk remains untouched!), telemetry tokens, and timeline summary.
+        let disk_text = std::fs::read_to_string(&target_file).expect("read disk calc.rs");
+        assert!(disk_text.contains("a - b"), "pipeline must never mutate disk directly");
+        {
+            let store = staged_diffs.read().expect("read staged_diffs");
+            assert_eq!(store.staged_file_count(), 1);
+            assert!(store.total_pending_hunks() >= 1);
+            let staged = store.get_arc(&target_file).expect("staged calc.rs");
+            assert!(staged.staged_text.contains("a + b"));
+        }
+        let snap = ctrl.live_telemetry();
+        assert!(snap.prompt_tokens > 0 && snap.completion_tokens > 0);
+        assert_eq!(snap.staged_files, 1);
+
+        let entries = ctrl.timelines.get("general").expect("general timeline");
+        assert!(entries.iter().any(|e| e.author_label == "AI Pipeline"));
+        assert!(entries.iter().any(|e| match &e.kind {
+            TimelineKind::Message { text, .. } => text.contains("Structured Pipeline Completed"),
+            _ => false,
+        }));
+        server_handle.abort();
+
+        // Now verify `single_agent_stop` genuinely cancels an in-flight pipeline run.
+        let (slow_addr, slow_handle) = pool.runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind slow server");
+            let addr = listener.local_addr().expect("slow local addr");
+            let task = tokio::spawn(async move {
+                while let Ok((_stream, _)) = listener.accept().await {
+                    // Hold socket open without replying until cancelled.
+                    tokio::spawn(async move {
+                        let _hold = _stream;
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    });
+                }
+            });
+            (addr, task)
+        });
+
+        let mut slow_endpoints = BTreeMap::new();
+        slow_endpoints.insert(
+            "slow".to_owned(),
+            EndpointProfile {
+                provider: EndpointProviderKind::OpenAiCompatible,
+                base_url: format!("http://{slow_addr}"),
+                default_model: Some("slow-model".to_owned()),
+                timeout_secs: 30,
+                ..EndpointProfile::default()
+            },
+        );
+        ctrl.set_security_and_enterprise(
+            SecurityPolicy::default(),
+            EnterpriseConfig {
+                default_endpoint: Some("slow".to_owned()),
+                endpoints: slow_endpoints,
+                role_models: BTreeMap::new(),
+            },
+        );
+        ctrl.composer_text = "Task that will be cancelled".to_owned();
+        ctrl.submit_composer(&ctx);
+        assert!(ctrl.is_running);
+
+        // Give the pipeline a moment to enter the HTTP request, then trigger shared single_agent_stop.
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        single_agent_stop.stop_all();
+
+        let cancel_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while ctrl.is_running && std::time::Instant::now() < cancel_deadline {
+            ctrl.poll_events();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        ctrl.poll_events();
+        assert!(
+            !ctrl.is_running,
+            "single_agent_stop.stop_all() must cancel the active AiTeamPipeline run promptly"
+        );
+        slow_handle.abort();
     }
 }

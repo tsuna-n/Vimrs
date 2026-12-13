@@ -379,7 +379,7 @@ fn show_permission_banners(ctrl: &mut AiTeamController, ui: &mut egui::Ui, palet
         return;
     }
 
-    let cards_view: Vec<(u64, String, String, String)> = ctrl
+    let cards_view: Vec<(u64, String, String, String, String, Option<String>)> = ctrl
         .pending_permissions
         .iter()
         .map(|c| {
@@ -388,19 +388,24 @@ fn show_permission_banners(ctrl: &mut AiTeamController, ui: &mut egui::Ui, palet
                 c.agent_name.clone(),
                 c.tool_title.clone(),
                 c.detail_preview.clone(),
+                c.working_dir.display().to_string(),
+                c.shell_command.clone(),
             )
         })
         .collect();
 
     let mut decisions: Vec<(u64, PermissionDecision)> = Vec::new();
 
-    for (id, agent_name, tool_title, detail_preview) in cards_view {
+    for (id, agent_name, tool_title, detail_preview, working_dir, shell_command) in cards_view {
+        let is_shell = shell_command.is_some();
+        let accent = if is_shell {
+            palette.danger
+        } else {
+            palette.warning
+        };
         egui::Frame::NONE
-            .fill(with_alpha(
-                palette.warning,
-                if palette.is_light { 24 } else { 30 },
-            ))
-            .stroke(Stroke::new(1.0_f32, with_alpha(palette.warning, 160)))
+            .fill(with_alpha(accent, if palette.is_light { 22 } else { 28 }))
+            .stroke(Stroke::new(1.0_f32, with_alpha(accent, 175)))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(8))
             .show(ui, |ui| {
@@ -408,33 +413,74 @@ fn show_permission_banners(ctrl: &mut AiTeamController, ui: &mut egui::Ui, palet
                 ui.horizontal(|ui| {
                     let (sh_rect, _) =
                         ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
-                    icons::paint_shield_icon(ui.painter(), sh_rect, palette.warning);
+                    icons::paint_shield_icon(ui.painter(), sh_rect, accent);
+                    let heading = if is_shell {
+                        format!("Confirm Shell Command — {agent_name}")
+                    } else {
+                        format!("Permission: {agent_name}")
+                    };
                     ui.label(
-                        RichText::new(format!("Permission: {agent_name}"))
+                        RichText::new(heading)
                             .strong()
                             .size(11.5)
                             .color(palette.text_primary),
                     );
                 });
-                ui.label(
-                    RichText::new(&tool_title)
-                        .size(11.5)
-                        .color(palette.text_secondary),
-                );
-                if !detail_preview.is_empty() {
+                if let Some(cmd) = shell_command {
+                    ui.add_space(2.0);
+                    egui::Frame::NONE
+                        .fill(with_alpha(
+                            palette.elevated_bg,
+                            if palette.is_light { 210 } else { 190 },
+                        ))
+                        .stroke(Stroke::new(1.0_f32, palette.border))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(format!("cwd: {working_dir}"))
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(palette.text_muted),
+                            );
+                            ui.label(
+                                RichText::new(format!("$ {cmd}"))
+                                    .monospace()
+                                    .strong()
+                                    .size(11.0)
+                                    .color(palette.text_primary),
+                            );
+                        });
+                    if !detail_preview.is_empty() {
+                        ui.label(
+                            RichText::new(format!("Reason: {detail_preview}"))
+                                .size(10.5)
+                                .color(palette.text_secondary),
+                        );
+                    }
+                } else {
                     ui.label(
-                        RichText::new(&detail_preview)
-                            .monospace()
-                            .size(10.5)
-                            .color(palette.text_muted),
+                        RichText::new(&tool_title)
+                            .size(11.5)
+                            .color(palette.text_secondary),
                     );
+                    if !detail_preview.is_empty() {
+                        ui.label(
+                            RichText::new(&detail_preview)
+                                .monospace()
+                                .size(10.5)
+                                .color(palette.text_muted),
+                        );
+                    }
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
+                    let approve_label = if is_shell { "Approve & Run" } else { "Allow" };
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Allow")
+                                RichText::new(approve_label)
                                     .size(11.0)
                                     .strong()
                                     .color(contrasting_text_color(palette.success)),
@@ -484,17 +530,19 @@ fn show_message_stream(
         .timelines
         .get(&ch_key)
         .is_none_or(std::collections::VecDeque::is_empty);
-    let active_streams: Vec<(String, String)> = ctrl
+    let has_active_streams = ctrl
         .streaming_buffers
         .iter()
-        .filter(|((ch, _), text)| ch == &ch_key && !text.is_empty())
-        .map(|((_, agent), text)| (agent.clone(), text.clone()))
-        .collect();
+        .any(|((ch, _), text)| ch == &ch_key && !text.is_empty());
 
     // Repaint smoothly ONLY while streaming or running (0% idle CPU when idle!).
-    if !active_streams.is_empty() || ctrl.is_running {
+    if has_active_streams || ctrl.is_running {
         ctx.request_repaint_after(Duration::from_millis(60));
     }
+
+    let mut toggle_card_idx: Option<usize> = None;
+    let mut pending_notice: Option<String> = None;
+    let mut quick_start_rendered = false;
 
     egui::ScrollArea::vertical()
         .id_salt(("ai_team_chat_stream", &ch_key))
@@ -505,8 +553,9 @@ fn show_message_stream(
             ui.set_width(stream_w);
             ui.set_max_width(stream_w);
 
-            if is_empty_timeline && active_streams.is_empty() && !ctrl.is_running {
+            if is_empty_timeline && !has_active_streams && !ctrl.is_running {
                 show_quick_start_card(ctrl, ctx, ui, palette);
+                quick_start_rendered = true;
                 return;
             }
 
@@ -522,159 +571,146 @@ fn show_message_stream(
                 ui.add_space(6.0);
             }
 
-            let entry_count = ctrl.timelines.get(&ch_key).map_or(0, |d| d.len());
-            let mut toggle_card_idx: Option<usize> = None;
-            let mut copied_notice: Option<&'static str> = None;
+            if let Some(entries) = ctrl.timelines.get(&ch_key) {
+                for (idx, entry) in entries.iter().enumerate() {
+                    let resolved_color = entry.author_color.resolve(palette);
+                    let is_user = entry.author_role == "ผู้ใช้"
+                        || entry.author_role.eq_ignore_ascii_case("user")
+                        || entry.author_label == "คุณ"
+                        || entry.author_label.eq_ignore_ascii_case("you");
+                    let is_system = entry.author_role.is_empty()
+                        && (entry.author_label.contains("Safe Mode")
+                            || entry.author_label.eq_ignore_ascii_case("system")
+                            || entry.author_label.eq_ignore_ascii_case("skill"));
 
-            for idx in 0..entry_count {
-                let entry_snapshot = ctrl
-                    .timelines
-                    .get(&ch_key)
-                    .and_then(|d| d.get(idx))
-                    .cloned();
-                let Some(entry) = entry_snapshot else {
-                    continue;
-                };
-
-                let resolved_color = entry.author_color.resolve(palette);
-                let is_user = entry.author_role == "ผู้ใช้"
-                    || entry.author_role.eq_ignore_ascii_case("user")
-                    || entry.author_label == "คุณ"
-                    || entry.author_label.eq_ignore_ascii_case("you");
-                let is_system = entry.author_role.is_empty()
-                    && (entry.author_label.contains("Safe Mode")
-                        || entry.author_label.eq_ignore_ascii_case("system")
-                        || entry.author_label.eq_ignore_ascii_case("skill"));
-
-                match &entry.kind {
-                    TimelineKind::Message { text, depth, round } => {
-                        if is_system {
-                            show_system_pill(ui, &entry.author_label, text, palette);
-                        } else {
-                            let (bg, border) = if is_user {
-                                (palette.accent_soft, with_alpha(palette.accent, 110))
+                    match &entry.kind {
+                        TimelineKind::Message { text, depth, round } => {
+                            if is_system {
+                                show_system_pill(ui, &entry.author_label, text, palette);
                             } else {
-                                (palette.card_bg, palette.border)
-                            };
-                            egui::Frame::NONE
-                                .fill(bg)
-                                .stroke(Stroke::new(1.0_f32, border))
-                                .corner_radius(CornerRadius::same(9))
-                                .inner_margin(Margin::same(9))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
+                                let (bg, border) = if is_user {
+                                    (palette.accent_soft, with_alpha(palette.accent, 110))
+                                } else {
+                                    (palette.card_bg, palette.border)
+                                };
+                                egui::Frame::NONE
+                                    .fill(bg)
+                                    .stroke(Stroke::new(1.0_f32, border))
+                                    .corner_radius(CornerRadius::same(9))
+                                    .inner_margin(Margin::same(9))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
 
-                                    // Author header + right-aligned Copy message button
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        paint_avatar_badge(ui, &entry.author_label, resolved_color);
-                                        ui.label(
-                                            RichText::new(&entry.author_label)
-                                                .strong()
-                                                .size(12.0)
-                                                .color(if is_user {
-                                                    palette.accent_fg
-                                                } else {
-                                                    palette.text_primary
-                                                }),
-                                        );
-                                        if !entry.author_role.is_empty() && !is_user {
-                                            pill_badge(
+                                        // Author header + right-aligned Copy message button
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            paint_avatar_badge(
                                                 ui,
-                                                &entry.author_role,
-                                                palette.pill_bg,
-                                                palette.text_muted,
+                                                &entry.author_label,
+                                                resolved_color,
                                             );
-                                        }
-                                        if *depth > 0 {
-                                            pill_badge(
-                                                ui,
-                                                &format!("Depth {depth}"),
-                                                palette.pill_bg,
-                                                palette.text_muted,
+                                            ui.label(
+                                                RichText::new(&entry.author_label)
+                                                    .strong()
+                                                    .size(12.0)
+                                                    .color(if is_user {
+                                                        palette.accent_fg
+                                                    } else {
+                                                        palette.text_primary
+                                                    }),
                                             );
-                                        }
-                                        if let Some(r) = round {
-                                            pill_badge(
-                                                ui,
-                                                &format!("Round {r}"),
-                                                palette.accent_soft,
-                                                palette.accent_fg,
-                                            );
-                                        }
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if icon_button(
+                                            if !entry.author_role.is_empty() && !is_user {
+                                                pill_badge(
                                                     ui,
-                                                    palette,
-                                                    false,
-                                                    "Copy message",
-                                                    icons::paint_copy_icon,
-                                                )
-                                                .clicked()
-                                                {
-                                                    ctx.copy_text(text.clone());
-                                                    copied_notice =
-                                                        Some("Copied message to clipboard");
-                                                }
-                                            },
-                                        );
-                                    });
-
-                                    ui.add_space(4.0);
-
-                                    if let Some(md_act) =
-                                        render_markdown(ui, ("msg", entry.id), text, palette)
-                                    {
-                                        match md_act {
-                                            MarkdownAction::Copy(code) => {
-                                                ctx.copy_text(code);
-                                                copied_notice =
-                                                    Some("Copied code block to clipboard");
+                                                    &entry.author_role,
+                                                    palette.pill_bg,
+                                                    palette.text_muted,
+                                                );
                                             }
-                                            MarkdownAction::InsertCode(code) => {
-                                                action = Some(AiTeamAction::InsertCode(code));
+                                            if *depth > 0 {
+                                                pill_badge(
+                                                    ui,
+                                                    &format!("Depth {depth}"),
+                                                    palette.pill_bg,
+                                                    palette.text_muted,
+                                                );
+                                            }
+                                            if let Some(r) = round {
+                                                pill_badge(
+                                                    ui,
+                                                    &format!("Round {r}"),
+                                                    palette.accent_soft,
+                                                    palette.accent_fg,
+                                                );
+                                            }
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if icon_button(
+                                                        ui,
+                                                        palette,
+                                                        false,
+                                                        "Copy message",
+                                                        icons::paint_copy_icon,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        ctx.copy_text(text.clone());
+                                                        pending_notice = Some(
+                                                            "Copied message to clipboard"
+                                                                .to_owned(),
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        });
+
+                                        ui.add_space(4.0);
+
+                                        if let Some(md_act) =
+                                            render_markdown(ui, ("msg", entry.id), text, palette)
+                                        {
+                                            match md_act {
+                                                MarkdownAction::Copy(code) => {
+                                                    ctx.copy_text(code);
+                                                    pending_notice = Some(
+                                                        "Copied code block to clipboard".to_owned(),
+                                                    );
+                                                }
+                                                MarkdownAction::InsertCode(code) => {
+                                                    action = Some(AiTeamAction::InsertCode(code));
+                                                }
                                             }
                                         }
-                                    }
-                                });
+                                    });
+                            }
+                        }
+                        TimelineKind::ToolCard(card) => {
+                            let card_action = show_tool_diff_card(
+                                ui,
+                                entry.id,
+                                &entry.author_label,
+                                resolved_color,
+                                card,
+                                palette,
+                                || {
+                                    toggle_card_idx = Some(idx);
+                                },
+                            );
+                            if card_action.is_some() {
+                                action = card_action;
+                            }
                         }
                     }
-                    TimelineKind::ToolCard(card) => {
-                        let card_action = show_tool_diff_card(
-                            ui,
-                            entry.id,
-                            &entry.author_label,
-                            resolved_color,
-                            card,
-                            palette,
-                            || {
-                                toggle_card_idx = Some(idx);
-                            },
-                        );
-                        if card_action.is_some() {
-                            action = card_action;
-                        }
-                    }
-                }
-                ui.add_space(6.0);
-            }
-
-            if let Some(notice) = copied_notice {
-                ctrl.set_status_notice(notice.to_string());
-            }
-
-            if let Some(idx) = toggle_card_idx {
-                if let Some(entry) = ctrl.timelines.get_mut(&ch_key).and_then(|d| d.get_mut(idx)) {
-                    if let TimelineKind::ToolCard(card) = &mut entry.kind {
-                        card.expanded = !card.expanded;
-                    }
+                    ui.add_space(6.0);
                 }
             }
 
-            // Live streaming message cards (RoomEvent::TurnChunk)
-            for (agent_name, text) in &active_streams {
+            // Live streaming message cards (RoomEvent::TurnChunk) without per-frame String clones.
+            for ((ch, agent_name), text) in &ctrl.streaming_buffers {
+                if ch != &ch_key || text.is_empty() {
+                    continue;
+                }
                 let agent_color = ctrl
                     .team
                     .find_member(agent_name)
@@ -706,9 +742,8 @@ fn show_message_stream(
                             match md_act {
                                 MarkdownAction::Copy(code) => {
                                     ctx.copy_text(code);
-                                    ctrl.set_status_notice(
-                                        "Copied code block to clipboard".to_string(),
-                                    );
+                                    pending_notice =
+                                        Some("Copied code block to clipboard".to_owned());
                                 }
                                 MarkdownAction::InsertCode(code) => {
                                     action = Some(AiTeamAction::InsertCode(code));
@@ -720,7 +755,7 @@ fn show_message_stream(
             }
 
             // Thinking strip when running but no chunks have arrived yet
-            if ctrl.is_running && active_streams.is_empty() {
+            if ctrl.is_running && !has_active_streams {
                 ui.horizontal(|ui| {
                     status_dot(ui, palette.accent, true);
                     ui.label(
@@ -732,6 +767,23 @@ fn show_message_stream(
                 ui.add_space(4.0);
             }
         });
+
+    if !quick_start_rendered {
+        if let Some(notice) = pending_notice {
+            ctrl.set_status_notice(notice);
+        }
+        if let Some(idx) = toggle_card_idx {
+            if let Some(entry) = ctrl
+                .timelines
+                .get_mut(&ch_key)
+                .and_then(|d| d.get_mut(idx))
+            {
+                if let TimelineKind::ToolCard(card) = &mut entry.kind {
+                    card.expanded = !card.expanded;
+                }
+            }
+        }
+    }
 
     action
 }
