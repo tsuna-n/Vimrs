@@ -12,7 +12,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::time::Duration;
 
 use agent_client_protocol::v1::schema::{ContentBlock, SessionUpdate, StopReason};
@@ -20,11 +19,10 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use vimrs_agents::{
-    AcpSession, AcpSessionPool, AgentEvent, AgentManager, AgentSpec, AgentsError, AuthMode,
-    ComplianceError, ComplianceGuard, EmbeddedMcpHost, OfficialProvider, PermissionDecision,
-    PermissionRequestEvent, PolicyTable, RateGuardBlock, RoomMcpHub, RunOutcome, SessionStore,
-    TeamConfig, TeamMode, TeamRoom, TeamSessionManifest, DEFAULT_EVENT_CHANNEL_CAPACITY,
-    DEFAULT_PERMISSION_CHANNEL_CAPACITY, EMBEDDED_MCP_SERVER_NAME,
+    AcpSession, AcpSessionOptions, AgentEvent, AgentManager, AgentSpec, AgentsError, AuthMode,
+    ComplianceError, ComplianceGuard, OfficialProvider, PermissionDecision, PermissionRequestEvent,
+    PolicyTable, RateGuardBlock, DEFAULT_EVENT_CHANNEL_CAPACITY,
+    DEFAULT_PERMISSION_CHANNEL_CAPACITY,
 };
 
 fn mock_agent_bin() -> &'static str {
@@ -434,250 +432,9 @@ reason = "Test policy for verified official shim."
 }
 
 #[tokio::test]
-async fn team_room_orchestrates_multiple_real_acp_subprocesses_across_modes() {
+async fn acp_session_load_resumes_saved_session() {
     let workspace = tempfile::tempdir().expect("tempdir");
-    let team = TeamConfig::from_toml(
-        r##"
-name = "live-acp-squad"
-description = "Headless multi-agent ACP integration team"
-mode = "chat"
-safety = "standard"
-
-[limits]
-max_turns = 10
-max_delegation_depth = 3
-per_agent_timeout_secs = 15
-debate_rounds = 3
-max_messages_in_ram = 500
-
-[[members]]
-name = "codex"
-role = "lead"
-provider = "codex"
-auth = "chatgpt"
-color = "#10B981"
-
-[[members]]
-name = "opencode"
-role = "ผู้ตรวจโค้ด"
-provider = "opencode"
-auth = "other"
-color = "#EC4899"
-
-[[channels]]
-name = "general"
-
-[[channels]]
-name = "review"
-mode = "debate"
-"##,
-    )
-    .expect("valid team");
-
-    // Persist and reload from `.agents/teams/live-acp-squad.toml`.
-    let saved_path = team
-        .save_to_workspace(workspace.path())
-        .expect("save team file");
-    assert_eq!(
-        saved_path,
-        workspace.path().join(".agents/teams/live-acp-squad.toml")
-    );
-    let reloaded =
-        TeamConfig::load_from_workspace(workspace.path(), "live-acp-squad").expect("reload team");
-
-    // Spawn two independent real `mock_acp_agent` subprocesses (`codex` & `opencode`).
-    let mut children = Vec::new();
-    let mut pool = AcpSessionPool::new();
-    let mut _event_rxs = Vec::new();
-    let mut _perm_rxs = Vec::new();
-
-    for name in ["codex", "opencode"] {
-        let mut child = Command::new(mock_agent_bin())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn mock_acp_agent");
-        let stdin = child.stdin.take().expect("stdin");
-        let stdout = child.stdout.take().expect("stdout");
-        let (event_tx, event_rx) = mpsc::channel(DEFAULT_EVENT_CHANNEL_CAPACITY);
-        let (perm_tx, perm_rx) = mpsc::channel(DEFAULT_PERMISSION_CHANNEL_CAPACITY);
-
-        let session = AcpSession::connect_streams(
-            name,
-            stdin.compat_write(),
-            stdout.compat(),
-            workspace.path().to_path_buf(),
-            event_tx,
-            perm_tx,
-        )
-        .await
-        .expect("connect mock ACP session");
-
-        pool.insert(Arc::new(session));
-        children.push(child);
-        _event_rxs.push(event_rx);
-        _perm_rxs.push(perm_rx);
-    }
-
-    let compliance = Arc::new(ComplianceGuard::new(
-        PolicyTable::bundled_default().expect("policies"),
-    ));
-    let mut room = TeamRoom::new(reloaded, compliance);
-
-    // 1. Chat mode with Thai role mention routes specifically to `opencode`.
-    let chat_res = room
-        .send_user_message(
-            "general",
-            "tsuna",
-            "@ผู้ตรวจโค้ดช่วยตรวจโค้ดนี้หน่อย",
-            Some(TeamMode::Chat),
-            &pool,
-            None,
-        )
-        .await
-        .expect("chat mode");
-    assert_eq!(chat_res.outcome, RunOutcome::Completed);
-    assert_eq!(chat_res.turns_used, 1);
-    assert_eq!(chat_res.replies.len(), 1);
-    assert_eq!(chat_res.replies[0].0, "opencode");
-    assert!(chat_res.replies[0].1.contains("ACK:"));
-
-    // 2. Debate mode in `#review` runs 3 rounds x 2 real ACP agents = 6 turns, isolated from `#general`!
-    let debate_res = room
-        .send_user_message(
-            "review",
-            "tsuna",
-            "Should we use async traits?",
-            None, // uses `#review` channel default mode = `debate`
-            &pool,
-            None,
-        )
-        .await
-        .expect("debate mode");
-    assert_eq!(debate_res.outcome, RunOutcome::Completed);
-    assert_eq!(debate_res.mode, TeamMode::Debate);
-    assert_eq!(debate_res.turns_used, 6);
-    assert_eq!(debate_res.replies.len(), 6);
-    // Verify `#review` isolated context contains debate replies and NOT `#general` chat.
-    let review_transcript = room
-        .channel_context("review")
-        .expect("#review exists")
-        .render_recent_transcript(20);
-    assert!(review_transcript.contains("Should we use async traits?"));
-    assert!(!review_transcript.contains("@ผู้ตรวจโค้ดช่วยตรวจโค้ดนี้หน่อย"));
-
-    // 3. Parallel mode runs both real ACP subprocesses concurrently.
-    let parallel_res = room
-        .send_user_message(
-            "general",
-            "tsuna",
-            "@ทุกคน สรุปสถานะงาน",
-            Some(TeamMode::Parallel),
-            &pool,
-            None,
-        )
-        .await
-        .expect("parallel mode");
-    assert_eq!(parallel_res.outcome, RunOutcome::Completed);
-    assert_eq!(parallel_res.turns_used, 2);
-    assert_eq!(parallel_res.replies.len(), 2);
-
-    drop(pool);
-    for mut child in children {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-    }
-}
-
-#[tokio::test]
-async fn acp_session_new_injects_embedded_rmcp_server_descriptor() {
-    let workspace = tempfile::tempdir().expect("tempdir");
-    let team = TeamConfig::from_toml(
-        r##"
-name = "mcp-inject"
-[[members]]
-name = "codex"
-role = "lead"
-provider = "codex"
-auth = "chatgpt"
-"##,
-    )
-    .expect("team");
-    let compliance = Arc::new(ComplianceGuard::new(
-        PolicyTable::bundled_default().expect("policies"),
-    ));
-    let hub = Arc::new(RoomMcpHub::new(team, compliance));
-    let mcp_host = EmbeddedMcpHost::start_loopback(hub)
-        .await
-        .expect("start embedded MCP host");
-
-    let mcp_descriptor =
-        mcp_host.acp_stdio_server(mock_agent_bin(), vec!["--mcp-bridge".to_string()]);
-
-    let mut child = Command::new(mock_agent_bin())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn mock_acp_agent");
-    let stdin = child.stdin.take().expect("stdin");
-    let stdout = child.stdout.take().expect("stdout");
-    let (event_tx, _event_rx) = mpsc::channel(DEFAULT_EVENT_CHANNEL_CAPACITY);
-    let (perm_tx, _perm_rx) = mpsc::channel(DEFAULT_PERMISSION_CHANNEL_CAPACITY);
-
-    let session = AcpSession::connect_streams_with_mcp(
-        "codex",
-        stdin.compat_write(),
-        stdout.compat(),
-        workspace.path().to_path_buf(),
-        vec![mcp_descriptor],
-        event_tx,
-        perm_tx,
-    )
-    .await
-    .expect("ACP handshake with injected mcpServers");
-
-    let reply = session
-        .send_prompt_with_text("CHECK_MCP")
-        .await
-        .expect("CHECK_MCP prompt");
-    assert_eq!(reply.stop_reason, StopReason::EndTurn);
-    assert!(
-        reply
-            .text
-            .contains(&format!("MCP_SERVERS:{EMBEDDED_MCP_SERVER_NAME}")),
-        "expected injected MCP server name in session/new, got: {}",
-        reply.text
-    );
-
-    session.shutdown().await;
-    mcp_host.shutdown();
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-}
-
-#[tokio::test]
-async fn acp_session_load_resumes_saved_session_from_manifest_and_restores_jsonl_history() {
-    let workspace = tempfile::tempdir().expect("tempdir");
-    let store = SessionStore::new(workspace.path());
-
-    // Save a manifest recording a prior ACP session ID for `codex`.
-    let mut manifest = TeamSessionManifest::new("resume-squad", "general");
-    manifest.record_agent_session("codex", "saved-session-777", None, None);
-    store.save_manifest(&manifest).expect("save manifest");
-
-    let reloaded_manifest = store
-        .load_manifest("resume-squad")
-        .expect("load manifest")
-        .expect("manifest exists");
-    let prev_id = reloaded_manifest
-        .saved_session_id("codex")
-        .expect("saved session id")
-        .to_string();
-    assert_eq!(prev_id, "saved-session-777");
+    let prev_id = "saved-session-777".to_string();
 
     // Spawn mock_acp_agent (which advertises `load_session: true`) and resume `saved-session-777`.
     let mut child = Command::new(mock_agent_bin())
@@ -696,7 +453,7 @@ async fn acp_session_load_resumes_saved_session_from_manifest_and_restores_jsonl
         "codex",
         stdin.compat_write(),
         stdout.compat(),
-        vimrs_agents::AcpSessionOptions::new(workspace.path().to_path_buf())
+        AcpSessionOptions::new(workspace.path().to_path_buf())
             .with_resume_session_id(Some(prev_id)),
         event_tx,
         perm_tx,

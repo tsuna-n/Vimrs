@@ -22,17 +22,12 @@ const EDITING_SHORTCUT_ITEMS: &[(&str, &str)] = &[
     ("Vim: h/u/j/k · l · Space", "Move · Undo · Leader + Thai"),
 ];
 
-/// AI Assist, AI Team, and workspace tool shortcuts shown in the right column.
+/// AI Assist and workspace tool shortcuts shown in the right column.
 const AI_AND_TOOLS_SHORTCUT_ITEMS: &[(&str, &str)] = &[
     (
         "Ctrl+K / :Assist",
         "AI Code Assist (Explain / Fix / Refactor)",
     ),
-    (
-        "Ctrl+Shift+A / :Agents",
-        "Toggle AI Team & Local Skills Panel",
-    ),
-    ("Ctrl+Shift+L", "Send Selection / File to AI Team"),
     ("Alt+\\", "Trigger Inline AI Suggestion"),
     ("Tab / Alt+→", "Accept AI Suggestion / Next Word"),
     (":Runcode / Play ▶", "Save & run code in Kitty terminal"),
@@ -177,7 +172,7 @@ pub fn paint_help_overlay(
             painter,
             right_rect,
             &ShortcutColumnSpec {
-                heading: "AI ASSIST, TEAM & WORKSPACE",
+                heading: "AI ASSIST & WORKSPACE",
                 items: AI_AND_TOOLS_SHORTCUT_ITEMS,
                 row_step: 27.5,
                 desc_offset_x: 154.0,
@@ -203,7 +198,7 @@ pub fn paint_help_overlay(
             painter,
             top_rect,
             &ShortcutColumnSpec {
-                heading: "AI ASSIST & TEAM",
+                heading: "AI ASSIST & WORKSPACE",
                 items: AI_AND_TOOLS_SHORTCUT_ITEMS,
                 row_step,
                 desc_offset_x: 152.0,
@@ -322,12 +317,6 @@ mod tests {
         assert!(AI_AND_TOOLS_SHORTCUT_ITEMS
             .iter()
             .any(|(k, _)| k.contains("Ctrl+K")));
-        assert!(AI_AND_TOOLS_SHORTCUT_ITEMS
-            .iter()
-            .any(|(k, _)| k.contains("Ctrl+Shift+A")));
-        assert!(AI_AND_TOOLS_SHORTCUT_ITEMS
-            .iter()
-            .any(|(k, _)| k.contains("Ctrl+Shift+L")));
         assert!(AI_AND_TOOLS_SHORTCUT_ITEMS
             .iter()
             .any(|(k, _)| k.contains("Alt+\\")));

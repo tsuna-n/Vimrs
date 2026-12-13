@@ -187,7 +187,10 @@ mod tests {
             });
         }
         cache.set_for_buffer(BufferId(1), many);
-        assert_eq!(cache.diagnostics(BufferId(1)).len(), MAX_DIAGNOSTICS_PER_FILE);
+        assert_eq!(
+            cache.diagnostics(BufferId(1)).len(),
+            MAX_DIAGNOSTICS_PER_FILE
+        );
         assert!(cache.diagnostics(BufferId(1))[0].message.len() <= MAX_DIAGNOSTIC_MESSAGE_BYTES);
 
         cache.set_for_buffer(

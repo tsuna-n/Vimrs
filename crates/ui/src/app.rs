@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -20,13 +20,8 @@ use vimrs::modal::{KeyCode, KeyEvent, Mode};
 use vimrs::syntax::{LanguageId, Span};
 use vimrs::web_assist::CompletionItem;
 use vimrs::{AsyncIoRequest, Editor, SearchJumpMode, UiPanelRequest, WindowId, WindowRect};
-use vimrs_agents::{
-    atomic_write_text_file, AgentTelemetrySnapshot, DiagnosticSeverity, LspDiagnosticEntry,
-    OfficialProvider, StagedDiffStore, StopController,
-};
+use vimrs_agents::OfficialProvider;
 
-use crate::agents_panel::ai_team_view::compute_docked_drawer_width;
-use crate::agents_panel::{AiTeamAction, AiTeamController, AiTeamOverlay};
 use crate::autocomplete::paint_autocomplete_popup;
 use crate::clipboard::SystemClipboard;
 use crate::cmdline::paint_spotlight_cmdline;
@@ -41,10 +36,8 @@ use crate::grid::{
     to_color32, GridMetrics, WindowLayout,
 };
 use crate::icons::{
-    paint_ai_team_icon, paint_copy_icon, paint_insert_icon, paint_search_icon, paint_send_icon,
-    paint_settings_icon, paint_skill_icon, paint_sparkle_icon,
+    paint_copy_icon, paint_insert_icon, paint_search_icon, paint_settings_icon, paint_sparkle_icon,
 };
-use crate::inline_diff::{paint_inline_diff_overlay, InlineDiffAction, InlineDiffRenderArgs};
 use crate::input::extract_key_events;
 use crate::overlay::paint_help_overlay;
 use crate::runcode::spawn_runcode_async;
@@ -57,7 +50,6 @@ use crate::statusline::{
     paint_statusline_with_ai, AiAssistStatus, StatusBarAction, StatusBarAiAction, StatusLineView,
 };
 use crate::syntax_worker::SyntaxWorker;
-use crate::telemetry::{paint_live_telemetry_bar, TelemetryBarAction};
 use crate::topbar::{paint_topbar, TabItem, TopBarAction, TopBarInput, TOPBAR_HEIGHT};
 use crate::ui_theme::{apply_egui_theme_visuals, with_alpha, AiPalette};
 use crate::watcher::FileWatcher;
@@ -605,15 +597,7 @@ enum GuiShortcut {
     ZoomOut,
     ZoomReset,
     OpenCodeAssist,
-    ToggleAiTeam,
-    SendToAiTeam,
     TriggerInlineAssist,
-    AcceptDiffHunk,
-    RejectDiffHunk,
-    AcceptAllDiffs,
-    RejectAllDiffs,
-    NextDiffHunk,
-    PrevDiffHunk,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -631,9 +615,6 @@ enum EditorContextAction {
     None,
     Close,
     OpenCodeAssist,
-    SendToAiTeam,
-    ToggleAiTeam,
-    OpenLocalSkills,
     OpenAiSettings,
     TriggerInlineAssist,
     Copy,
@@ -673,38 +654,8 @@ fn extract_gui_shortcuts(
                 egui::Key::K if primary_mod && !modifiers.alt && !modifiers.shift => {
                     Some(GuiShortcut::OpenCodeAssist)
                 }
-                egui::Key::A if primary_mod && modifiers.shift && !modifiers.alt => {
-                    Some(GuiShortcut::ToggleAiTeam)
-                }
-                egui::Key::L if primary_mod && modifiers.shift && !modifiers.alt => {
-                    Some(GuiShortcut::SendToAiTeam)
-                }
                 egui::Key::Backslash if modifiers.alt && !primary_mod && !modifiers.shift => {
                     Some(GuiShortcut::TriggerInlineAssist)
-                }
-                egui::Key::Y if modifiers.alt && !primary_mod && !modifiers.shift => {
-                    Some(GuiShortcut::AcceptDiffHunk)
-                }
-                egui::Key::N if modifiers.alt && !primary_mod && !modifiers.shift => {
-                    Some(GuiShortcut::RejectDiffHunk)
-                }
-                egui::Key::Y if primary_mod && modifiers.shift && !modifiers.alt => {
-                    Some(GuiShortcut::AcceptAllDiffs)
-                }
-                egui::Key::N if primary_mod && modifiers.shift && !modifiers.alt => {
-                    Some(GuiShortcut::RejectAllDiffs)
-                }
-                egui::Key::N if modifiers.alt && modifiers.shift && !primary_mod => {
-                    Some(GuiShortcut::RejectAllDiffs)
-                }
-                egui::Key::Y if modifiers.alt && modifiers.shift && !primary_mod => {
-                    Some(GuiShortcut::AcceptAllDiffs)
-                }
-                egui::Key::CloseBracket if modifiers.alt && !primary_mod && !modifiers.shift => {
-                    Some(GuiShortcut::NextDiffHunk)
-                }
-                egui::Key::OpenBracket if modifiers.alt && !primary_mod && !modifiers.shift => {
-                    Some(GuiShortcut::PrevDiffHunk)
                 }
                 egui::Key::P if primary_mod && modifiers.shift && !modifiers.alt => {
                     Some(GuiShortcut::OpenCommandPalette)
@@ -753,32 +704,6 @@ fn extract_gui_shortcuts(
     (shortcuts, passthrough)
 }
 
-/// Computes the editor split-pane rectangle after reserving horizontal space for a docked right
-/// AI Team drawer so editor panes reflow cleanly side-by-side without overlap, using the exact
-/// same `MIN_EDITOR_WIDTH = 240.0` geometry clamping as [`compute_docked_drawer_width`].
-fn compute_editor_splits_rect(
-    workspace_rect: egui::Rect,
-    drawer_width: f32,
-    pixels_per_point: f32,
-) -> egui::Rect {
-    if drawer_width <= 0.0 {
-        return workspace_rect;
-    }
-    let clamped_w = compute_docked_drawer_width(drawer_width, workspace_rect.width());
-    let editor_max_x = snap_to_pixel(
-        (workspace_rect.max.x - clamped_w).max(workspace_rect.min.x),
-        pixels_per_point,
-    );
-    if editor_max_x <= workspace_rect.min.x + 40.0 {
-        workspace_rect
-    } else {
-        egui::Rect::from_min_max(
-            workspace_rect.min,
-            egui::Pos2::new(editor_max_x, workspace_rect.max.y),
-        )
-    }
-}
-
 /// Mirrors [`crate::code_assist::paint_selection_chip`] geometry so editor click routing can
 /// preserve the active selection when the user clicks the floating `AI Ctrl+K` chip.
 fn selection_chip_bounds(
@@ -819,7 +744,7 @@ fn editor_context_menu_rect(
     pixels_per_point: f32,
 ) -> egui::Rect {
     let w = CONTEXT_MENU_WIDTH.min((viewport.width() - 16.0).max(180.0));
-    let h = (9.0 * CONTEXT_MENU_ROW_H + 9.0 + 12.0).min((viewport.height() - 16.0).max(160.0));
+    let h = (6.0 * CONTEXT_MENU_ROW_H + 9.0 + 12.0).min((viewport.height() - 16.0).max(160.0));
     let min_x = viewport.min.x + 8.0;
     let max_x = (viewport.max.x - 8.0 - w).max(min_x);
     let min_y = viewport.min.y + 8.0;
@@ -834,8 +759,8 @@ fn editor_context_menu_rect(
 
 type IconPaintFn = fn(&egui::Painter, egui::Rect, egui::Color32);
 
-/// Paints the macOS-styled right-click editor context menu exposing AI Assist, AI Team, Local
-/// Skills, AI Settings, and core edit actions with vector icons (zero emojis).
+/// Paints the macOS-styled right-click editor context menu exposing AI Code Assist,
+/// AI Settings, and core edit actions with vector icons (zero emojis).
 fn paint_editor_context_menu(
     painter: &egui::Painter,
     viewport: egui::Rect,
@@ -865,34 +790,13 @@ fn paint_editor_context_menu(
         egui::StrokeKind::Inside,
     );
 
-    let ai_rows: [(&str, &str, IconPaintFn, EditorContextAction, bool); 6] = [
+    let ai_rows: [(&str, &str, IconPaintFn, EditorContextAction, bool); 3] = [
         (
             "AI Code Assist...",
             "Ctrl+K",
             paint_sparkle_icon,
             EditorContextAction::OpenCodeAssist,
             true,
-        ),
-        (
-            "Send to AI Team",
-            "Ctrl+Shift+L",
-            paint_send_icon,
-            EditorContextAction::SendToAiTeam,
-            false,
-        ),
-        (
-            "AI Team Panel",
-            "Ctrl+Shift+A",
-            paint_ai_team_icon,
-            EditorContextAction::ToggleAiTeam,
-            false,
-        ),
-        (
-            "Local Skills Browser",
-            ":Skills",
-            paint_skill_icon,
-            EditorContextAction::OpenLocalSkills,
-            false,
         ),
         (
             "AI & Assist Settings...",
@@ -1125,9 +1029,6 @@ pub struct VimrsApp {
     extensions: ExtensionsPanel,
     copilot: CopilotClient,
     code_assist: CodeAssistController,
-    ai_team: AiTeamController,
-    staged_diffs: Arc<RwLock<StagedDiffStore>>,
-    single_agent_stop: Arc<StopController>,
     local_inline_suggestion: Option<CopilotSuggestion>,
     local_inline_pending: Option<(BufferId, u64, Position, Instant)>,
     local_inline_requested_key: Option<(BufferId, u64, Position)>,
@@ -1161,31 +1062,15 @@ impl VimrsApp {
         editor.set_async_io_deferred(true);
 
         let worker_pool = UiWorkerPool::new().ok().map(Arc::new);
-        let syntax_worker = worker_pool.as_ref().map(|p| SyntaxWorker::new(Arc::clone(p)));
+        let syntax_worker = worker_pool
+            .as_ref()
+            .map(|p| SyntaxWorker::new(Arc::clone(p)));
         let (io_tx, io_rx) = mpsc::channel(IO_CHANNEL_CAP);
         let (runcode_tx, runcode_rx) = mpsc::channel(16);
 
         let security_policy = editor.config().security_policy();
-        let enterprise_config = editor.config().enterprise.clone();
-        let staged_diffs = Arc::new(RwLock::new(StagedDiffStore::new()));
-        let single_agent_stop = Arc::new(StopController::new());
 
-        let mut ai_team = if let Some(pool) = &worker_pool {
-            AiTeamController::new_with_pool(workspace_root.clone(), Arc::clone(pool))
-        } else {
-            AiTeamController::new(workspace_root.clone())
-        };
-        ai_team.set_docked(editor.config().editor.ai_drawer_docked);
-        ai_team.set_drawer_width(editor.config().editor.ai_drawer_width);
-        ai_team.set_auto_connect(editor.config().editor.ai_team_auto_connect);
-        ai_team.set_security_and_enterprise(security_policy.clone(), enterprise_config);
-        ai_team.set_staged_diffs(Arc::clone(&staged_diffs));
-        ai_team.set_stop_controller(Arc::clone(&single_agent_stop));
-
-        let mut code_assist = CodeAssistController::with_compliance(
-            Some(workspace_root.clone()),
-            ai_team.compliance_guard(),
-        );
+        let mut code_assist = CodeAssistController::new(Some(workspace_root.clone()));
         code_assist.set_security_policy(Some(workspace_root.clone()), security_policy.clone());
         if let Some(pool) = &worker_pool {
             code_assist.set_worker_pool(Arc::clone(pool));
@@ -1211,10 +1096,7 @@ impl VimrsApp {
             .filter(|d| d.needs_api_key())
             .map(|d| d.provider.binary_name().to_owned())
             .collect();
-        ai_settings.loaded_skills_count = ai_team
-            .skill_registry()
-            .len()
-            .max(code_assist.skills_count());
+        ai_settings.loaded_skills_count = code_assist.skills_count();
 
         let known_buffers = editor
             .buffers()
@@ -1247,9 +1129,6 @@ impl VimrsApp {
             extensions,
             copilot,
             code_assist,
-            ai_team,
-            staged_diffs,
-            single_agent_stop,
             local_inline_suggestion: None,
             local_inline_pending: None,
             local_inline_requested_key: None,
@@ -1282,7 +1161,13 @@ impl VimrsApp {
     pub fn run(files: Vec<PathBuf>) -> Result<()> {
         let startup_workspace = files
             .first()
-            .and_then(|p| if p.is_dir() { Some(p.clone()) } else { p.parent().map(Path::to_path_buf) })
+            .and_then(|p| {
+                if p.is_dir() {
+                    Some(p.clone())
+                } else {
+                    p.parent().map(Path::to_path_buf)
+                }
+            })
             .or_else(|| std::env::current_dir().ok());
         let mut config = Config::load_layered(startup_workspace.as_deref());
         let has_user_or_project_config = Config::default_path().is_some_and(|p| p.exists())
@@ -1477,9 +1362,6 @@ impl VimrsApp {
         self.active_modal = next;
         if next != ActiveModal::None {
             self.editor_context_menu = None;
-            self.ai_team.drawer_focused = false;
-            self.ai_team.team_switcher_open = false;
-            self.ai_team.menu_open = false;
         }
         if next == ActiveModal::Extensions {
             self.extensions.on_open(ctx);
@@ -1558,26 +1440,15 @@ impl VimrsApp {
     }
 
     fn sync_ai_prefs_to_editor_config(&mut self) {
-        let drawer_w = self.ai_team.preferred_drawer_width();
-        let drawer_docked = self.ai_team.is_docked();
         let cfg = self.editor.editor_config_mut();
-        cfg.ai_drawer_width = drawer_w;
-        cfg.ai_drawer_docked = drawer_docked;
         cfg.ai_inline_ghost_text = self.ai_settings.inline_ghost_text;
         cfg.ai_local_cli_provider = self.ai_settings.local_cli_provider.clone();
         cfg.ai_selection_quick_chip = self.ai_settings.selection_quick_chip;
-        cfg.ai_team_auto_connect = self.ai_settings.ai_team_auto_connect;
     }
 
     fn apply_ai_prefs_from_editor_config(&mut self) {
         let ed_cfg = self.editor.config().editor.clone();
         let security_policy = self.editor.config().security_policy();
-        let enterprise_config = self.editor.config().enterprise.clone();
-        self.ai_team.set_docked(ed_cfg.ai_drawer_docked);
-        self.ai_team.set_drawer_width(ed_cfg.ai_drawer_width);
-        self.ai_team.set_auto_connect(ed_cfg.ai_team_auto_connect);
-        self.ai_team
-            .set_security_and_enterprise(security_policy.clone(), enterprise_config);
         self.code_assist
             .set_security_policy(Some(self.workspace_root.clone()), security_policy.clone());
         self.copilot
@@ -1586,7 +1457,6 @@ impl VimrsApp {
         self.ai_settings.copilot_lsp = ed_cfg.copilot_enabled;
         self.ai_settings.local_cli_provider = ed_cfg.ai_local_cli_provider.clone();
         self.ai_settings.selection_quick_chip = ed_cfg.ai_selection_quick_chip;
-        self.ai_settings.ai_team_auto_connect = ed_cfg.ai_team_auto_connect;
         self.code_assist
             .set_preferred_provider_name(ed_cfg.ai_local_cli_provider.as_deref());
         if !self.ai_settings.inline_ghost_text {
@@ -1604,11 +1474,7 @@ impl VimrsApp {
             .filter(|d| d.needs_api_key())
             .map(|d| d.provider.binary_name().to_owned())
             .collect();
-        self.ai_settings.loaded_skills_count = self
-            .ai_team
-            .skill_registry()
-            .len()
-            .max(self.code_assist.skills_count());
+        self.ai_settings.loaded_skills_count = self.code_assist.skills_count();
     }
 
     fn apply_ai_settings_action(&mut self, act: AiSettingsAction, ctx: &egui::Context) {
@@ -1650,24 +1516,9 @@ impl VimrsApp {
                 self.editor
                     .notify_info(format!("Selection Quick Chip: {state}"));
             }
-            AiSettingsAction::ToggleAiTeamAutoConnect => {
-                self.ai_settings.ai_team_auto_connect = !self.ai_settings.ai_team_auto_connect;
-                self.ai_team
-                    .set_auto_connect(self.ai_settings.ai_team_auto_connect);
-                self.sync_ai_prefs_to_editor_config();
-                let state = if self.ai_settings.ai_team_auto_connect {
-                    "On"
-                } else {
-                    "Off"
-                };
-                self.editor
-                    .notify_info(format!("AI Team Auto-Connect: {state}"));
-            }
             AiSettingsAction::ReloadLocalSkills => {
                 let root = self.workspace_root.clone();
-                let team_count = self.ai_team.reload_skills();
-                let assist_count = self.code_assist.reload_skills(Some(&root));
-                let total = team_count.max(assist_count);
+                let total = self.code_assist.reload_skills(Some(&root));
                 self.ai_settings.loaded_skills_count = total;
                 self.editor
                     .notify_info(format!("Reloaded {total} local skill(s)"));
@@ -1675,18 +1526,6 @@ impl VimrsApp {
             AiSettingsAction::OpenCodeAssist => {
                 self.set_modal(ActiveModal::None, ctx);
                 self.open_code_assist(self.last_cursor_anchor, ctx);
-            }
-            AiSettingsAction::OpenAiTeam => {
-                self.set_modal(ActiveModal::None, ctx);
-                if !self.ai_team.workspace_open {
-                    self.ai_team.toggle();
-                } else {
-                    self.ai_team.drawer_focused = true;
-                }
-            }
-            AiSettingsAction::OpenAccountsSafety => {
-                self.set_modal(ActiveModal::None, ctx);
-                self.ai_team.overlay = AiTeamOverlay::AccountsSafety;
             }
         }
     }
@@ -1713,21 +1552,9 @@ impl VimrsApp {
     fn open_code_assist(&mut self, anchor: egui::Pos2, ctx: &egui::Context) {
         self.set_modal(ActiveModal::None, ctx);
         self.editor_context_menu = None;
-        self.ai_team.menu_open = false;
-        self.ai_team.drawer_focused = false;
-        self.ai_team.team_switcher_open = false;
-        if self.ai_team.is_expanded() {
-            self.ai_team.set_docked(true);
-        }
         self.completions.clear();
         self.clear_all_inline_suggestions();
         self.code_assist.open_from_editor(&self.editor, anchor);
-    }
-
-    fn send_editor_context_to_ai_team(&mut self) {
-        self.editor_context_menu = None;
-        let code_ctx = build_code_context_from_editor(&self.editor);
-        self.ai_team.open_with_context(code_ctx);
     }
 
     fn apply_code_assist_action(&mut self, action: CodeAssistAction, ctx: &egui::Context) {
@@ -1754,46 +1581,6 @@ impl VimrsApp {
                 ctx.copy_text(text.clone());
                 self.editor.copy_text_to_clipboard(&text);
             }
-            CodeAssistAction::SendToAiTeam(code_ctx, summary) => {
-                self.ai_team.open_with_context(code_ctx);
-                if !summary.trim().is_empty() {
-                    self.ai_team.composer_text = summary;
-                    if self.ai_settings.ai_team_auto_connect {
-                        self.ai_team.submit_composer(ctx);
-                    }
-                } else if self.ai_settings.ai_team_auto_connect {
-                    self.ai_team.connect_all_members(ctx);
-                }
-            }
-        }
-    }
-
-    fn apply_ai_team_action(&mut self, action: AiTeamAction, ctx: &egui::Context) {
-        match action {
-            AiTeamAction::InsertCode(code) => {
-                self.clear_all_inline_suggestions();
-                self.editor.insert_text_at_cursor(&code);
-                self.editor
-                    .notify_info("Inserted code from AI Team (Ctrl+Z / u to undo)");
-            }
-            AiTeamAction::OpenFile(path) => match self.editor.open_file(&path) {
-                Ok(_) => {
-                    self.ai_team.drawer_focused = false;
-                    if self.ai_team.is_expanded() {
-                        self.ai_team.set_docked(true);
-                    }
-                }
-                Err(err) => self.editor.notify_error(format!("Open file failed: {err}")),
-            },
-            AiTeamAction::OpenCodeAssist => {
-                self.open_code_assist(self.last_cursor_anchor, ctx);
-            }
-            AiTeamAction::OpenSettings => {
-                self.open_ai_settings(ctx);
-            }
-            AiTeamAction::SendSelectionToTeam => {
-                self.send_editor_context_to_ai_team();
-            }
         }
     }
 
@@ -1806,17 +1593,6 @@ impl VimrsApp {
             EditorContextAction::OpenCodeAssist => {
                 let anchor = self.editor_context_menu.unwrap_or(self.last_cursor_anchor);
                 self.open_code_assist(anchor, ctx);
-            }
-            EditorContextAction::SendToAiTeam => {
-                self.send_editor_context_to_ai_team();
-            }
-            EditorContextAction::ToggleAiTeam => {
-                self.editor_context_menu = None;
-                self.ai_team.toggle();
-            }
-            EditorContextAction::OpenLocalSkills => {
-                self.editor_context_menu = None;
-                self.ai_team.open_skills_tab();
             }
             EditorContextAction::OpenAiSettings => {
                 self.open_ai_settings(ctx);
@@ -1997,7 +1773,8 @@ impl VimrsApp {
             let et = self.editor.config().editor.expandtab;
             let cpos = self.editor.active_window().cursor.pos;
             let buf = self.editor.active_buffer();
-            self.copilot.schedule_if_needed(buf, cpos, lang, ts, et, ctx);
+            self.copilot
+                .schedule_if_needed(buf, cpos, lang, ts, et, ctx);
         } else if !self.trigger_local_inline_now(ctx) {
             self.editor.notify_info(
                 "No inline AI provider available (install Copilot LSP or an official local CLI)",
@@ -2116,7 +1893,6 @@ impl VimrsApp {
             GuiShortcut::ToggleSettings => self.toggle_modal(ActiveModal::Settings, ctx),
             GuiShortcut::ToggleVimMode => self.editor.toggle_vim_mode(),
             GuiShortcut::OpenCommandPalette => {
-                self.ai_team.drawer_focused = false;
                 ctx.memory_mut(|m| {
                     if let Some(id) = m.focused() {
                         m.surrender_focus(id);
@@ -2157,252 +1933,9 @@ impl VimrsApp {
                     self.open_code_assist(self.last_cursor_anchor, ctx);
                 }
             }
-            GuiShortcut::ToggleAiTeam => {
-                self.editor_context_menu = None;
-                self.ai_team.toggle();
-            }
-            GuiShortcut::SendToAiTeam => {
-                self.send_editor_context_to_ai_team();
-            }
             GuiShortcut::TriggerInlineAssist => {
                 self.trigger_inline_assist(ctx);
             }
-            GuiShortcut::AcceptDiffHunk => {
-                self.accept_active_buffer_hunk_near_cursor(ctx);
-            }
-            GuiShortcut::RejectDiffHunk => {
-                self.reject_active_buffer_hunk_near_cursor();
-            }
-            GuiShortcut::AcceptAllDiffs => {
-                self.accept_all_staged_diffs(ctx);
-            }
-            GuiShortcut::RejectAllDiffs => {
-                let has_staged = !self
-                    .staged_diffs
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .is_empty();
-                if has_staged {
-                    self.reject_all_staged_diffs();
-                } else {
-                    let _ = self.editor.new_scratch_buffer();
-                }
-            }
-            GuiShortcut::NextDiffHunk => {
-                self.jump_staged_hunk(true);
-            }
-            GuiShortcut::PrevDiffHunk => {
-                self.jump_staged_hunk(false);
-            }
-        }
-    }
-
-    fn is_any_agent_task_active(&self) -> bool {
-        self.ai_team.is_task_running() || self.code_assist.is_busy()
-    }
-
-    fn live_telemetry_snapshot(&self) -> AgentTelemetrySnapshot {
-        self.ai_team.live_telemetry()
-    }
-
-    fn abort_active_agent_task(&mut self) {
-        self.single_agent_stop.stop_all();
-        self.ai_team.stop_all();
-        self.code_assist.cancel_inline();
-        if self.code_assist.is_busy() {
-            self.code_assist.close();
-        }
-        self.editor.notify_info("Aborted active AI agent task");
-    }
-
-    fn persist_approved_file_atomic(&mut self, path: PathBuf, content: String, ctx: &egui::Context) {
-        if let Some(w) = &mut self.watcher {
-            w.mark_internal_write(&path);
-        }
-        if let Some(pool) = &self.worker_pool {
-            let wake = ctx.clone();
-            let repo_map = self.ai_team.repo_map();
-            let ws_root = self.workspace_root.clone();
-            let policy = self.editor.config().security_policy();
-            pool.spawn_blocking_io_supervised("atomic-diff-commit", move || {
-                match atomic_write_text_file(&path, &content) {
-                    Ok(()) => {
-                        let _ = repo_map.on_file_modified(&ws_root, &path, None, &policy);
-                    }
-                    Err(err) => {
-                        tracing::error!(path = %path.display(), error = %err, "atomic diff commit failed");
-                    }
-                }
-                wake.request_repaint();
-            });
-        } else if let Err(err) = atomic_write_text_file(&path, &content) {
-            self.editor
-                .notify_error(format!("Failed to write accepted diff: {err}"));
-        } else {
-            self.ai_team.notify_file_modified(path);
-        }
-    }
-
-    fn accept_staged_hunk(&mut self, path: &Path, hunk_id: u64, ctx: &egui::Context) {
-        let outcome = {
-            let mut store = self
-                .staged_diffs
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            store.accept_hunk(path, hunk_id)
-        };
-        match outcome {
-            Ok(res) => {
-                if let Some(committed) = res.committed_text {
-                    let _ = self.editor.replace_buffer_text_by_path(&res.path, &committed);
-                    if res.remaining_hunks == 0 {
-                        self.persist_approved_file_atomic(res.path.clone(), committed, ctx);
-                        self.editor.notify_info(format!(
-                            "Accepted final hunk in {} (saved atomically)",
-                            res.display_path
-                        ));
-                    } else {
-                        self.editor.notify_info(format!(
-                            "Accepted hunk in {} ({} remaining)",
-                            res.display_path, res.remaining_hunks
-                        ));
-                    }
-                }
-            }
-            Err(err) => self.editor.notify_error(err.to_string()),
-        }
-    }
-
-    fn reject_staged_hunk(&mut self, path: &Path, hunk_id: u64) {
-        let outcome = {
-            let mut store = self
-                .staged_diffs
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            store.reject_hunk(path, hunk_id)
-        };
-        match outcome {
-            Ok(res) => {
-                self.editor.notify_info(format!(
-                    "Rejected hunk in {} ({} remaining)",
-                    res.display_path, res.remaining_hunks
-                ));
-            }
-            Err(err) => self.editor.notify_error(err.to_string()),
-        }
-    }
-
-    fn accept_active_buffer_hunk_near_cursor(&mut self, ctx: &egui::Context) {
-        let Some(path) = self.editor.active_buffer().path().map(Path::to_path_buf) else {
-            return;
-        };
-        let cursor_line = self.editor.active_window().cursor.pos.line;
-        let target = {
-            let store = self
-                .staged_diffs
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            store
-                .get(&path)
-                .and_then(|f| f.hunk_near_line(cursor_line).map(|h| (f.path.clone(), h.id)))
-        };
-        if let Some((file_path, hunk_id)) = target {
-            self.accept_staged_hunk(&file_path, hunk_id, ctx);
-        }
-    }
-
-    fn reject_active_buffer_hunk_near_cursor(&mut self) {
-        let Some(path) = self.editor.active_buffer().path().map(Path::to_path_buf) else {
-            return;
-        };
-        let cursor_line = self.editor.active_window().cursor.pos.line;
-        let target = {
-            let store = self
-                .staged_diffs
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            store
-                .get(&path)
-                .and_then(|f| f.hunk_near_line(cursor_line).map(|h| (f.path.clone(), h.id)))
-        };
-        if let Some((file_path, hunk_id)) = target {
-            self.reject_staged_hunk(&file_path, hunk_id);
-        }
-    }
-
-    fn accept_all_staged_diffs(&mut self, ctx: &egui::Context) {
-        let approved = {
-            let mut store = self
-                .staged_diffs
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            store.accept_all_files()
-        };
-        if approved.is_empty() {
-            return;
-        }
-        let count = approved.len();
-        for edit in approved {
-            let _ = self
-                .editor
-                .replace_buffer_text_by_path(&edit.path, &edit.content);
-            self.persist_approved_file_atomic(edit.path, edit.content, ctx);
-        }
-        self.editor.notify_info(format!(
-            "Accepted all staged diffs ({count} file{}) atomically",
-            if count == 1 { "" } else { "s" }
-        ));
-    }
-
-    fn reject_all_staged_diffs(&mut self) {
-        let count = {
-            let mut store = self
-                .staged_diffs
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            store.reject_all_files()
-        };
-        if count > 0 {
-            self.editor.notify_info(format!(
-                "Rejected and rolled back all staged diffs ({count} file{})",
-                if count == 1 { "" } else { "s" }
-            ));
-        }
-    }
-
-    fn jump_staged_hunk(&mut self, forward: bool) {
-        let Some(path) = self.editor.active_buffer().path().map(Path::to_path_buf) else {
-            return;
-        };
-        let cursor_line = self.editor.active_window().cursor.pos.line;
-        let next_line = {
-            let store = self
-                .staged_diffs
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            store.get(&path).and_then(|file| {
-                if file.hunks.is_empty() {
-                    return None;
-                }
-                if forward {
-                    file.hunks
-                        .iter()
-                        .find(|h| h.old_start_line > cursor_line)
-                        .or_else(|| file.hunks.first())
-                        .map(|h| h.old_start_line)
-                } else {
-                    file.hunks
-                        .iter()
-                        .rev()
-                        .find(|h| h.old_start_line < cursor_line)
-                        .or_else(|| file.hunks.last())
-                        .map(|h| h.old_start_line)
-                }
-            })
-        };
-        if let Some(line) = next_line {
-            let win_id = self.editor.active_window_id();
-            self.editor.set_cursor_in_window(win_id, Position::new(line, 0));
         }
     }
 
@@ -2414,13 +1947,10 @@ impl VimrsApp {
             .map(|b| (b.id(), b.path().map(PathBuf::from)))
             .collect();
 
-        // Notify Copilot (textDocument/didClose), AI Team LSP diagnostics cache, and SyntaxWorker when buffers close.
+        // Notify Copilot (textDocument/didClose) and SyntaxWorker when buffers close.
         for (old_id, old_path) in &self.known_buffers {
             if !current_buffers.contains_key(old_id) {
                 self.copilot.close_buffer(*old_id, old_path.as_deref());
-                if let Some(path) = old_path.as_deref() {
-                    self.ai_team.clear_lsp_diagnostics(path);
-                }
                 if let Some(sw) = &mut self.syntax_worker {
                     sw.invalidate_buffer(*old_id);
                 }
@@ -2466,10 +1996,6 @@ impl VimrsApp {
             return;
         }
         for path in changed_paths {
-            // Incrementally refresh or evict `path` inside WorkspaceRepoMap off the UI thread
-            // (`notify_file_modified` checks `path.exists()` inside the worker and evicts removed paths).
-            self.ai_team.notify_file_modified(path.clone());
-
             let is_clean_open = self.editor.buffers().iter().any(|b| {
                 !b.is_dirty()
                     && b.path().is_some_and(|p| {
@@ -2491,7 +2017,8 @@ impl VimrsApp {
                     if !reload_path.exists() {
                         return;
                     }
-                    let result = read_file_streaming(&reload_path, DEFAULT_MAX_OPEN_BYTES).map(Some);
+                    let result =
+                        read_file_streaming(&reload_path, DEFAULT_MAX_OPEN_BYTES).map(Some);
                     let _ = tx.try_send(EditorIoOutcome::ExternalReload {
                         path: reload_path,
                         result,
@@ -2563,11 +2090,9 @@ impl VimrsApp {
                         if let Some(w) = &mut self.watcher {
                             w.mark_internal_write(&dest);
                         }
-                        self.ai_team.notify_file_modified(dest.clone());
                     }
-                    let config_reloaded = result
-                        .as_ref()
-                        .is_ok_and(|(_, cfg_opt)| cfg_opt.is_some());
+                    let config_reloaded =
+                        result.as_ref().is_ok_and(|(_, cfg_opt)| cfg_opt.is_some());
                     self.editor.complete_async_write(
                         buffer_id,
                         saved_version,
@@ -2603,8 +2128,10 @@ impl VimrsApp {
                         if open_after {
                             self.editor
                                 .complete_async_open(&path, false, Ok(loaded_opt));
-                            self.editor
-                                .notify_info(format!("Editing {} (:w auto-reloads)", path.display()));
+                            self.editor.notify_info(format!(
+                                "Editing {} (:w auto-reloads)",
+                                path.display()
+                            ));
                             self.sync_watched_buffers();
                         } else {
                             self.editor
@@ -2660,9 +2187,7 @@ impl VimrsApp {
             }
         }
 
-        let assist_changed = self.code_assist.poll_background();
-        let team_skills_changed = self.ai_team.take_skills_dirty();
-        if assist_changed || team_skills_changed {
+        if self.code_assist.poll_background() {
             self.sync_ai_settings_snapshot();
         }
     }
@@ -3146,16 +2671,6 @@ impl VimrsApp {
         self.copilot
             .poll_with_buffer(Some(self.editor.active_buffer()));
         for (diag_path, diags) in self.copilot.drain_diagnostics() {
-            let bridged: Vec<LspDiagnosticEntry> = diags
-                .iter()
-                .map(|d| LspDiagnosticEntry {
-                    line: d.range.start.line.saturating_add(1),
-                    col: d.range.start.col_grapheme.saturating_add(1),
-                    severity: DiagnosticSeverity::Error,
-                    message: d.message.clone(),
-                })
-                .collect();
-            self.ai_team.sync_lsp_diagnostics(diag_path.clone(), bridged);
             self.editor.diagnostics_mut().set_for_path(diag_path, diags);
         }
         self.poll_local_inline_result();
@@ -3171,11 +2686,7 @@ impl VimrsApp {
                 let font_size = self.editor.config().editor.font_size.max(8.0);
                 let metrics = self.cached_metrics(ctx, font_size, ppp);
                 let chrome = MacChromeLayout::compute(panel_rect, self.sidebar_open, ppp);
-                let pre_editor_splits_rect = compute_editor_splits_rect(
-                    chrome.splits_rect,
-                    self.ai_team.drawer_width(),
-                    ppp,
-                );
+                let pre_editor_splits_rect = chrome.splits_rect;
 
                 // 2. Sync viewport metrics before handling pointer/keyboard events.
                 let pre_layouts =
@@ -3363,9 +2874,7 @@ impl VimrsApp {
                             })
                     });
 
-                // Prevent context-menu clicks (or outside-dismiss clicks) from leaking to editor
-                // (context menu is clamped strictly to `pre_editor_splits_rect` so it never slips
-                // behind the docked right AI Team drawer).
+                // Prevent context-menu clicks (or outside-dismiss clicks) from leaking to editor.
                 let clicked_context_menu = self.editor_context_menu.is_some_and(|anchor| {
                     let menu_rect = editor_context_menu_rect(anchor, pre_editor_splits_rect, ppp);
                     primary_click.is_some_and(|p| menu_rect.contains(p))
@@ -3377,23 +2886,6 @@ impl VimrsApp {
                 }
                 let context_menu_blocks_editor =
                     self.editor_context_menu.is_some() || dismissed_context_menu_click;
-
-                // Clicking back inside the code editor while the docked AI Team drawer is open
-                // immediately returns focus to the editor on the very first click.
-                if !modal_open
-                    && !code_assist_captures_input
-                    && !context_menu_blocks_editor
-                    && self.ai_team.is_docked()
-                    && self.ai_team.workspace_open
-                    && matches!(self.ai_team.overlay, AiTeamOverlay::None)
-                    && primary_click.is_some_and(|p| pre_editor_splits_rect.contains(p))
-                {
-                    self.ai_team.drawer_focused = false;
-                    self.ai_team.team_switcher_open = false;
-                    self.ai_team.menu_open = false;
-                }
-
-                let ai_captures_input = self.ai_team.captures_keyboard();
 
                 // 7. Apply mouse wheel, double-click word select, context-menu right-click,
                 //    and editor-canvas clicks.
@@ -3409,8 +2901,6 @@ impl VimrsApp {
                         }
                     }
                 } else if !code_assist_captures_input
-                    && !ai_captures_input
-                    && !self.ai_team.menu_open
                     && !context_menu_blocks_editor
                     && edge_resize.is_none()
                 {
@@ -3453,13 +2943,13 @@ impl VimrsApp {
                 }
 
                 // 8. Route keyboard & Standard clipboard events with strict priority:
-                //    Code Assist -> Active Modal -> Context Menu -> AI Team -> Editor.
+                //    Code Assist -> Active Modal -> Context Menu -> Editor.
                 let prev_buf_id = self.editor.active_buffer().id();
                 let prev_buf_version = self.editor.active_buffer().version();
 
                 if code_assist_captures_input {
                     // Handled exclusively by `self.code_assist.show(...)` below (`Esc`,
-                    // `Ctrl+Enter`, `1`–`6`, prompt `TextEdit`); never leaks into editor or AI Team.
+                    // `Ctrl+Enter`, `1`–`6`, prompt `TextEdit`); never leaks into editor.
                 } else if self.active_modal != ActiveModal::None {
                     match self.active_modal {
                         ActiveModal::Extensions => {
@@ -3504,15 +2994,6 @@ impl VimrsApp {
                     if key_events.iter().any(|k| k.code == KeyCode::Escape) {
                         self.editor_context_menu = None;
                     }
-                } else if ai_captures_input {
-                    if key_events.iter().any(|k| k.code == KeyCode::Escape) {
-                        let had_autocomplete = self.ai_team.has_active_composer_autocomplete();
-                        if self.ai_team.dismiss_top_layer() && had_autocomplete {
-                            ctx.input_mut(|i| {
-                                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
-                            });
-                        }
-                    }
                 } else {
                     match self.active_modal {
                         ActiveModal::Extensions | ActiveModal::Help | ActiveModal::Settings => {}
@@ -3525,22 +3006,6 @@ impl VimrsApp {
                                 }
                             }
                             for key in key_events {
-                                // Instant Ctrl+C / Esc cancellation when an AI agent loop is running.
-                                if self.is_any_agent_task_active() && !self.editor.cmdline().active {
-                                    let is_ctrl_c = key.modifiers.ctrl
-                                        && !key.modifiers.alt
-                                        && !key.modifiers.shift
-                                        && key.code == KeyCode::Char('c');
-                                    let is_plain_esc = key.code == KeyCode::Escape
-                                        && !key.modifiers.ctrl
-                                        && !key.modifiers.alt
-                                        && self.completions.is_empty();
-                                    if is_ctrl_c || is_plain_esc {
-                                        self.abort_active_agent_task();
-                                        continue;
-                                    }
-                                }
-
                                 // 8a. Handle active HTML/CSS/Tailwind autocomplete popup navigation/accept.
                                 if !self.completions.is_empty() && !self.editor.cmdline().active {
                                     match key.code {
@@ -3697,8 +3162,7 @@ impl VimrsApp {
                     }
                 }
 
-                // Honor Ex-command panel/action triggers (`:ext`, `:settings`, `:Agents`,
-                // `:AgentStop`, `:Assist`, `:Skills`, `:Runcode`).
+                // Honor Ex-command panel/action triggers (`:ext`, `:settings`, `:Assist`, `:Runcode`).
                 match self.editor.take_ui_request() {
                     UiPanelRequest::None => {}
                     UiPanelRequest::OpenExtensions => self.set_modal(ActiveModal::Extensions, ctx),
@@ -3706,14 +3170,8 @@ impl VimrsApp {
                         self.sync_ai_settings_snapshot();
                         self.set_modal(ActiveModal::Settings, ctx);
                     }
-                    UiPanelRequest::OpenAgents => self.ai_team.toggle_workspace(),
-                    UiPanelRequest::AgentStop => self.ai_team.stop_all(),
                     UiPanelRequest::OpenCodeAssist => {
                         self.open_code_assist(self.last_cursor_anchor, ctx);
-                    }
-                    UiPanelRequest::OpenSkills => {
-                        self.editor_context_menu = None;
-                        self.ai_team.open_skills_tab();
                     }
                     UiPanelRequest::Runcode(args) => self.execute_runcode(&args, ctx),
                 }
@@ -3724,13 +3182,11 @@ impl VimrsApp {
                 }
 
                 // 9. Recompute metrics & layout after input (handles splits, font zoom, sidebar
-                //    toggle, and docked AI Team drawer reflow).
+                //    toggle).
                 let font_size = self.editor.config().editor.font_size.max(8.0);
                 let metrics = self.cached_metrics(ctx, font_size, ppp);
                 let chrome = MacChromeLayout::compute(panel_rect, self.sidebar_open, ppp);
-                let workspace_rect = chrome.splits_rect;
-                let editor_splits_rect =
-                    compute_editor_splits_rect(workspace_rect, self.ai_team.drawer_width(), ppp);
+                let editor_splits_rect = chrome.splits_rect;
                 let layouts = self.compute_window_layouts(editor_splits_rect, metrics, ppp);
 
                 let painter = ui.painter();
@@ -3781,9 +3237,6 @@ impl VimrsApp {
                         extensions_open: self.active_modal == ActiveModal::Extensions,
                         settings_open: self.active_modal == ActiveModal::Settings,
                         code_assist_open: self.code_assist.is_open(),
-                        ai_team_open: self.ai_team.is_any_ui_open(),
-                        ai_team_running: self.ai_team.is_running,
-                        pending_permissions: self.ai_team.pending_permission_count(),
                     },
                 );
                 if top_resp.hovering_clickable {
@@ -3809,11 +3262,6 @@ impl VimrsApp {
                     }
                     TopBarAction::ToggleSidebar => self.toggle_sidebar(),
                     TopBarAction::FocusBuffer(id) => {
-                        if self.ai_team.is_expanded() {
-                            self.ai_team.set_docked(true);
-                        }
-                        self.ai_team.drawer_focused = false;
-                        self.ai_team.menu_open = false;
                         self.editor.focus_buffer(id);
                     }
                     TopBarAction::CloseBuffer(id) => {
@@ -3848,14 +3296,6 @@ impl VimrsApp {
                         } else {
                             self.open_code_assist(self.last_cursor_anchor, ctx);
                         }
-                    }
-                    TopBarAction::ToggleAiTeamDrawer => {
-                        self.editor_context_menu = None;
-                        self.ai_team.toggle();
-                    }
-                    TopBarAction::ToggleAiTeamMenu => {
-                        self.editor_context_menu = None;
-                        self.ai_team.menu_open = !self.ai_team.menu_open;
                     }
                 }
 
@@ -3895,24 +3335,9 @@ impl VimrsApp {
                     }
                 }
 
-                // 12. Paint all split editor panes using cached syntax spans (ZERO TextEdit!),
-                //     followed by staged inline diff overlays for any modified files.
+                // 12. Paint all split editor panes using cached syntax spans (ZERO TextEdit!).
                 let active_id = self.editor.active_window_id();
                 let mut active_cursor_rect: Option<egui::Rect> = None;
-                let mut inline_diff_action = InlineDiffAction::None;
-                let task_active = self.is_any_agent_task_active();
-                let (total_staged_files, total_staged_hunks) = {
-                    let store = self
-                        .staged_diffs
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    (store.staged_file_count(), store.total_pending_hunks())
-                };
-                let diff_click = if overlay_blocks_chrome || edge_resize.is_some() {
-                    None
-                } else {
-                    primary_click
-                };
 
                 for &(win_id, layout) in &layouts {
                     let is_active = win_id == active_id;
@@ -3930,63 +3355,6 @@ impl VimrsApp {
                     if is_active {
                         active_cursor_rect = cur;
                     }
-
-                    if total_staged_hunks > 0 {
-                        let win_meta = self.editor.windows().iter().find(|w| w.id == win_id).and_then(|w| {
-                            let buf = self.editor.buffer(w.buffer_id)?;
-                            let path = buf.path()?.to_path_buf();
-                            Some((path, w.scroll_line, w.cursor.pos.line))
-                        });
-                        if let Some((buf_path, scroll_line, cursor_line)) = win_meta {
-                            let staged_opt = {
-                                let store = self
-                                    .staged_diffs
-                                    .read()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                store.get_arc(&buf_path)
-                            };
-                            if let Some(staged) = staged_opt {
-                                let diff_resp = paint_inline_diff_overlay(
-                                    painter,
-                                    &InlineDiffRenderArgs {
-                                        window_rect: layout.window_rect,
-                                        gutter_width: layout.gutter_rect.width(),
-                                        scroll_line,
-                                        visible_rows: layout.visible_rows,
-                                        row_height: metrics.cell_height,
-                                        font_size,
-                                        cursor_line,
-                                        theme: self.editor.theme(),
-                                        staged: staged.as_ref(),
-                                        total_staged_files,
-                                        total_staged_hunks,
-                                        task_active,
-                                        hover_pos,
-                                        primary_click: diff_click,
-                                    },
-                                );
-                                if diff_resp.hovering_clickable {
-                                    cursor_icon = egui::CursorIcon::PointingHand;
-                                }
-                                if diff_resp.action != InlineDiffAction::None {
-                                    inline_diff_action = diff_resp.action;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                match inline_diff_action {
-                    InlineDiffAction::None => {}
-                    InlineDiffAction::AcceptHunk { path, hunk_id } => {
-                        self.accept_staged_hunk(&path, hunk_id, ctx);
-                    }
-                    InlineDiffAction::RejectHunk { path, hunk_id } => {
-                        self.reject_staged_hunk(&path, hunk_id);
-                    }
-                    InlineDiffAction::AcceptAll => self.accept_all_staged_diffs(ctx),
-                    InlineDiffAction::RejectAll => self.reject_all_staged_diffs(),
-                    InlineDiffAction::AbortTask => self.abort_active_agent_task(),
                 }
 
                 self.last_cursor_anchor = active_cursor_rect.map_or_else(
@@ -4082,7 +3450,7 @@ impl VimrsApp {
                         if let Some(sel_anchor) =
                             self.multiline_selection_anchor(&layouts, metrics)
                         {
-                            let chip_click = if ai_captures_input || edge_resize.is_some() {
+                            let chip_click = if edge_resize.is_some() {
                                 None
                             } else {
                                 primary_click
@@ -4103,31 +3471,6 @@ impl VimrsApp {
                             }
                         }
                     }
-                }
-
-                // 12d. Lightweight Live Telemetry Bar (real-time step/tool/token pill + instant Abort).
-                let telemetry_snap = self.live_telemetry_snapshot();
-                let telemetry_click = if overlay_blocks_chrome || edge_resize.is_some() {
-                    None
-                } else {
-                    primary_click
-                };
-                let telemetry_resp = paint_live_telemetry_bar(
-                    painter,
-                    editor_splits_rect,
-                    &telemetry_snap,
-                    self.editor.theme(),
-                    hover_pos,
-                    telemetry_click,
-                );
-                if telemetry_resp.hovering_clickable {
-                    cursor_icon = egui::CursorIcon::PointingHand;
-                }
-                match telemetry_resp.action {
-                    TelemetryBarAction::None => {}
-                    TelemetryBarAction::AbortTask => self.abort_active_agent_task(),
-                    TelemetryBarAction::AcceptAll => self.accept_all_staged_diffs(ctx),
-                    TelemetryBarAction::RejectAll => self.reject_all_staged_diffs(),
                 }
 
                 // 13. Paint slim macOS status bar with unified AI Assist pill (left-click opens
@@ -4220,34 +3563,18 @@ impl VimrsApp {
                 );
 
                 // 15a. Poll streaming events and render floating `Ctrl+K` Code Assist palette
-                //      BEFORE `ai_team.show(...)` so Code Assist strictly wins keyboard focus
-                //      (Esc / Enter / 1–6 / TextEdit) while painting at `Order::Foreground`.
+                //      at `Order::Foreground`.
                 let ai_theme = self.editor.theme().clone();
-                let assist_bounds = if editor_splits_rect.width() < 360.0 {
-                    workspace_rect
-                } else {
-                    editor_splits_rect
-                };
-                if let Some(assist_act) = self.code_assist.show(ctx, &ai_theme, assist_bounds) {
+                if let Some(assist_act) =
+                    self.code_assist.show(ctx, &ai_theme, editor_splits_rect)
+                {
                     self.apply_code_assist_action(assist_act, ctx);
                 }
                 self.poll_local_inline_result();
 
-                // 15b. Render docked right AI Team drawer / expanded workspace, Local Skills tab,
-                //      top dropdown menu, and AI Team modal sheets (`Order::Middle`).
-                if let Some(ai_team_act) = self.ai_team.show(
-                    ctx,
-                    workspace_rect,
-                    top_resp.ai_team_btn_rect,
-                    &ai_theme,
-                ) {
-                    self.apply_ai_team_action(ai_team_act, ctx);
-                }
-
-                // 15c. Optional floating macOS modal sheets (Shortcuts, Extensions, or 2-tab
+                // 15b. Optional floating macOS modal sheets (Shortcuts, Extensions, or 2-tab
                 //      Settings) and editor right-click context menu rendered inside
-                //      `Order::Foreground` `egui::Area`s so they ALWAYS paint above the docked or
-                //      expanded AI Team drawer and eat pointer clicks without click-through.
+                //      `Order::Foreground` `egui::Area`s so pointer clicks never click through.
                 match self.active_modal {
                     ActiveModal::Help => {
                         let theme_snapshot = self.editor.theme().clone();
@@ -4456,7 +3783,6 @@ impl eframe::App for VimrsApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.copilot.stop();
-        self.ai_team.shutdown_on_exit();
         if let Some(sw) = &mut self.syntax_worker {
             sw.stop();
         }
@@ -4584,11 +3910,6 @@ mod tests {
             ctrl: true,
             ..egui::Modifiers::NONE
         };
-        let ctrl_shift = egui::Modifiers {
-            ctrl: true,
-            shift: true,
-            ..egui::Modifiers::NONE
-        };
         let alt = egui::Modifiers {
             alt: true,
             ..egui::Modifiers::NONE
@@ -4603,20 +3924,6 @@ mod tests {
             },
             egui::Event::Text(String::from("k")),
             egui::Event::Key {
-                key: egui::Key::A,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: ctrl_shift,
-            },
-            egui::Event::Key {
-                key: egui::Key::L,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: ctrl_shift,
-            },
-            egui::Event::Key {
                 key: egui::Key::Backslash,
                 physical_key: None,
                 pressed: true,
@@ -4630,8 +3937,6 @@ mod tests {
             shortcuts,
             vec![
                 GuiShortcut::OpenCodeAssist,
-                GuiShortcut::ToggleAiTeam,
-                GuiShortcut::SendToAiTeam,
                 GuiShortcut::TriggerInlineAssist,
             ]
         );
@@ -4639,25 +3944,11 @@ mod tests {
     }
 
     #[test]
-    fn compute_editor_splits_rect_reflows_cleanly_for_docked_drawer() {
-        let workspace =
-            egui::Rect::from_min_max(egui::Pos2::new(220.0, 38.0), egui::Pos2::new(1280.0, 774.0));
-        let closed = compute_editor_splits_rect(workspace, 0.0, 1.0);
-        assert_eq!(closed, workspace);
-
-        let docked = compute_editor_splits_rect(workspace, 440.0, 1.0);
-        assert_eq!(docked.min, workspace.min);
-        assert_eq!(docked.max.y, workspace.max.y);
-        assert_eq!(docked.max.x, workspace.max.x - 440.0);
-    }
-
-    #[test]
-    fn code_assist_actions_apply_replace_insert_copy_and_send_to_ai_team() {
+    fn code_assist_actions_apply_replace_insert_and_copy() {
         let ctx = egui::Context::default();
         let mut app = VimrsApp::new(Editor::with_text(
             "fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}",
         ));
-        app.ai_settings.ai_team_auto_connect = false;
 
         // 1. ApplyReplace + single-step Undo.
         let range = vimrs::core::Range::new(Position::new(1, 0), Position::new(1, 9));
@@ -4700,20 +3991,10 @@ mod tests {
         app.apply_code_assist_action(CodeAssistAction::Copy(String::from("copied_snippet")), &ctx);
         app.editor.paste_clipboard();
         assert!(app.editor.active_buffer().text().contains("copied_snippet"));
-
-        // 4. SendToAiTeam opens AI Team drawer and attaches CodeContext + summary.
-        let code_ctx = build_code_context_from_editor(&app.editor);
-        app.apply_code_assist_action(
-            CodeAssistAction::SendToAiTeam(code_ctx.clone(), String::from("Please review")),
-            &ctx,
-        );
-        assert!(app.ai_team.workspace_open);
-        assert_eq!(app.ai_team.attached_context, Some(code_ctx));
-        assert_eq!(app.ai_team.composer_text, "Please review");
     }
 
     #[test]
-    fn ai_settings_actions_wire_all_eight_variants() {
+    fn ai_settings_actions_wire_all_variants() {
         let ctx = egui::Context::default();
         let mut app = VimrsApp::new(Editor::with_text("let a = 1;\n"));
 
@@ -4746,17 +4027,10 @@ mod tests {
         app.apply_ai_settings_action(AiSettingsAction::ToggleSelectionQuickChip, &ctx);
         assert_eq!(app.ai_settings.selection_quick_chip, !before_chip);
 
-        let before_auto = app.ai_settings.ai_team_auto_connect;
-        app.apply_ai_settings_action(AiSettingsAction::ToggleAiTeamAutoConnect, &ctx);
-        assert_eq!(app.ai_settings.ai_team_auto_connect, !before_auto);
-
         app.apply_ai_settings_action(AiSettingsAction::ReloadLocalSkills, &ctx);
         assert_eq!(
             app.ai_settings.loaded_skills_count,
-            app.ai_team
-                .skill_registry()
-                .len()
-                .max(app.code_assist.skills_count())
+            app.code_assist.skills_count()
         );
 
         app.active_modal = ActiveModal::Settings;
@@ -4959,7 +4233,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_modal_renders_above_docked_ai_team_and_switches_tabs_via_keyboard() {
+    fn settings_modal_switches_tabs_via_keyboard_and_closes_on_click() {
         let ctx = egui::Context::default();
         let mut cfg = Config::default();
         cfg.editor.copilot_enabled = false;
@@ -4971,16 +4245,10 @@ mod tests {
             ..Default::default()
         };
 
-        // Open docked AI Team drawer (occupies x = 840..1280) and Settings modal (x = 370..910).
-        app.ai_team.toggle();
-        assert!(app.ai_team.workspace_open);
-        assert!(app.ai_team.drawer_focused);
-
         app.set_modal(ActiveModal::Settings, &ctx);
-        assert!(!app.ai_team.drawer_focused);
         assert_eq!(app.settings_tab, SettingsTab::Editor);
 
-        // Press Tab -> switches to AI & Assist tab even while AI Team drawer is open.
+        // Press Tab -> switches to AI & Assist tab.
         let mut tab_input = raw_idle();
         tab_input.events.push(egui::Event::Key {
             key: egui::Key::Tab,
@@ -4992,8 +4260,7 @@ mod tests {
         let _ = ctx.run(tab_input, |ctx| app.update_ui(ctx));
         assert_eq!(app.settings_tab, SettingsTab::AiAssist);
 
-        // Click Close button on rightmost side of Settings card (x=888, y=103 — directly over
-        // docked AI Team drawer x=840..1280): Foreground modal receives click and closes cleanly.
+        // Click Close button on rightmost side of Settings card (x=888, y=103).
         let mut close_input = raw_idle();
         close_input.events.push(egui::Event::PointerButton {
             pos: egui::Pos2::new(888.0, 103.0),
@@ -5006,240 +4273,27 @@ mod tests {
     }
 
     #[test]
-    fn open_code_assist_clears_ai_team_focus_and_docks_expanded_workspace() {
+    fn ai_settings_config_sync_works() {
         let ctx = egui::Context::default();
         let mut cfg = Config::default();
-        cfg.editor.copilot_enabled = false;
-        let mut app = VimrsApp::new(Editor::new(cfg));
-        let screen_rect =
-            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1280.0, 800.0));
-        let raw_idle = || egui::RawInput {
-            screen_rect: Some(screen_rect),
-            ..Default::default()
-        };
-
-        // Expand AI Team workspace with focus active.
-        app.ai_team.toggle();
-        app.ai_team.set_docked(false);
-        app.ai_team.team_switcher_open = true;
-        assert!(app.ai_team.is_expanded());
-        assert!(app.ai_team.drawer_focused);
-
-        // Open Code Assist -> clears AI Team focus/switcher and docks expanded workspace.
-        app.open_code_assist(egui::Pos2::new(200.0, 140.0), &ctx);
-        assert!(app.code_assist.is_open());
-        assert!(app.ai_team.is_docked());
-        assert!(!app.ai_team.drawer_focused);
-        assert!(!app.ai_team.team_switcher_open);
-
-        // Frame 1 renders Code Assist BEFORE AI Team; Frame 2 Esc closes Code Assist cleanly.
-        let _ = ctx.run(raw_idle(), |ctx| app.update_ui(ctx));
-        assert!(app.code_assist.is_open());
-
-        let mut esc_input = raw_idle();
-        esc_input.events.push(egui::Event::Key {
-            key: egui::Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        let _ = ctx.run(esc_input, |ctx| app.update_ui(ctx));
-        assert!(!app.code_assist.is_open());
-    }
-
-    #[test]
-    fn ai_settings_open_team_safe_mode_and_config_sync_work() {
-        let ctx = egui::Context::default();
-        let mut cfg = Config::default();
-        cfg.editor.ai_drawer_width = 510.0;
-        cfg.editor.ai_drawer_docked = false;
         cfg.editor.ai_inline_ghost_text = false;
         cfg.editor.ai_local_cli_provider = Some(String::from("codex"));
         cfg.editor.ai_selection_quick_chip = false;
-        cfg.editor.ai_team_auto_connect = false;
 
         let mut app = VimrsApp::new(Editor::new(cfg));
-        assert!((app.ai_team.drawer_width_px - 510.0).abs() < f32::EPSILON);
-        assert!(!app.ai_team.is_docked());
         assert!(!app.ai_settings.inline_ghost_text);
         assert_eq!(
             app.code_assist.active_provider(),
             Some(OfficialProvider::Codex)
         );
         assert!(!app.ai_settings.selection_quick_chip);
-        assert!(!app.ai_settings.ai_team_auto_connect);
-
-        // Open AI Team from AI Settings tab.
-        app.active_modal = ActiveModal::Settings;
-        app.apply_ai_settings_action(AiSettingsAction::OpenAiTeam, &ctx);
-        assert_eq!(app.active_modal, ActiveModal::None);
-        assert!(app.ai_team.workspace_open);
-
-        // Open Accounts & Safe Mode from AI Settings tab.
-        app.active_modal = ActiveModal::Settings;
-        app.apply_ai_settings_action(AiSettingsAction::OpenAccountsSafety, &ctx);
-        assert_eq!(app.active_modal, ActiveModal::None);
-        assert!(matches!(app.ai_team.overlay, AiTeamOverlay::AccountsSafety));
 
         // Toggling prefs syncs back into EditorConfig for `:saveconfig`.
         app.apply_ai_settings_action(AiSettingsAction::ToggleSelectionQuickChip, &ctx);
         assert!(app.editor.config().editor.ai_selection_quick_chip);
 
-        // Auto-connect toggles both AiSettingsState and AiTeamController.
-        assert!(!app.ai_team.auto_connect());
-        app.apply_ai_settings_action(AiSettingsAction::ToggleAiTeamAutoConnect, &ctx);
-        assert!(app.ai_team.auto_connect());
-        assert!(app.editor.config().editor.ai_team_auto_connect);
-
-        // AiTeamAction host hooks wire OpenCodeAssist, OpenSettings (AiAssist tab), and SendSelectionToTeam.
-        app.apply_ai_team_action(AiTeamAction::OpenSettings, &ctx);
-        assert_eq!(app.active_modal, ActiveModal::Settings);
-        assert_eq!(app.settings_tab, SettingsTab::AiAssist);
-
-        app.apply_ai_team_action(AiTeamAction::OpenCodeAssist, &ctx);
-        assert_eq!(app.active_modal, ActiveModal::None);
-        assert!(app.code_assist.is_open());
-
-        app.code_assist.close();
-        app.apply_ai_team_action(AiTeamAction::SendSelectionToTeam, &ctx);
-        assert!(app.ai_team.workspace_open);
-        assert!(app.ai_team.attached_context.is_some());
-
-        // Narrow workspace preserves MIN_EDITOR_WIDTH = 240.0 side-by-side with docked drawer.
-        let narrow = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(500.0, 600.0));
-        let splits = compute_editor_splits_rect(narrow, 440.0, 1.0);
-        assert!(splits.width() >= 240.0);
-
-        // Ctrl+Shift+P (OpenCommandPalette) clears AI Team drawer focus so `:` wins keyboard.
-        app.ai_team.workspace_open = true;
-        app.ai_team.drawer_focused = true;
+        // Ctrl+Shift+P (OpenCommandPalette) activates the command line.
         app.apply_gui_shortcut(GuiShortcut::OpenCommandPalette, &ctx);
-        assert!(!app.ai_team.drawer_focused);
         assert!(app.editor.cmdline().active);
-    }
-
-    #[test]
-    fn staged_inline_diff_accept_reject_and_rollback_preserve_disk_and_undo() {
-        use vimrs::config::SecurityPolicy;
-        use vimrs_agents::PatchBlock;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let file = dir.path().join("demo.rs");
-        let original = "fn one() -> i32 {\n    1\n}\n\nfn two() -> i32 {\n    2\n}\n";
-        std::fs::write(&file, original).expect("seed demo.rs");
-
-        let mut editor = Editor::new(Config::default());
-        editor.open_file(&file).expect("open demo.rs");
-        let mut app = VimrsApp::new(editor);
-        // Disable worker pool so atomic disk commit runs synchronously and deterministically in test.
-        app.worker_pool = None;
-
-        // 1. Stage 2 hunks strictly in memory — disk and open buffer stay untouched.
-        {
-            let mut store = app.staged_diffs.write().expect("lock staged");
-            let stage_res = store
-                .stage_patch(
-                    dir.path(),
-                    "demo.rs",
-                    &[
-                        PatchBlock {
-                            search: "fn one() -> i32 {\n    1\n}".to_owned(),
-                            replace: "fn one() -> i32 {\n    10\n}".to_owned(),
-                            replace_all: false,
-                        },
-                        PatchBlock {
-                            search: "fn two() -> i32 {\n    2\n}".to_owned(),
-                            replace: "fn two() -> i32 {\n    20\n}".to_owned(),
-                            replace_all: false,
-                        },
-                    ],
-                    None,
-                    &SecurityPolicy::default(),
-                )
-                .expect("stage patch");
-            assert_eq!(stage_res.pending_hunks, 2);
-        }
-        assert_eq!(std::fs::read_to_string(&file).expect("read disk"), original);
-        assert_eq!(app.editor.active_buffer().text(), original.trim_end_matches('\n'));
-
-        // Render a headless frame with staged hunks + live telemetry bar visible.
-        let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            app.update_ui(ctx);
-        });
-
-        // 2. Accept Hunk #1 via Alt+Y shortcut (cursor is on line 0 -> hunk 1).
-        app.apply_gui_shortcut(GuiShortcut::AcceptDiffHunk, &ctx);
-        assert!(app.editor.active_buffer().text().contains("    10\n"));
-        assert!(app.editor.active_buffer().text().contains("    2\n"));
-        assert_eq!(
-            app.staged_diffs.read().expect("lock").total_pending_hunks(),
-            1
-        );
-
-        // 3. Reject remaining Hunk #2 via Alt+N — rolls back hunk #2 cleanly with zero writes.
-        app.apply_gui_shortcut(GuiShortcut::RejectDiffHunk, &ctx);
-        assert!(app.staged_diffs.read().expect("lock").is_empty());
-        assert!(app.editor.active_buffer().text().contains("    2\n"));
-        assert_eq!(std::fs::read_to_string(&file).expect("disk untouched"), original);
-
-        // 4. Re-stage and verify Ctrl+Shift+N (RejectAll) rolls back cleanly, then Ctrl+Shift+Y (AcceptAll) writes atomically.
-        {
-            let mut store = app.staged_diffs.write().expect("lock");
-            store
-                .stage_patch(
-                    dir.path(),
-                    "demo.rs",
-                    &[PatchBlock {
-                        search: "    1\n".to_owned(),
-                        replace: "    99\n".to_owned(),
-                        replace_all: false,
-                    }],
-                    None,
-                    &SecurityPolicy::default(),
-                )
-                .expect("restage");
-        }
-        app.apply_gui_shortcut(GuiShortcut::RejectAllDiffs, &ctx);
-        assert!(app.staged_diffs.read().expect("lock").is_empty());
-        assert_eq!(std::fs::read_to_string(&file).expect("disk still untouched"), original);
-
-        {
-            let mut store = app.staged_diffs.write().expect("lock");
-            store
-                .stage_patch(
-                    dir.path(),
-                    "demo.rs",
-                    &[PatchBlock {
-                        search: "    1\n".to_owned(),
-                        replace: "    99\n".to_owned(),
-                        replace_all: false,
-                    }],
-                    None,
-                    &SecurityPolicy::default(),
-                )
-                .expect("restage for accept all");
-        }
-        app.apply_gui_shortcut(GuiShortcut::AcceptAllDiffs, &ctx);
-        assert!(app.staged_diffs.read().expect("lock").is_empty());
-        assert!(std::fs::read_to_string(&file)
-            .expect("read committed disk")
-            .contains("    99\n"));
-    }
-
-    #[test]
-    fn vimrs_app_shares_single_agent_stop_with_ai_team_controller() {
-        let editor = Editor::new(Config::default());
-        let mut app = VimrsApp::new(editor);
-        assert!(
-            Arc::ptr_eq(&app.single_agent_stop, &app.ai_team.stop_controller()),
-            "VimrsApp.single_agent_stop must be shared with AiTeamController"
-        );
-        let sig = app.ai_team.stop_controller().signal();
-        assert!(!sig.is_stopped());
-        app.abort_active_agent_task();
-        assert!(sig.is_stopped());
-        assert!(app.single_agent_stop.is_stopped());
     }
 }

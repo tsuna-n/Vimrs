@@ -11,8 +11,8 @@ use vimrs::config::Theme;
 
 use crate::grid::to_color32;
 
-/// Semantic color tokens derived from the active Vimrs [`Theme`] for AI Team, Skills,
-/// and Code Assist UI surfaces.
+/// Semantic color tokens derived from the active Vimrs [`Theme`] for Code Assist, Skills,
+/// and UI overlay surfaces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AiPalette {
     /// Whether the active theme uses a light background surface.

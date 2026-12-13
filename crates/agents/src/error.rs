@@ -215,25 +215,13 @@ pub enum AgentsError {
     #[error("operation timed out after {0:?}")]
     Timeout(Duration),
 
-    /// Team or channel configuration error.
-    #[error("invalid team configuration: {0}")]
-    TeamConfig(String),
-
-    /// Loop guard stopped execution to prevent infinite loops or runaway delegation.
-    #[error("loop guard blocked execution: {0}")]
-    LoopGuard(String),
-
-    /// Execution was halted by Stop All.
-    #[error("execution cancelled by Stop All")]
+    /// Execution was halted by cancellation.
+    #[error("execution cancelled")]
     StoppedAll,
 
     /// Security policy blocked access to a sensitive file or protected resource.
     #[error("security policy blocked operation: {0}")]
     SecurityBlocked(String),
-
-    /// Human-in-the-loop execution gate denied or had no responder for a command.
-    #[error("permission denied: {0}")]
-    PermissionDenied(String),
 }
 
 impl From<agent_client_protocol::Error> for AgentsError {

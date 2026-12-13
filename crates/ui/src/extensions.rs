@@ -331,8 +331,7 @@ impl ExtensionsPanel {
                                 self.status_banner = Some((msg, false));
                                 action = ExtensionsAction::ApplyTheme(theme);
                             } else {
-                                let msg =
-                                    format!("Installed {id} into ~/.config/vimrs/extensions");
+                                let msg = format!("Installed {id} into ~/.config/vimrs/extensions");
                                 self.status_banner = Some((msg.clone(), false));
                                 action = ExtensionsAction::NotifyInfo(msg);
                             }

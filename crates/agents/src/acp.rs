@@ -171,10 +171,8 @@ pub fn extract_shell_command_preview(
                             break;
                         }
                     } else if let Some(arr) = val.as_array() {
-                        let parts: Vec<&str> = arr
-                            .iter()
-                            .filter_map(serde_json::Value::as_str)
-                            .collect();
+                        let parts: Vec<&str> =
+                            arr.iter().filter_map(serde_json::Value::as_str).collect();
                         if !parts.is_empty() {
                             extracted_cmd = Some(parts.join(" "));
                             break;
@@ -194,7 +192,12 @@ pub fn extract_shell_command_preview(
     }
 
     if extracted_cmd.is_none() && is_execute_kind {
-        if let Some(title) = fields.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(title) = fields
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             extracted_cmd = Some(title.to_owned());
         }
     }

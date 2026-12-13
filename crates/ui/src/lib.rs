@@ -9,7 +9,6 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 #![warn(missing_docs)]
 
-pub mod agents_panel;
 pub mod app;
 pub mod autocomplete;
 pub mod clipboard;
@@ -19,7 +18,6 @@ pub mod copilot;
 pub mod extensions;
 pub mod grid;
 pub mod icons;
-pub mod inline_diff;
 pub mod input;
 pub mod markdown;
 pub mod overlay;
@@ -28,7 +26,6 @@ pub mod settings;
 pub mod sidebar;
 pub mod statusline;
 pub mod syntax_worker;
-pub mod telemetry;
 pub mod topbar;
 pub mod ui_theme;
 pub mod watcher;

@@ -17,19 +17,6 @@ fn main() -> Result<()> {
         )
         .init();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("--mcp-bridge") {
-        let Some(addr_str) = args.get(1) else {
-            anyhow::bail!("missing loopback socket address for --mcp-bridge");
-        };
-        let addr: std::net::SocketAddr = addr_str.parse()?;
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        rt.block_on(vimrs_agents::serve_stdio_bridge(addr))?;
-        return Ok(());
-    }
-
     let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     VimrsApp::run(files)
 }

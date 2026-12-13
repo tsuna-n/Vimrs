@@ -41,13 +41,17 @@ impl SecurityConfig {
     pub fn merge_project_non_weakening(&self, project: &Self) -> Self {
         let mut extra_blocked_patterns = self.extra_blocked_patterns.clone();
         for pat in &project.extra_blocked_patterns {
-            if !extra_blocked_patterns.iter().any(|existing| existing == pat) {
+            if !extra_blocked_patterns
+                .iter()
+                .any(|existing| existing == pat)
+            {
                 extra_blocked_patterns.push(pat.clone());
             }
         }
         Self {
             block_sensitive_files: self.block_sensitive_files || project.block_sensitive_files,
-            redact_outgoing_secrets: self.redact_outgoing_secrets || project.redact_outgoing_secrets,
+            redact_outgoing_secrets: self.redact_outgoing_secrets
+                || project.redact_outgoing_secrets,
             require_shell_confirmation: self.require_shell_confirmation
                 || project.require_shell_confirmation,
             whitelist: self.whitelist.clone(),
@@ -234,7 +238,11 @@ impl SecurityPolicy {
         })
     }
 
-    fn match_sensitive_path(&self, raw_path: &Path, normalized_rel: &str) -> Option<SensitivePathReason> {
+    fn match_sensitive_path(
+        &self,
+        raw_path: &Path,
+        normalized_rel: &str,
+    ) -> Option<SensitivePathReason> {
         let norm_full = normalize_slashes(raw_path).to_ascii_lowercase();
         let rel_lower = normalized_rel.to_ascii_lowercase();
 

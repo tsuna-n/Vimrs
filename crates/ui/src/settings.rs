@@ -1,5 +1,5 @@
 //! Interactive macOS-style Settings sheet synced live with Neovim `:set`, `config.toml`,
-//! and Vimrs AI Code Assist / AI Team preferences.
+//! and Vimrs AI Code Assist preferences.
 //!
 //! Painted directly with `egui::Painter` primitives for zero persistent widget overhead.
 
@@ -7,10 +7,7 @@ use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use vimrs::config::{EditorConfig, Theme};
 
 use crate::grid::snap_rect_to_pixels;
-use crate::icons::{
-    paint_ai_team_icon, paint_close_icon, paint_refresh_icon, paint_shield_icon, paint_skill_icon,
-    paint_sparkle_icon,
-};
+use crate::icons::{paint_close_icon, paint_refresh_icon, paint_skill_icon, paint_sparkle_icon};
 use crate::ui_theme::{blend_color, with_alpha, AiPalette};
 
 /// Active tab inside the 2-tab Settings sheet header (`Editor` · `AI & Assist`).
@@ -19,7 +16,7 @@ pub enum SettingsTab {
     /// Core editor appearance, Neovim `:set` toggles, and typography steppers.
     #[default]
     Editor,
-    /// Inline ghost text, Copilot LSP, local CLI Code Assist provider, AI Team, and skills.
+    /// Inline ghost text, Copilot LSP, local CLI Code Assist provider, and skills.
     AiAssist,
 }
 
@@ -50,8 +47,6 @@ pub struct AiSettingsState {
     pub needs_api_key_providers: Vec<String>,
     /// Show the subtle floating `AI Ctrl+K` chip on multi-line selections.
     pub selection_quick_chip: bool,
-    /// Automatically connect offline agents when sending a message in AI Team.
-    pub ai_team_auto_connect: bool,
     /// Number of local skills currently loaded from `~/.agents/skills` and workspace.
     pub loaded_skills_count: usize,
 }
@@ -65,7 +60,6 @@ impl Default for AiSettingsState {
             available_providers: Vec::new(),
             needs_api_key_providers: Vec::new(),
             selection_quick_chip: true,
-            ai_team_auto_connect: true,
             loaded_skills_count: 0,
         }
     }
@@ -80,7 +74,6 @@ impl AiSettingsState {
             copilot_lsp: editor_cfg.copilot_enabled,
             local_cli_provider: editor_cfg.ai_local_cli_provider.clone(),
             selection_quick_chip: editor_cfg.ai_selection_quick_chip,
-            ai_team_auto_connect: editor_cfg.ai_team_auto_connect,
             ..Self::default()
         }
     }
@@ -152,16 +145,10 @@ pub enum AiSettingsAction {
     SelectLocalCliProvider(Option<String>),
     /// Toggle the subtle floating `AI Ctrl+K` chip on multi-line selections.
     ToggleSelectionQuickChip,
-    /// Toggle automatic ACP connection when posting in AI Team.
-    ToggleAiTeamAutoConnect,
     /// Reload local `SKILL.md` skills from disk.
     ReloadLocalSkills,
     /// Close Settings and launch the `Ctrl+K` AI Code Assist palette.
     OpenCodeAssist,
-    /// Close Settings and open the AI Team panel.
-    OpenAiTeam,
-    /// Close Settings and open the AI Team Accounts & Safe Mode sheet.
-    OpenAccountsSafety,
 }
 
 /// Visual inputs and pointer state passed to [`paint_settings_panel_tabbed`].
@@ -1112,67 +1099,30 @@ fn paint_ai_assist_tab_body(
 
     y = prov_card.max.y + 12.0;
 
-    // 3. AI Team Auto-Connect & Reload Local Skills.
+    // 3. Reload Local Skills (for Code Assist).
     painter.text(
         Pos2::new(content_x, y + 4.0),
         egui::Align2::LEFT_CENTER,
-        "AI TEAM & LOCAL SKILLS",
+        "LOCAL SKILLS",
         FontId::proportional(10.5),
         muted,
     );
     y += 16.0;
 
-    let team_card = snap_rect_to_pixels(
-        Rect::from_min_size(Pos2::new(content_x, y), Vec2::new(content_w, 80.0)),
+    let skill_card = snap_rect_to_pixels(
+        Rect::from_min_size(Pos2::new(content_x, y), Vec2::new(content_w, 42.0)),
         ppp,
     );
-    painter.rect_filled(team_card, CornerRadius::same(8), sub_bg);
+    painter.rect_filled(skill_card, CornerRadius::same(8), sub_bg);
     painter.rect_stroke(
-        team_card,
+        skill_card,
         CornerRadius::same(8),
         Stroke::new(1.0 / ppp, border),
         StrokeKind::Inside,
     );
 
-    // Row 1: AI Team Auto-Connect toggle.
-    let auto_row = Rect::from_min_size(team_card.min, Vec2::new(content_w, 38.0));
-    painter.text(
-        Pos2::new(auto_row.min.x + 12.0, auto_row.min.y + 13.0),
-        egui::Align2::LEFT_CENTER,
-        "AI Team Auto-Connect",
-        FontId::proportional(12.5),
-        fg,
-    );
-    painter.text(
-        Pos2::new(auto_row.min.x + 12.0, auto_row.min.y + 26.5),
-        egui::Align2::LEFT_CENTER,
-        "Automatically connect offline teammates on first message",
-        FontId::proportional(10.5),
-        muted,
-    );
-    let sw_hov = paint_pill_switch(
-        sctx,
-        Pos2::new(auto_row.max.x - 30.0, auto_row.center().y),
-        ai_state.ai_team_auto_connect,
-    );
-    if sw_hov {
-        hovering_clickable = true;
-    }
-    if primary_click.is_some_and(|p| auto_row.contains(p)) {
-        ai_action = Some(AiSettingsAction::ToggleAiTeamAutoConnect);
-    }
-
-    painter.hline(
-        (team_card.min.x + 12.0)..=(team_card.max.x - 12.0),
-        team_card.min.y + 38.0,
-        Stroke::new(1.0 / ppp, border.linear_multiply(0.6)),
-    );
-
-    // Row 2: Local Skills status + Reload button (text clipped cleanly before Reload button).
-    let skill_row = Rect::from_min_size(
-        Pos2::new(team_card.min.x, team_card.min.y + 38.0),
-        Vec2::new(content_w, 42.0),
-    );
+    // Local Skills status + Reload button (text clipped cleanly before Reload button).
+    let skill_row = skill_card;
     let reload_w = 116.0_f32.min((content_w * 0.34).max(96.0));
     let reload_skills_rect = snap_rect_to_pixels(
         Rect::from_center_size(
@@ -1253,7 +1203,7 @@ fn paint_ai_assist_tab_body(
         ai_action = Some(AiSettingsAction::ReloadLocalSkills);
     }
 
-    y = team_card.max.y + 12.0;
+    y = skill_card.max.y + 12.0;
 
     // 4. Compact AI Shortcuts card (responsive 2-column spacing, never collides with buttons).
     painter.text(
@@ -1279,8 +1229,8 @@ fn paint_ai_assist_tab_body(
 
     let pairs = [
         ("Ctrl+K", "Code Assist"),
-        ("Ctrl+Shift+A", "AI Team"),
-        ("Ctrl+Shift+L", "Send Selection"),
+        (":Assist", "Ex Command"),
+        ("Alt+\\", "Inline Suggest"),
         ("Tab / Alt+→", "Accept Ghost"),
     ];
     let col_w = ((content_w - 24.0) * 0.5).max(110.0);
@@ -1311,84 +1261,44 @@ fn paint_ai_assist_tab_body(
         );
     }
 
-    // 5. Quick Launch row: Open AI Team, Accounts & Safe Mode, Code Assist (Ctrl+K).
+    // 5. Quick Launch row: Open Code Assist (Ctrl+K).
     let quick_y = shortcut_card.max.y + 10.0;
-    let quick_gap = 8.0;
-    let quick_w = ((content_w - quick_gap * 2.0) / 3.0).max(80.0);
     let quick_h = 30.0;
-    type QuickIconFn = fn(&egui::Painter, Rect, Color32);
-    let quick_buttons: [(&str, QuickIconFn, bool, AiSettingsAction); 3] = [
-        (
-            "Open AI Team",
-            paint_ai_team_icon,
-            false,
-            AiSettingsAction::OpenAiTeam,
-        ),
-        (
-            "Safe Mode",
-            paint_shield_icon,
-            false,
-            AiSettingsAction::OpenAccountsSafety,
-        ),
-        (
-            "Try Ctrl+K",
-            paint_sparkle_icon,
-            true,
-            AiSettingsAction::OpenCodeAssist,
-        ),
-    ];
-
-    for (idx, (label, icon_fn, accent_style, act)) in quick_buttons.into_iter().enumerate() {
-        let bx = content_x + idx as f32 * (quick_w + quick_gap);
-        let btn_rect = snap_rect_to_pixels(
-            Rect::from_min_size(Pos2::new(bx, quick_y), Vec2::new(quick_w, quick_h)),
-            ppp,
-        );
-        let hov = hover_pos.is_some_and(|p| btn_rect.contains(p));
-        let fill = if accent_style {
-            if hov {
-                palette.pill_active_bg
-            } else {
-                palette.accent_soft
-            }
-        } else if hov {
-            hover_bg
-        } else {
-            palette.pill_bg
-        };
-        let label_col = if accent_style { palette.accent_fg } else { fg };
-        painter.rect_filled(btn_rect, CornerRadius::same(7), fill);
-        painter.rect_stroke(
-            btn_rect,
-            CornerRadius::same(7),
-            Stroke::new(
-                1.0 / ppp,
-                if accent_style {
-                    with_alpha(accent, 0x60)
-                } else {
-                    border
-                },
-            ),
-            StrokeKind::Inside,
-        );
-        let icon_rect = Rect::from_center_size(
-            Pos2::new(btn_rect.min.x + 16.0, btn_rect.center().y),
-            Vec2::splat(13.0),
-        );
-        icon_fn(painter, icon_rect, label_col);
-        painter.text(
-            Pos2::new(btn_rect.center().x + 7.0, btn_rect.center().y),
-            egui::Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(11.5),
-            label_col,
-        );
-        if hov {
-            hovering_clickable = true;
-        }
-        if primary_click.is_some_and(|p| btn_rect.contains(p)) {
-            ai_action = Some(act);
-        }
+    let btn_rect = snap_rect_to_pixels(
+        Rect::from_min_size(Pos2::new(content_x, quick_y), Vec2::new(content_w, quick_h)),
+        ppp,
+    );
+    let hov = hover_pos.is_some_and(|p| btn_rect.contains(p));
+    let fill = if hov {
+        palette.pill_active_bg
+    } else {
+        palette.accent_soft
+    };
+    let label_col = palette.accent_fg;
+    painter.rect_filled(btn_rect, CornerRadius::same(7), fill);
+    painter.rect_stroke(
+        btn_rect,
+        CornerRadius::same(7),
+        Stroke::new(1.0 / ppp, with_alpha(accent, 0x60)),
+        StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_center_size(
+        Pos2::new(btn_rect.center().x - 74.0, btn_rect.center().y),
+        Vec2::splat(13.0),
+    );
+    paint_sparkle_icon(painter, icon_rect, label_col);
+    painter.text(
+        Pos2::new(btn_rect.center().x + 8.0, btn_rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        "Open Code Assist (Ctrl+K)",
+        FontId::proportional(11.5),
+        label_col,
+    );
+    if hov {
+        hovering_clickable = true;
+    }
+    if primary_click.is_some_and(|p| btn_rect.contains(p)) {
+        ai_action = Some(AiSettingsAction::OpenCodeAssist);
     }
 
     (ai_action, hovering_clickable)
@@ -1480,8 +1390,6 @@ mod tests {
             let mut reload_act = None;
             let mut ghost_act = None;
             let mut provider_act = None;
-            let mut open_team_act = None;
-            let mut safe_mode_act = None;
             let mut assist_act = None;
             let out_ai = ctx.run(egui::RawInput::default(), |ctx| {
                 let painter = ctx.layer_painter(egui::LayerId::background());
@@ -1498,10 +1406,8 @@ mod tests {
                 };
                 ghost_act = click_ai(Pos2::new(card_min.x + 120.0, card_min.y + 88.0));
                 provider_act = click_ai(Pos2::new(card_min.x + 165.0, card_min.y + 229.0));
-                reload_act = click_ai(Pos2::new(card_min.x + 540.0 - 90.0, card_min.y + 361.0));
-                open_team_act = click_ai(Pos2::new(card_min.x + 80.0, card_min.y + 493.0));
-                safe_mode_act = click_ai(Pos2::new(card_min.x + 270.0, card_min.y + 493.0));
-                assist_act = click_ai(Pos2::new(card_min.x + 455.0, card_min.y + 493.0));
+                reload_act = click_ai(Pos2::new(card_min.x + 540.0 - 90.0, card_min.y + 323.0));
+                assist_act = click_ai(Pos2::new(card_min.x + 270.0, card_min.y + 455.0));
             });
             assert!(!out_ai.shapes.is_empty());
             assert_eq!(ghost_act, Some(AiSettingsAction::ToggleInlineGhostText));
@@ -1512,18 +1418,16 @@ mod tests {
                 )))
             );
             assert_eq!(reload_act, Some(AiSettingsAction::ReloadLocalSkills));
-            assert_eq!(open_team_act, Some(AiSettingsAction::OpenAiTeam));
-            assert_eq!(safe_mode_act, Some(AiSettingsAction::OpenAccountsSafety));
             assert_eq!(assist_act, Some(AiSettingsAction::OpenCodeAssist));
 
-            // 2b. Compact 800×600 viewport (`card_h = 580`): all 3 bottom quick-launch buttons
-            //     stay completely above the footer bar (zero clipping).
+            // 2b. Compact 800×600 viewport (`card_h = 580`): quick-launch button
+            //     stays completely above the footer bar (zero clipping).
             let compact_vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
             let compact_card_min = Pos2::new((800.0 - 540.0) * 0.5, (600.0 - 580.0) * 0.5);
             let mut compact_assist = None;
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 let painter = ctx.layer_painter(egui::LayerId::background());
-                let click = Pos2::new(compact_card_min.x + 455.0, compact_card_min.y + 493.0);
+                let click = Pos2::new(compact_card_min.x + 270.0, compact_card_min.y + 455.0);
                 let view = SettingsView {
                     editor_cfg: &cfg,
                     theme: &theme,
@@ -1564,7 +1468,6 @@ mod tests {
             ai_inline_ghost_text: false,
             ai_local_cli_provider: Some(String::from("codex")),
             ai_selection_quick_chip: false,
-            ai_team_auto_connect: false,
             ..EditorConfig::default()
         };
         let state = AiSettingsState::from_editor_config(&cfg);
@@ -1572,6 +1475,5 @@ mod tests {
         assert!(state.copilot_lsp);
         assert_eq!(state.local_cli_provider.as_deref(), Some("codex"));
         assert!(!state.selection_quick_chip);
-        assert!(!state.ai_team_auto_connect);
     }
 }

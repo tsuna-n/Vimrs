@@ -1148,24 +1148,23 @@ pub fn paint_window_with_spans(
             let mut match_run: Option<(usize, usize)> = None;
             let mut bracket_rects: Vec<egui::Rect> = Vec::new();
 
-            let flush_bg_run = |run: Option<(usize, usize)>,
-                                corner: egui::CornerRadius,
-                                color: egui::Color32| {
-                if let Some((start_c, end_c)) = run {
-                    if end_c > start_c {
-                        let x = text_origin_x + start_c as f32 * metrics.cell_width;
-                        let w = (end_c - start_c) as f32 * metrics.cell_width;
-                        let run_rect = snap_rect_to_pixels(
-                            egui::Rect::from_min_size(
-                                egui::Pos2::new(x, row_y),
-                                egui::Vec2::new(w, metrics.cell_height),
-                            ),
-                            ppp,
-                        );
-                        painter.rect_filled(run_rect, corner, color);
+            let flush_bg_run =
+                |run: Option<(usize, usize)>, corner: egui::CornerRadius, color: egui::Color32| {
+                    if let Some((start_c, end_c)) = run {
+                        if end_c > start_c {
+                            let x = text_origin_x + start_c as f32 * metrics.cell_width;
+                            let w = (end_c - start_c) as f32 * metrics.cell_width;
+                            let run_rect = snap_rect_to_pixels(
+                                egui::Rect::from_min_size(
+                                    egui::Pos2::new(x, row_y),
+                                    egui::Vec2::new(w, metrics.cell_height),
+                                ),
+                                ppp,
+                            );
+                            painter.rect_filled(run_rect, corner, color);
+                        }
                     }
-                }
-            };
+                };
 
             for cell in row_cells {
                 let cell_w = cell.width.max(1);
@@ -1339,9 +1338,8 @@ pub fn paint_window_with_spans(
                             return;
                         }
                         let owned = std::mem::take(run);
-                        let galley = painter.fonts(|f| {
-                            f.layout_no_wrap(owned, font_id.clone(), color)
-                        });
+                        let galley =
+                            painter.fonts(|f| f.layout_no_wrap(owned, font_id.clone(), color));
                         out.push(CachedTextRun {
                             start_col,
                             color,

@@ -108,14 +108,8 @@ pub enum UiPanelRequest {
     OpenExtensions,
     /// Open the interactive Neovim / macOS Settings panel.
     OpenSettings,
-    /// Open or toggle the AI Team / Agents workspace (`:Agents`).
-    OpenAgents,
-    /// Stop all running AI agents immediately (`:AgentStop`).
-    AgentStop,
     /// Open the floating AI Code Assist palette (`:Assist`).
     OpenCodeAssist,
-    /// Open the AI Team Local Skills browser tab (`:Skills`).
-    OpenSkills,
     /// Run the saved active source file in an external terminal (`:Runcode [args...]`).
     Runcode(Vec<String>),
 }
@@ -1032,11 +1026,17 @@ impl Editor {
         if start_line >= end_line {
             return Vec::new();
         }
-        let lang = buf.path().map_or(LanguageId::PlainText, LanguageId::from_path);
+        let lang = buf
+            .path()
+            .map_or(LanguageId::PlainText, LanguageId::from_path);
         if lang == LanguageId::PlainText {
             return Vec::new();
         }
-        vimrs_syntax::lexical::highlight_lexical_lines(buf, Range::lines(start_line, end_line), lang)
+        vimrs_syntax::lexical::highlight_lexical_lines(
+            buf,
+            Range::lines(start_line, end_line),
+            lang,
+        )
     }
 
     /// Returns active search matches restricted to the visible lines of `window_id` (bounded
@@ -2832,16 +2832,17 @@ impl Editor {
                 let cur_line = self.active_window().cursor.pos.line;
                 if self.async_io_deferred {
                     let buf = &self.buffers[buf_idx];
-                    self.pending_async_io.push(AsyncIoRequest::SubstituteBuffer {
-                        buffer_id: buf.id(),
-                        version: buf.version(),
-                        rope: buf.rope().clone(),
-                        current_line: cur_line,
-                        range,
-                        pattern,
-                        replacement,
-                        flags,
-                    });
+                    self.pending_async_io
+                        .push(AsyncIoRequest::SubstituteBuffer {
+                            buffer_id: buf.id(),
+                            version: buf.version(),
+                            rope: buf.rope().clone(),
+                            current_line: cur_line,
+                            range,
+                            pattern,
+                            replacement,
+                            flags,
+                        });
                     return;
                 }
                 match substitute(
@@ -2957,18 +2958,8 @@ impl Editor {
             ExCommand::OpenSettings => {
                 self.pending_ui_request = UiPanelRequest::OpenSettings;
             }
-            ExCommand::OpenAgents => {
-                self.pending_ui_request = UiPanelRequest::OpenAgents;
-            }
-            ExCommand::AgentStop => {
-                self.pending_ui_request = UiPanelRequest::AgentStop;
-                self.set_info("หยุดการทำงานของทีม AI ทั้งหมดแล้ว (Stop All)".to_string());
-            }
             ExCommand::OpenCodeAssist => {
                 self.pending_ui_request = UiPanelRequest::OpenCodeAssist;
-            }
-            ExCommand::OpenSkills => {
-                self.pending_ui_request = UiPanelRequest::OpenSkills;
             }
             ExCommand::Split { vertical, path } => {
                 let dir = if vertical {
@@ -3169,7 +3160,10 @@ impl Editor {
         });
         if let Some(cfg) = reloaded_cfg {
             self.config = cfg;
-            self.set_info(format!("\"{}\" {lines}L written & reloaded", dest.display()));
+            self.set_info(format!(
+                "\"{}\" {lines}L written & reloaded",
+                dest.display()
+            ));
         } else {
             self.set_info(format!("\"{}\" {lines}L written", dest.display()));
         }
@@ -3271,11 +3265,7 @@ impl Editor {
     }
 
     /// Completes an offloaded external file-watcher reload if the target buffer is still clean.
-    pub fn complete_async_reload_if_clean(
-        &mut self,
-        path: &Path,
-        loaded: LoadedRopeFile,
-    ) -> bool {
+    pub fn complete_async_reload_if_clean(&mut self, path: &Path, loaded: LoadedRopeFile) -> bool {
         let Some(buf_idx) = self
             .buffers
             .iter()
@@ -3409,7 +3399,10 @@ impl Editor {
     }
 
     /// Completes an offloaded [`AsyncIoRequest::ReloadConfig`].
-    pub fn complete_async_config_reload(&mut self, result: Result<Option<(PathBuf, Config)>, String>) {
+    pub fn complete_async_config_reload(
+        &mut self,
+        result: Result<Option<(PathBuf, Config)>, String>,
+    ) {
         match result {
             Ok(Some((path, loaded))) => {
                 self.config = loaded;
@@ -4457,14 +4450,10 @@ mod tests {
     }
 
     #[test]
-    fn ex_assist_and_skills_emit_ui_panel_requests() {
+    fn ex_assist_emits_ui_panel_request() {
         let mut ed = Editor::with_text("let x = 1;\n");
         ed.handle_keys(":Assist<CR>").expect("run :Assist");
         assert_eq!(ed.take_ui_request(), UiPanelRequest::OpenCodeAssist);
-        assert_eq!(ed.take_ui_request(), UiPanelRequest::None);
-
-        ed.handle_keys(":Skills<CR>").expect("run :Skills");
-        assert_eq!(ed.take_ui_request(), UiPanelRequest::OpenSkills);
         assert_eq!(ed.take_ui_request(), UiPanelRequest::None);
     }
 

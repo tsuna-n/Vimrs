@@ -35,8 +35,6 @@ vimrs-config = { path = "crates/config" }
 vimrs-agents = { path = "crates/agents" }
 
 agent-client-protocol = "5.8"
-rmcp = { version = "3.13", default-features = false, features = ["server", "macros", "transport-async-rw", "transport-io"] }
-schemars = "1"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
@@ -52,7 +50,6 @@ tree-sitter-toml-ng = "0.7"
 tree-sitter-json = "0.24"
 regex = "1.12"
 ignore = "0.4"
-similar = "2.7"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.8"

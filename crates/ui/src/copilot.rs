@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 use lru::LruCache;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, Notify};
 use vimrs::config::{SecretRedactor, SecurityPolicy};
@@ -1433,7 +1435,8 @@ fn apply_incremental_edits_to_lsp(
         }
         let start_line_byte = edit.start_byte.checked_sub(edit.start_point.1)?;
         let end_line_byte = edit.old_end_byte.checked_sub(edit.old_end_point.1)?;
-        if !doc.text.is_char_boundary(start_line_byte) || !doc.text.is_char_boundary(end_line_byte) {
+        if !doc.text.is_char_boundary(start_line_byte) || !doc.text.is_char_boundary(end_line_byte)
+        {
             return None;
         }
         let start_utf16 = byte_col_to_utf16(&doc.text, start_line_byte, edit.start_byte)?;

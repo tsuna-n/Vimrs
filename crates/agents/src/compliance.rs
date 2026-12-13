@@ -89,7 +89,7 @@ impl OfficialProvider {
 
     /// Default CLI subcommand/flags needed to start this official binary as an ACP stdio server.
     ///
-    /// Used automatically when an [`AgentSpec`] or [`crate::TeamMember`] leaves `args` empty.
+    /// Used automatically when an [`AgentSpec`] leaves `args` empty.
     #[must_use]
     pub const fn default_acp_args(self) -> &'static [&'static str] {
         match self {
@@ -920,16 +920,8 @@ fn looks_like_secret_token(token: &str) -> bool {
 
     // Known API key / OAuth token / JWT prefixes.
     const SECRET_PREFIXES: [&str; 10] = [
-        "sk-ant-",
-        "sk-proj-",
-        "sk-live-",
-        "sk-or-",
-        "sk_live_",
-        "sk_test_",
-        "gho_",
-        "ghp_",
-        "ya29.",
-        "eyj",
+        "sk-ant-", "sk-proj-", "sk-live-", "sk-or-", "sk_live_", "sk_test_", "gho_", "ghp_",
+        "ya29.", "eyj",
     ];
     if SECRET_PREFIXES
         .iter()

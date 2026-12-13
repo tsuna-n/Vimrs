@@ -434,8 +434,20 @@ impl EnterpriseConfig {
         let model = binding
             .map(|b| b.model.trim())
             .filter(|m| !m.is_empty())
-            .or_else(|| profile.default_model.as_deref().map(str::trim).filter(|m| !m.is_empty()))
-            .or_else(|| profile.deployment.as_deref().map(str::trim).filter(|d| !d.is_empty()))?
+            .or_else(|| {
+                profile
+                    .default_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+            })
+            .or_else(|| {
+                profile
+                    .deployment
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+            })?
             .to_owned();
 
         let chat_url = profile.chat_completions_url(&model);
@@ -506,13 +518,11 @@ pub fn interpolate_env_vars_strict(
                 "empty '${}' environment placeholder".to_owned(),
             ));
         }
-        let val = lookup(var_name)
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| {
-                ConfigError::InvalidEnterpriseConfig(format!(
-                    "required environment variable '{var_name}' is unset or empty"
-                ))
-            })?;
+        let val = lookup(var_name).filter(|v| !v.is_empty()).ok_or_else(|| {
+            ConfigError::InvalidEnterpriseConfig(format!(
+                "required environment variable '{var_name}' is unset or empty"
+            ))
+        })?;
         out.push_str(&val);
         rest = &after[end + 1..];
     }
@@ -628,9 +638,18 @@ model = "Qwen/Qwen2.5-Coder-32B-Instruct"
             "CORP_TRACE_TOKEN" => Some("trace-abc".to_owned()),
             _ => None,
         });
-        assert_eq!(headers.get("api-key").map(String::as_str), Some("az-secret-999"));
-        assert_eq!(headers.get("X-Trace-Token").map(String::as_str), Some("trace-abc"));
-        assert_eq!(headers.get("X-Corp-Tenant").map(String::as_str), Some("eng-platform"));
+        assert_eq!(
+            headers.get("api-key").map(String::as_str),
+            Some("az-secret-999")
+        );
+        assert_eq!(
+            headers.get("X-Trace-Token").map(String::as_str),
+            Some("trace-abc")
+        );
+        assert_eq!(
+            headers.get("X-Corp-Tenant").map(String::as_str),
+            Some("eng-platform")
+        );
 
         // Debug representation must redact sensitive headers.
         let dbg = format!("{:?}", rev.profile);
@@ -702,7 +721,10 @@ model = "Qwen/Qwen2.5-Coder-32B-Instruct"
 
         // Missing `${ENV_VAR}` in custom headers fails strictly.
         let mut hdrs = BTreeMap::new();
-        hdrs.insert("X-Corp-Auth".to_owned(), "Token ${UNSET_CORP_TOKEN}".to_owned());
+        hdrs.insert(
+            "X-Corp-Auth".to_owned(),
+            "Token ${UNSET_CORP_TOKEN}".to_owned(),
+        );
         let with_hdr = EndpointProfile {
             provider: EndpointProviderKind::Vllm,
             base_url: "https://vllm.internal/v1".to_owned(),

@@ -376,11 +376,7 @@ fn process_syntax_job(
             let Ok(mut fresh) = Highlighter::new(job.language) else {
                 return;
             };
-            let _ = fresh.sync_tree_from_buffer(
-                &tmp_buf,
-                Some(&job.cancel),
-                Some(PARSE_TIMEOUT),
-            );
+            let _ = fresh.sync_tree_from_buffer(&tmp_buf, Some(&job.cancel), Some(PARSE_TIMEOUT));
             fresh
         }
     };

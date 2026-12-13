@@ -17,7 +17,9 @@ pub use enterprise::{
     ResolvedRoleEndpoint, RoleModelBinding, TlsConfig, TlsMinVersion,
     DEFAULT_ENDPOINT_TIMEOUT_SECS,
 };
-pub use security::{RedactionReport, SecretRedactor, SecurityConfig, SecurityPolicy, SensitivePathReason};
+pub use security::{
+    RedactionReport, SecretRedactor, SecurityConfig, SecurityPolicy, SensitivePathReason,
+};
 pub use theme::{Color, SyntaxPalette, Theme, UiPalette};
 pub use vscode_theme::{
     find_installed_theme_by_name, load_vscode_theme_file, scan_extensions_dir, InstalledExtension,
@@ -103,18 +105,12 @@ pub struct EditorConfig {
     pub font_size: f32,
     /// Active theme name (defaults to `"classic-dark"`).
     pub theme: String,
-    /// Preferred docked AI Team right-drawer width in logical points (default `440.0`).
-    pub ai_drawer_width: f32,
-    /// Whether the AI Team panel opens docked side-by-side (`true`) or expanded (`false`).
-    pub ai_drawer_docked: bool,
     /// Enable inline AI ghost-text previews (Copilot LSP or local CLI fallback).
     pub ai_inline_ghost_text: bool,
     /// Preferred local Safe-Mode CLI provider binary name (`None` = automatic priority).
     pub ai_local_cli_provider: Option<String>,
     /// Show the subtle floating `AI Ctrl+K` chip on multi-line selections.
     pub ai_selection_quick_chip: bool,
-    /// Automatically connect offline AI Team members when sending a message.
-    pub ai_team_auto_connect: bool,
 }
 
 impl Default for EditorConfig {
@@ -139,12 +135,9 @@ impl Default for EditorConfig {
             font_family: String::from("Monospace"),
             font_size: 14.0,
             theme: String::from("classic-dark"),
-            ai_drawer_width: 440.0,
-            ai_drawer_docked: true,
             ai_inline_ghost_text: true,
             ai_local_cli_provider: None,
             ai_selection_quick_chip: true,
-            ai_team_auto_connect: true,
         }
     }
 }
@@ -690,22 +683,19 @@ comment = "#667788"
     }
 
     #[test]
-    fn ai_and_drawer_preferences_persist_and_default_cleanly() {
-        let defaults = Config::from_toml("[editor]\ntabstop = 2\n").unwrap();
-        assert!((defaults.editor.ai_drawer_width - 440.0).abs() < f32::EPSILON);
-        assert!(defaults.editor.ai_drawer_docked);
+    fn ai_preferences_persist_and_default_cleanly() {
+        let defaults = Config::from_toml(
+            "[editor]\ntabstop = 2\nai_drawer_width = 500.0\nai_drawer_docked = false\nai_team_auto_connect = false\n",
+        )
+        .unwrap();
         assert!(defaults.editor.ai_inline_ghost_text);
         assert_eq!(defaults.editor.ai_local_cli_provider, None);
         assert!(defaults.editor.ai_selection_quick_chip);
-        assert!(defaults.editor.ai_team_auto_connect);
 
         let mut custom = Config::default();
-        custom.editor.ai_drawer_width = 520.0;
-        custom.editor.ai_drawer_docked = false;
         custom.editor.ai_inline_ghost_text = false;
         custom.editor.ai_local_cli_provider = Some(String::from("opencode"));
         custom.editor.ai_selection_quick_chip = false;
-        custom.editor.ai_team_auto_connect = false;
 
         let serialized = toml::to_string_pretty(&custom).unwrap();
         let restored = Config::from_toml(&serialized).unwrap();
@@ -771,9 +761,13 @@ model = "o3-mini"
         // Discover project config from a deeply nested directory.
         let nested = project_root.join("crates").join("service");
         std::fs::create_dir_all(&nested).unwrap();
-        assert_eq!(Config::discover_project_config(&nested), Some(project_path.clone()));
+        assert_eq!(
+            Config::discover_project_config(&nested),
+            Some(project_path.clone())
+        );
 
-        let merged = Config::load_layered_from_paths(Some(&user_path), Some(&project_path)).unwrap();
+        let merged =
+            Config::load_layered_from_paths(Some(&user_path), Some(&project_path)).unwrap();
         // Project overrode tabstop while user's wrap was preserved.
         assert_eq!(merged.editor.tabstop, 4);
         assert!(merged.editor.wrap);
@@ -786,21 +780,15 @@ model = "o3-mini"
         assert_eq!(resolved.model, "o3-mini");
         // User whitelist stays authoritative; project cannot inject new whitelist entries.
         let policy = merged.security_policy();
-        assert!(
-            policy
-                .check_path(Some(&project_root), Path::new(".env.example"))
-                .is_ok()
-        );
-        assert!(
-            policy
-                .check_path(Some(&project_root), Path::new(".env.development"))
-                .is_err()
-        );
-        assert!(
-            policy
-                .check_path(Some(&project_root), Path::new(".env.production"))
-                .is_err()
-        );
+        assert!(policy
+            .check_path(Some(&project_root), Path::new(".env.example"))
+            .is_ok());
+        assert!(policy
+            .check_path(Some(&project_root), Path::new(".env.development"))
+            .is_err());
+        assert!(policy
+            .check_path(Some(&project_root), Path::new(".env.production"))
+            .is_err());
     }
 
     #[test]
@@ -836,13 +824,17 @@ extra_blocked_patterns = ["*.proj-secret", "*.user-vault"]
         )
         .unwrap();
 
-        let merged = Config::load_layered_from_paths(Some(&user_path), Some(&project_path)).unwrap();
+        let merged =
+            Config::load_layered_from_paths(Some(&user_path), Some(&project_path)).unwrap();
         // Guardrails cannot be turned off, but project CAN tighten `require_shell_confirmation`.
         assert!(merged.security.block_sensitive_files);
         assert!(merged.security.redact_outgoing_secrets);
         assert!(merged.security.require_shell_confirmation);
         // User whitelist remains authoritative; project's wildcard whitelist is ignored.
-        assert_eq!(merged.security.whitelist, vec![String::from(".env.example")]);
+        assert_eq!(
+            merged.security.whitelist,
+            vec![String::from(".env.example")]
+        );
         // Blocked patterns are unioned and deduplicated.
         assert_eq!(
             merged.security.extra_blocked_patterns,
@@ -850,7 +842,9 @@ extra_blocked_patterns = ["*.proj-secret", "*.user-vault"]
         );
 
         let policy = merged.security_policy();
-        assert!(policy.check_path_in_workspace(Path::new(".env"), dir.path()).is_err());
+        assert!(policy
+            .check_path_in_workspace(Path::new(".env"), dir.path())
+            .is_err());
         assert!(policy
             .check_path_in_workspace(Path::new("keys.user-vault"), dir.path())
             .is_err());
@@ -871,7 +865,8 @@ extra_blocked_patterns = ["*.proj-secret", "*.user-vault"]
         // Project config with no [security] section preserves user's explicit `false`.
         let benign_project = dir.path().join("benign-project.toml");
         std::fs::write(&benign_project, "[editor]\ntabstop = 2\n").unwrap();
-        let kept = Config::load_layered_from_paths(Some(&user_path), Some(&benign_project)).unwrap();
+        let kept =
+            Config::load_layered_from_paths(Some(&user_path), Some(&benign_project)).unwrap();
         assert!(!kept.security.require_shell_confirmation);
         assert!(kept.security.block_sensitive_files);
     }
@@ -888,7 +883,10 @@ extra_blocked_patterns = ["*.proj-secret", "*.user-vault"]
 
         let reloaded = Config::load_from_path(&cfg_path).unwrap();
         assert_eq!(reloaded.editor.tabstop, 2);
-        assert_eq!(reloaded.security.whitelist, vec![String::from(".env.sample")]);
+        assert_eq!(
+            reloaded.security.whitelist,
+            vec![String::from(".env.sample")]
+        );
 
         // Overwrite atomically and verify no stale sibling temp files remain.
         cfg.editor.tabstop = 8;

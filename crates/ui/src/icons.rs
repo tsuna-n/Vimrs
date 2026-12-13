@@ -353,36 +353,6 @@ pub fn paint_play_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
-/// Paints an AI Team multi-agent node/people vector icon inside `rect`.
-pub fn paint_ai_team_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    let stroke = Stroke::new(ICON_STROKE, color);
-    // Primary front person silhouette (head + shoulders arc).
-    let front_head = Pos2::new(c.x - 1.8, c.y - 2.6);
-    painter.circle_stroke(front_head, 2.3, stroke);
-    let front_arc = [
-        Pos2::new(c.x - 5.8, c.y + 4.8),
-        Pos2::new(c.x - 4.6, c.y + 2.2),
-        Pos2::new(c.x - 1.8, c.y + 1.5),
-        Pos2::new(c.x + 1.0, c.y + 2.2),
-        Pos2::new(c.x + 2.2, c.y + 4.8),
-    ];
-    for pair in front_arc.windows(2) {
-        painter.line_segment([pair[0], pair[1]], stroke);
-    }
-    // Secondary teammate silhouette offset to the right.
-    let back_head = Pos2::new(c.x + 3.4, c.y - 2.0);
-    painter.circle_stroke(back_head, 1.8, Stroke::new(1.15_f32, color));
-    let back_arc = [
-        Pos2::new(c.x + 2.6, c.y + 1.4),
-        Pos2::new(c.x + 4.8, c.y + 2.1),
-        Pos2::new(c.x + 5.9, c.y + 4.5),
-    ];
-    for pair in back_arc.windows(2) {
-        painter.line_segment([pair[0], pair[1]], Stroke::new(1.15_f32, color));
-    }
-}
-
 /// Paints a crisp 4-point AI sparkle star icon inside `rect` for Code Assist & Copilot.
 pub fn paint_sparkle_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     let c = rect.center() + Vec2::new(-0.8, 0.4);
@@ -624,7 +594,6 @@ mod tests {
             let painter = ctx.layer_painter(egui::LayerId::background());
             let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(26.0));
             let color = Color32::WHITE;
-            paint_ai_team_icon(&painter, rect, color);
             paint_sparkle_icon(&painter, rect, color);
             paint_skill_icon(&painter, rect, color);
             paint_stop_icon(&painter, rect, color);

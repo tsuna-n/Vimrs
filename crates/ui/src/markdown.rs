@@ -1,6 +1,6 @@
 //! Zero-dependency Markdown, fenced code block, and unified diff renderer for `egui::Ui`.
 //!
-//! Used by both the AI Team chat timeline and the AI Code Assist preview palette so
+//! Used by the AI Code Assist preview palette so
 //! responses render with clean typography, copyable/insertable code blocks, and
 //! color-coded diffs without adding external crate dependencies.
 

@@ -79,9 +79,8 @@ pub fn truncate_with_head_tail_summary(input: &str, max_bytes: usize) -> Cow<'_,
     );
 
     if head_end + marker.len() + input.len().saturating_sub(tail_start) <= max_bytes {
-        let mut out = String::with_capacity(
-            head_end + marker.len() + input.len().saturating_sub(tail_start),
-        );
+        let mut out =
+            String::with_capacity(head_end + marker.len() + input.len().saturating_sub(tail_start));
         out.push_str(&input[..head_end]);
         out.push_str(&marker);
         out.push_str(&input[tail_start..]);
@@ -102,7 +101,10 @@ pub fn truncate_with_head_tail_summary(input: &str, max_bytes: usize) -> Cow<'_,
         out.push_str(&marker);
     }
     let avail = max_bytes.saturating_sub(out.len());
-    let clamped_start = ceil_utf8(input, input.len().saturating_sub(avail).max(final_tail_start));
+    let clamped_start = ceil_utf8(
+        input,
+        input.len().saturating_sub(avail).max(final_tail_start),
+    );
     out.push_str(&input[clamped_start..]);
     Cow::Owned(out)
 }
@@ -237,7 +239,8 @@ impl ToolOutputRing {
         }
 
         while self.entries.len() >= self.max_entries
-            || (!self.entries.is_empty() && self.total_bytes.saturating_add(weight) > self.max_bytes)
+            || (!self.entries.is_empty()
+                && self.total_bytes.saturating_add(weight) > self.max_bytes)
         {
             if let Some(evicted) = self.entries.pop_front() {
                 let ev_w = evicted.id.len()
@@ -381,13 +384,7 @@ mod tests {
         let mut ring = ToolOutputRing::new(4, 16 * 1024);
         let payload = "x\n".repeat(12_000);
         for i in 0..8 {
-            ring.push_truncated(
-                format!("call-{i}"),
-                "codex",
-                "grep",
-                "Completed",
-                &payload,
-            );
+            ring.push_truncated(format!("call-{i}"), "codex", "grep", "Completed", &payload);
         }
         assert!(ring.entries().len() <= 4);
         assert!(ring.total_bytes() <= 16 * 1024);

@@ -3,30 +3,22 @@ name = "vimrs-agents"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "ACP multi-agent runtime and mandatory Compliance Guard for Vimrs (zero egui deps)"
+description = "ACP Code Assist runtime and mandatory Compliance Guard for Vimrs (zero egui deps)"
 
 [dependencies]
 agent-client-protocol = { workspace = true, features = ["stdio"] }
 futures.workspace = true
-ignore.workspace = true
 lru.workspace = true
-regex.workspace = true
-reqwest.workspace = true
-rmcp.workspace = true
-schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-similar.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 toml.workspace = true
 tracing.workspace = true
 vimrs-config.workspace = true
-vimrs-syntax.workspace = true
 
 [dev-dependencies]
-rmcp = { version = "3.13", default-features = false, features = ["client", "transport-async-rw"] }
 tempfile.workspace = true
 
 [lints]

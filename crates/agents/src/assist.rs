@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 use vimrs_config::{SecretRedactor, SecurityPolicy};
 
 use crate::acp::{
@@ -32,8 +32,81 @@ use crate::acp::{
 use crate::compliance::{ComplianceGuard, OfficialProvider, OsBinaryVerifier};
 use crate::config::{AgentSpec, DEFAULT_AGENT_COLOR};
 use crate::error::AgentsError;
-use crate::router::StopController;
 use crate::skills::{render_skill_injection, Skill};
+
+/// Cooperative cancellation controller backed by `tokio::sync::watch` (0% idle CPU).
+///
+/// Clone this handle freely to trigger [`Self::stop_all`] from the UI while a Code Assist
+/// request is in flight.
+#[derive(Clone, Debug)]
+pub struct StopController {
+    tx: Arc<watch::Sender<bool>>,
+}
+
+impl StopController {
+    /// Creates a new non-stopped [`StopController`].
+    #[must_use]
+    pub fn new() -> Self {
+        let (tx, _rx) = watch::channel(false);
+        Self { tx: Arc::new(tx) }
+    }
+
+    /// Immediately triggers cancellation across every active task watching this controller.
+    pub fn stop_all(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    /// Resets the stop flag to `false` before starting a fresh user-initiated run.
+    pub fn reset(&self) {
+        let _ = self.tx.send(false);
+    }
+
+    /// Returns `true` if cancellation is currently active.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    /// Subscribes a lightweight [`StopSignal`] for `tokio::select!` racing.
+    #[must_use]
+    pub fn signal(&self) -> StopSignal {
+        StopSignal {
+            rx: self.tx.subscribe(),
+        }
+    }
+}
+
+impl Default for StopController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Async cancellation signal derived from [`StopController`].
+#[derive(Clone, Debug)]
+pub struct StopSignal {
+    rx: watch::Receiver<bool>,
+}
+
+impl StopSignal {
+    /// Returns `true` if cancellation has already been triggered.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    /// Resolves immediately if stopped, otherwise parks with 0% CPU until [`StopController::stop_all`].
+    pub async fn cancelled(&mut self) {
+        if *self.rx.borrow() {
+            return;
+        }
+        while self.rx.changed().await.is_ok() {
+            if *self.rx.borrow() {
+                return;
+            }
+        }
+    }
+}
 
 /// Maximum prefix/suffix characters included in a Code Action prompt window.
 const MAX_ACTION_CONTEXT_CHARS: usize = 6_000;
@@ -177,8 +250,7 @@ impl CodeActionKind {
     }
 }
 
-/// Snapshot of the active editor buffer, cursor, and optional selection passed to Code Assist
-/// or attached to an AI Team message via [`crate::PromptExtras`].
+/// Snapshot of the active editor buffer, cursor, and optional selection passed to Code Assist.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CodeContext {
     /// File path of the active buffer, if saved/named.
@@ -229,8 +301,7 @@ impl CodeContext {
         Ok(out)
     }
 
-    /// Formats a compact Markdown context section suitable for injecting into team chat or
-    /// code-assist prompts.
+    /// Formats a compact Markdown context section suitable for injecting into code-assist prompts.
     #[must_use]
     pub fn render_summary_block(&self) -> String {
         let file_label = self

@@ -203,10 +203,7 @@ pub fn read_file_line_range(
 /// # Errors
 ///
 /// Returns [`ExError::FileTooLarge`], [`ExError::BinaryFile`], or [`ExError::Io`].
-pub fn read_file_streaming(
-    path: &Path,
-    max_file_bytes: u64,
-) -> Result<LoadedRopeFile, ExError> {
+pub fn read_file_streaming(path: &Path, max_file_bytes: u64) -> Result<LoadedRopeFile, ExError> {
     let meta = fs::metadata(path)?;
     if meta.len() > max_file_bytes {
         return Err(ExError::FileTooLarge {
@@ -1302,7 +1299,10 @@ mod tests {
         write_file_atomic(&link, &buf).unwrap();
 
         // Symlink itself must remain a symlink, while the real target receives the atomic update.
-        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert_eq!(fs::read_to_string(&target).unwrap(), "#!/bin/sh\necho v2\n");
         let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755);

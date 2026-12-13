@@ -23,18 +23,18 @@ use tokio::task::JoinHandle;
 use vimrs::config::{SecurityPolicy, Theme};
 use vimrs::Editor;
 use vimrs_agents::{
-    preferred_assist_provider, probe_installed_providers_verified, render_skill_injection,
-    truncate_with_head_tail_summary, AssistEvent, AssistRequest, AssistResponse, CodeActionKind,
-    CodeAssistEngine, CodeContext, ComplianceGuard, DetectedProvider, DiffLine,
-    InlineCompletionRequest, InlineCompletionResult, OfficialProvider, PolicyTable,
-    ProviderReadiness, Skill, SkillDiscoveryReport, SkillRegistry, MAX_ACTIVE_TURN_BYTES,
+    preferred_assist_provider, probe_installed_providers_verified, truncate_with_head_tail_summary,
+    AssistEvent, AssistRequest, AssistResponse, CodeActionKind, CodeAssistEngine, CodeContext,
+    ComplianceGuard, DetectedProvider, DiffLine, InlineCompletionRequest, InlineCompletionResult,
+    OfficialProvider, PolicyTable, ProviderReadiness, Skill, SkillDiscoveryReport, SkillRegistry,
+    MAX_ACTIVE_TURN_BYTES,
 };
 use vimrs_core::{Buffer, Position, Range};
 
 use crate::grid::snap_rect_to_pixels;
 use crate::icons::{
-    paint_ai_team_icon, paint_check_icon, paint_close_icon, paint_copy_icon, paint_insert_icon,
-    paint_refresh_icon, paint_send_icon, paint_skill_icon, paint_sparkle_icon, paint_stop_icon,
+    paint_check_icon, paint_close_icon, paint_copy_icon, paint_insert_icon, paint_refresh_icon,
+    paint_send_icon, paint_skill_icon, paint_sparkle_icon, paint_stop_icon,
 };
 use crate::markdown::{render_diff_block, render_markdown, DiffViewLine, MarkdownAction};
 use crate::ui_theme::{
@@ -167,8 +167,6 @@ pub enum CodeAssistAction {
     },
     /// Copy text (code block or Markdown explanation) to the system clipboard.
     Copy(String),
-    /// Escalate the active code context and prompt/response summary into the AI Team panel.
-    SendToAiTeam(CodeContext, String),
 }
 
 /// Internal lifecycle state of the floating Code Assist palette.
@@ -283,7 +281,7 @@ impl CodeAssistController {
     }
 
     /// Creates a new [`CodeAssistController`] sharing an existing [`ComplianceGuard`] (so
-    /// `RateGuard` budgets and pause state are enforced globally across AI Team & Code Assist).
+    /// `RateGuard` budgets and pause state are enforced globally across Code Assist).
     #[must_use]
     pub fn with_compliance(
         workspace_root: Option<PathBuf>,
@@ -350,8 +348,7 @@ impl CodeAssistController {
         self.security_policy = policy;
     }
 
-    /// Replaces the [`ComplianceGuard`] used by Code Assist (for sharing global `RateGuard`
-    /// budgets with `AiTeamController`) and schedules background provider probing.
+    /// Replaces the [`ComplianceGuard`] used by Code Assist and schedules background provider probing.
     pub fn set_compliance(&mut self, compliance: Arc<ComplianceGuard>) {
         self.compliance = Some(compliance);
         self.spawn_provider_probe(None);
@@ -551,7 +548,8 @@ impl CodeAssistController {
                 DiscoveryUpdate::Providers(detected) => {
                     self.detected_providers = detected;
                     if self.selected_provider.is_none() {
-                        self.selected_provider = preferred_assist_provider(&self.detected_providers);
+                        self.selected_provider =
+                            preferred_assist_provider(&self.detected_providers);
                     }
                     changed = true;
                 }
@@ -684,8 +682,8 @@ impl CodeAssistController {
     /// Polls background streaming events and renders the Spotlight-style floating palette
     /// inside `editor_rect` when open.
     ///
-    /// Returns `Some(CodeAssistAction)` when the user accepts an edit, inserts code, copies
-    /// output, or escalates the context to AI Team.
+    /// Returns `Some(CodeAssistAction)` when the user accepts an edit, inserts code, or copies
+    /// output.
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -1310,27 +1308,6 @@ impl CodeAssistController {
 
                                     if paint_action_button(
                                         ui,
-                                        "Continue in AI Team",
-                                        None,
-                                        false,
-                                        &palette,
-                                        paint_ai_team_icon,
-                                    )
-                                    .clicked()
-                                    {
-                                        let handoff = build_ai_team_handoff_prompt(
-                                            response,
-                                            &self.attached_skills,
-                                        );
-                                        emitted = Some(CodeAssistAction::SendToAiTeam(
-                                            self.context.clone(),
-                                            handoff,
-                                        ));
-                                        should_close = true;
-                                    }
-
-                                    if paint_action_button(
-                                        ui,
                                         "Retry",
                                         None,
                                         false,
@@ -1388,30 +1365,9 @@ impl CodeAssistController {
                                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                                     if paint_action_button(
                                         ui,
-                                        "Continue in AI Team",
-                                        None,
-                                        true,
-                                        &palette,
-                                        paint_ai_team_icon,
-                                    )
-                                    .clicked()
-                                    {
-                                        let handoff = build_ai_team_handoff_prompt(
-                                            response,
-                                            &self.attached_skills,
-                                        );
-                                        emitted = Some(CodeAssistAction::SendToAiTeam(
-                                            self.context.clone(),
-                                            handoff,
-                                        ));
-                                        should_close = true;
-                                    }
-
-                                    if paint_action_button(
-                                        ui,
                                         "Copy",
                                         None,
-                                        false,
+                                        true,
                                         &palette,
                                         paint_copy_icon,
                                     )
@@ -1420,27 +1376,6 @@ impl CodeAssistController {
                                         emitted = Some(CodeAssistAction::Copy(
                                             response.raw_markdown.clone(),
                                         ));
-                                    }
-
-                                    if paint_action_button(
-                                        ui,
-                                        "Continue in AI Team",
-                                        None,
-                                        false,
-                                        &palette,
-                                        paint_ai_team_icon,
-                                    )
-                                    .clicked()
-                                    {
-                                        let handoff = build_ai_team_handoff_prompt(
-                                            response,
-                                            &self.attached_skills,
-                                        );
-                                        emitted = Some(CodeAssistAction::SendToAiTeam(
-                                            self.context.clone(),
-                                            handoff,
-                                        ));
-                                        should_close = true;
                                     }
 
                                     if paint_action_button(
@@ -1939,16 +1874,10 @@ pub fn capture_editor_context(editor: &Editor) -> (CodeContext, Option<Range>) {
                 buf.rope().byte_slice(start_byte..end_byte).to_string()
             } else {
                 let half = (MAX_SELECTED_CONTEXT_BYTES / 2).saturating_sub(64);
-                let head_end = clamp_rope_end_char_boundary(
-                    buf,
-                    start_byte,
-                    start_byte.saturating_add(half),
-                );
-                let tail_start = clamp_rope_start_char_boundary(
-                    buf,
-                    end_byte.saturating_sub(half),
-                )
-                .max(head_end);
+                let head_end =
+                    clamp_rope_end_char_boundary(buf, start_byte, start_byte.saturating_add(half));
+                let tail_start = clamp_rope_start_char_boundary(buf, end_byte.saturating_sub(half))
+                    .max(head_end);
                 let head = buf.rope().byte_slice(start_byte..head_end).to_string();
                 let tail = buf.rope().byte_slice(tail_start..end_byte).to_string();
                 let omitted = tail_start.saturating_sub(head_end);
@@ -2255,19 +2184,6 @@ fn build_accept_action(
             text: code,
         })
     }
-}
-
-fn build_ai_team_handoff_prompt(response: &AssistResponse, skills: &[Skill]) -> String {
-    let mut parts = vec![format!(
-        "Follow up on AI Code Assist ({}):\n\n{}",
-        response.action.label(),
-        response.raw_markdown.trim()
-    )];
-    if !skills.is_empty() {
-        let refs: Vec<&Skill> = skills.iter().collect();
-        parts.push(render_skill_injection(&refs, ""));
-    }
-    parts.join("\n\n")
 }
 
 fn paint_clickable_pill(

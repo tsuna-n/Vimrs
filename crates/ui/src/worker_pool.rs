@@ -1,5 +1,5 @@
 //! Shared bounded Tokio worker pool for `ui`, enforcing strict UI/worker separation across
-//! filesystem I/O, HTTP requests, syntax/regex computation, LSP communication, and AI teams.
+//! filesystem I/O, HTTP requests, syntax/regex computation, LSP communication, and AI Code Assist.
 //!
 //! All supervised tasks isolate panics (`catch_unwind` + `JoinHandle` panic capture) so a crash
 //! inside a background AI, LSP, syntax, or I/O worker never terminates Vimrs and instead surfaces
@@ -29,7 +29,7 @@ pub const MAX_BACKGROUND_FAILURES: usize = 32;
 /// Isolated panic or fatal error captured from a background worker task.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackgroundTaskFailure {
-    /// Human-readable subsystem label (e.g. `"copilot-lsp"`, `"ai-team"`, `"tree-sitter-parse"`).
+    /// Human-readable subsystem label (e.g. `"copilot-lsp"`, `"code-assist"`, `"tree-sitter-parse"`).
     pub task_name: &'static str,
     /// Redacted panic payload or failure description.
     pub message: String,
@@ -188,7 +188,11 @@ impl WorkerDispatcher {
     }
 
     /// Runs a panic-isolated blocking I/O closure bounded by `io_permits`.
-    pub fn spawn_blocking_io_supervised<F>(&self, task_name: &'static str, task: F) -> JoinHandle<()>
+    pub fn spawn_blocking_io_supervised<F>(
+        &self,
+        task_name: &'static str,
+        task: F,
+    ) -> JoinHandle<()>
     where
         F: FnOnce() + Send + 'static,
     {
@@ -198,7 +202,8 @@ impl WorkerDispatcher {
             let Ok(_permit) = sem.acquire_owned().await else {
                 return;
             };
-            let blocking = tokio::task::spawn_blocking(move || catch_unwind(AssertUnwindSafe(task)));
+            let blocking =
+                tokio::task::spawn_blocking(move || catch_unwind(AssertUnwindSafe(task)));
             let mut blocking_guard = AbortOnDrop::new(blocking.abort_handle());
             let res = blocking.await;
             blocking_guard.disarm();
@@ -239,7 +244,8 @@ impl WorkerDispatcher {
             let Ok(_permit) = sem.acquire_owned().await else {
                 return;
             };
-            let blocking = tokio::task::spawn_blocking(move || catch_unwind(AssertUnwindSafe(task)));
+            let blocking =
+                tokio::task::spawn_blocking(move || catch_unwind(AssertUnwindSafe(task)));
             let mut blocking_guard = AbortOnDrop::new(blocking.abort_handle());
             let res = blocking.await;
             blocking_guard.disarm();
@@ -425,11 +431,16 @@ impl UiWorkerPool {
     }
 
     /// Runs a panic-isolated blocking I/O task gated by `io_permits`.
-    pub fn spawn_blocking_io_supervised<F>(&self, task_name: &'static str, task: F) -> JoinHandle<()>
+    pub fn spawn_blocking_io_supervised<F>(
+        &self,
+        task_name: &'static str,
+        task: F,
+    ) -> JoinHandle<()>
     where
         F: FnOnce() + Send + 'static,
     {
-        self.dispatcher.spawn_blocking_io_supervised(task_name, task)
+        self.dispatcher
+            .spawn_blocking_io_supervised(task_name, task)
     }
 
     /// Runs a heavy CPU task (syntax parse or regex search) cleanly inside `spawn_blocking`,
