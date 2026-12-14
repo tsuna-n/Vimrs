@@ -291,9 +291,13 @@ mod tests {
 
     #[test]
     fn treesitter_diagnostics_detects_rust_json_and_toml_syntax_errors() {
-        assert!(check_syntax_diagnostics("pub fn ok(x: i32) -> i32 { x + 1 }\n", LanguageId::Rust).is_empty());
+        assert!(
+            check_syntax_diagnostics("pub fn ok(x: i32) -> i32 { x + 1 }\n", LanguageId::Rust)
+                .is_empty()
+        );
 
-        let rust_err = check_syntax_diagnostics("pub fn broken(x: i32 -> i32 { x + }\n", LanguageId::Rust);
+        let rust_err =
+            check_syntax_diagnostics("pub fn broken(x: i32 -> i32 { x + }\n", LanguageId::Rust);
         assert!(!rust_err.is_empty(), "expected Rust syntax error");
         assert_eq!(rust_err[0].line, 1);
 
@@ -308,8 +312,15 @@ mod tests {
 
     #[test]
     fn fallback_diagnostics_detects_unbalanced_delimiters_in_non_ts_languages() {
-        assert!(check_syntax_diagnostics("function ok(a) { return a; }\n", LanguageId::JavaScript).is_empty());
-        let js_err = check_syntax_diagnostics("function bad(a { return a; }\n", LanguageId::JavaScript);
-        assert!(!js_err.is_empty(), "expected unbalanced delimiter diagnostic");
+        assert!(
+            check_syntax_diagnostics("function ok(a) { return a; }\n", LanguageId::JavaScript)
+                .is_empty()
+        );
+        let js_err =
+            check_syntax_diagnostics("function bad(a { return a; }\n", LanguageId::JavaScript);
+        assert!(
+            !js_err.is_empty(),
+            "expected unbalanced delimiter diagnostic"
+        );
     }
 }

@@ -44,7 +44,13 @@ pub fn highlight_lexical_lines(
         };
         scratch_chars.clear();
         scratch_chars.extend(line.chars());
-        scan_line(&scratch_chars, line_idx, lang, &mut in_block_comment, &mut spans);
+        scan_line(
+            &scratch_chars,
+            line_idx,
+            lang,
+            &mut in_block_comment,
+            &mut spans,
+        );
     }
 
     spans

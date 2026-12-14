@@ -177,8 +177,9 @@ impl TsParserSession {
         let mut callback = |byte_offset: usize, _point: Point| -> &[u8] {
             bytes.get(byte_offset..).unwrap_or(&[])
         };
-        let mut progress =
-            |_state: &tree_sitter::ParseState| -> bool { started.elapsed() >= REPO_MAP_PARSE_TIMEOUT };
+        let mut progress = |_state: &tree_sitter::ParseState| -> bool {
+            started.elapsed() >= REPO_MAP_PARSE_TIMEOUT
+        };
         let opts = ParseOptions::new().progress_callback(&mut progress);
         let tree = parser.parse_with_options(&mut callback, None, Some(opts));
         if tree.is_none() {
@@ -575,10 +576,7 @@ impl RepoMap {
         }
         if rel_path.contains('\\') || rel_path.starts_with("./") || rel_path.contains("/.") {
             let normalized = normalize_rel_str(rel_path);
-            return self
-                .entries
-                .peek(&normalized)
-                .map(|entry| &entry.summary);
+            return self.entries.peek(&normalized).map(|entry| &entry.summary);
         }
         None
     }
@@ -630,8 +628,11 @@ impl RepoMap {
     /// extracted symbols, strictly bounded to `<= max_bytes` on a UTF-8 character boundary.
     #[must_use]
     pub fn render_compact(&self, max_bytes: usize) -> String {
-        let mut summaries: Vec<&RepoFileSummary> =
-            self.entries.iter().map(|(_, entry)| &entry.summary).collect();
+        let mut summaries: Vec<&RepoFileSummary> = self
+            .entries
+            .iter()
+            .map(|(_, entry)| &entry.summary)
+            .collect();
         summaries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         render_entries(summaries.into_iter(), max_bytes)
     }
@@ -1802,11 +1803,7 @@ fn advance_python_triple_quote(line: &str, active: &mut Option<&'static str>) {
                 i = i.saturating_add(2);
                 continue;
             }
-            if bytes[i] == db
-                && i + 2 < len
-                && bytes[i + 1] == db
-                && bytes[i + 2] == db
-            {
+            if bytes[i] == db && i + 2 < len && bytes[i + 1] == db && bytes[i + 2] == db {
                 *active = None;
                 i += 3;
                 continue;
@@ -1831,11 +1828,7 @@ fn advance_python_triple_quote(line: &str, active: &mut Option<&'static str>) {
         if b == b'#' {
             break;
         }
-        if (b == b'"' || b == b'\'')
-            && i + 2 < len
-            && bytes[i + 1] == b
-            && bytes[i + 2] == b
-        {
+        if (b == b'"' || b == b'\'') && i + 2 < len && bytes[i + 1] == b && bytes[i + 2] == b {
             *active = Some(if b == b'"' { "\"\"\"" } else { "'''" });
             i += 3;
             continue;
@@ -2012,7 +2005,11 @@ fn collect_reexport_statement(
         }
     }
 
-    let trimmed = joined.trim_end().trim_end_matches(';').trim_end().to_owned();
+    let trimmed = joined
+        .trim_end()
+        .trim_end_matches(';')
+        .trim_end()
+        .to_owned();
     (trimmed, consumed)
 }
 
@@ -2548,9 +2545,11 @@ fn private_free_fn() {
             .iter()
             .any(|s| s.kind == SymbolKind::Trait && s.signature == "pub trait Runner: Send"));
         assert!(summary.symbols.iter().any(|s| s.kind == SymbolKind::Method
-            && s.signature.contains("fn run_step(&mut self, input: [u8; 4]) -> usize")));
+            && s.signature
+                .contains("fn run_step(&mut self, input: [u8; 4]) -> usize")));
         assert!(summary.symbols.iter().any(|s| s.kind == SymbolKind::Method
-            && s.signature.contains("impl Engine<T>: pub fn new(value: T) -> Self")));
+            && s.signature
+                .contains("impl Engine<T>: pub fn new(value: T) -> Self")));
         assert!(summary
             .symbols
             .iter()
@@ -2592,12 +2591,19 @@ fn private_free_fn() {
             .iter()
             .map(|s| s.signature.as_str())
             .collect();
-        assert_eq!(toml_sigs, vec!["[package]", "[dependencies.foo]", "[[bench]]"]);
+        assert_eq!(
+            toml_sigs,
+            vec!["[package]", "[dependencies.foo]", "[[bench]]"]
+        );
 
         let md_src = "# Overview\n\nSome text.\n\n```sh\n# not a heading\n```\n\n## Architecture\n";
         assert!(map.update_file_from_text(root, &root.join("README.md"), md_src));
         let md_sum = map.get("README.md").expect("md summary");
-        let md_sigs: Vec<&str> = md_sum.symbols.iter().map(|s| s.signature.as_str()).collect();
+        let md_sigs: Vec<&str> = md_sum
+            .symbols
+            .iter()
+            .map(|s| s.signature.as_str())
+            .collect();
         assert_eq!(md_sigs, vec!["# Overview", "## Architecture"]);
 
         let ts_src = "export interface Config { debug: boolean }\nexport async function boot(cfg: Config): Promise<void> {\n  console.log(cfg);\n}\n";
@@ -2699,16 +2705,10 @@ fn private_free_fn() {
             "pub const API_KEY: &str = \"sk-super-secret\";\n",
         )
         .expect("write secret.rs");
-        fs::write(
-            root.join("ignored_dir/skip.rs"),
-            "pub fn ignored_fn() {}\n",
-        )
-        .expect("write ignored_dir/skip.rs");
-        fs::write(
-            root.join("src/auto.gen.rs"),
-            "pub fn generated_fn() {}\n",
-        )
-        .expect("write auto.gen.rs");
+        fs::write(root.join("ignored_dir/skip.rs"), "pub fn ignored_fn() {}\n")
+            .expect("write ignored_dir/skip.rs");
+        fs::write(root.join("src/auto.gen.rs"), "pub fn generated_fn() {}\n")
+            .expect("write auto.gen.rs");
         fs::write(
             root.join("target/debug/out.rs"),
             "pub fn target_artifact() {}\n",
@@ -2739,7 +2739,11 @@ fn private_free_fn() {
             blocked
         });
 
-        assert_eq!(excluded_checked.len(), 1, "secret.rs must be checked & excluded");
+        assert_eq!(
+            excluded_checked.len(),
+            1,
+            "secret.rs must be checked & excluded"
+        );
         assert_eq!(stats.tracked_files, 2);
         assert!(map.get("src/a_public.rs").is_some());
         assert!(map.get("src/b_unicode.rs").is_some());
@@ -2891,13 +2895,19 @@ mod private_sub {
 
         // Trait associated types and consts extracted (with const default value stripped).
         assert!(
-            summary.symbols.iter().any(|s| s.kind == SymbolKind::TypeAlias
-                && s.signature == "trait Executor: type Output"),
+            summary
+                .symbols
+                .iter()
+                .any(|s| s.kind == SymbolKind::TypeAlias
+                    && s.signature == "trait Executor: type Output"),
             "expected trait associated type Output, got: {:?}",
             summary.symbols
         );
-        assert!(summary.symbols.iter().any(|s| s.kind == SymbolKind::TypeAlias
-            && s.signature == "trait Executor: type Error: std::fmt::Display"));
+        assert!(summary
+            .symbols
+            .iter()
+            .any(|s| s.kind == SymbolKind::TypeAlias
+                && s.signature == "trait Executor: type Error: std::fmt::Display"));
         assert!(
             summary.symbols.iter().any(|s| s.kind == SymbolKind::Const
                 && s.signature == "trait Executor: const MAX_RETRIES: usize"),
@@ -2908,17 +2918,29 @@ mod private_sub {
             && s.signature == "trait Executor: const DEFAULT_TIMEOUT_MS: u64"));
 
         // Inherent impl: public items extracted, private items excluded.
-        assert!(summary.symbols.iter().any(|s| s.kind == SymbolKind::Const
-            && s.signature == "impl Worker: pub const KIND: &str"));
-        assert!(summary.symbols.iter().any(|s| s.kind == SymbolKind::TypeAlias
-            && s.signature == "impl Worker: pub type Handle = u64"));
-        assert!(summary.symbols.iter().any(|s| s.kind == SymbolKind::Method
-            && s.signature == "impl Worker: pub fn new() -> Self"));
+        assert!(summary
+            .symbols
+            .iter()
+            .any(|s| s.kind == SymbolKind::Const
+                && s.signature == "impl Worker: pub const KIND: &str"));
+        assert!(summary
+            .symbols
+            .iter()
+            .any(|s| s.kind == SymbolKind::TypeAlias
+                && s.signature == "impl Worker: pub type Handle = u64"));
+        assert!(summary
+            .symbols
+            .iter()
+            .any(|s| s.kind == SymbolKind::Method
+                && s.signature == "impl Worker: pub fn new() -> Self"));
 
         // Trait impl: methods, associated types, and associated consts extracted WITHOUT `pub`!
         assert!(
-            summary.symbols.iter().any(|s| s.kind == SymbolKind::TypeAlias
-                && s.signature == "impl Executor for Worker: type Output = Vec<u8>"),
+            summary
+                .symbols
+                .iter()
+                .any(|s| s.kind == SymbolKind::TypeAlias
+                    && s.signature == "impl Executor for Worker: type Output = Vec<u8>"),
             "expected trait impl associated type, got: {:?}",
             summary.symbols
         );
@@ -3027,8 +3049,11 @@ pub const CONST_GENERIC_TY: [u8; { 1 + 2 }] = [0; 3];
                 format!("{{\"key\": {i}}}\n"),
             )
             .expect("write json");
-            fs::write(root.join(format!("a_style_{i}.css")), "body { color: red; }\n")
-                .expect("write css");
+            fs::write(
+                root.join(format!("a_style_{i}.css")),
+                "body { color: red; }\n",
+            )
+            .expect("write css");
             fs::write(root.join(format!("a_page_{i}.html")), "<h1>hi</h1>\n").expect("write html");
             fs::write(root.join(format!("a_cfg_{i}.yaml")), "key: value\n").expect("write yaml");
             fs::write(
@@ -3120,7 +3145,10 @@ pub const CONST_GENERIC_TY: [u8; { 1 + 2 }] = [0; 3];
         // Scan 1: caches 8 code files (prioritized over docs) and stops once cap is reached.
         let s1 = map.scan_workspace(root, |_| false);
         assert_eq!(s1.tracked_files, 8);
-        assert_eq!(s1.parse_count, 8, "must stop parsing once max_files cap is full");
+        assert_eq!(
+            s1.parse_count, 8,
+            "must stop parsing once max_files cap is full"
+        );
         assert_eq!(s1.cache_hits, 0);
         for i in 0..8usize {
             assert!(map.get(&format!("src/mod_{i:02}.rs")).is_some());
@@ -3143,7 +3171,10 @@ pub const CONST_GENERIC_TY: [u8; { 1 + 2 }] = [0; 3];
 
         let s3 = map.scan_workspace(root, |_| false);
         assert_eq!(s3.tracked_files, 8);
-        assert_eq!(s3.parse_count, 10, "only modified + replacement file parsed");
+        assert_eq!(
+            s3.parse_count, 10,
+            "only modified + replacement file parsed"
+        );
         assert_eq!(s3.cache_hits, 14, "6 untouched cached files hit cache");
         assert!(map.get("src/mod_02.rs").is_none());
         assert!(map
@@ -3183,11 +3214,7 @@ pub const CONST_GENERIC_TY: [u8; { 1 + 2 }] = [0; 3];
 
         // Relative, dot-segment, and canonical absolute paths must all resolve to the same key.
         assert!(!map.update_file_from_text(&real_root, Path::new("src/lib.rs"), content));
-        assert!(!map.update_file_from_text(
-            &real_root,
-            Path::new("./src/../src/lib.rs"),
-            content
-        ));
+        assert!(!map.update_file_from_text(&real_root, Path::new("./src/../src/lib.rs"), content));
         assert!(!map.update_file_from_text(&real_root, &canonical_file, content));
         assert!(!map.update_file_from_disk(&real_root, Path::new("./src/./lib.rs")));
         assert!(!map.update_file_from_disk(&real_root, &canonical_file));
@@ -3254,7 +3281,10 @@ pub const CONST_GENERIC_TY: [u8; { 1 + 2 }] = [0; 3];
             "signature exceeded MAX_SIGNATURE_CHARS: {} chars",
             sig.chars().count()
         );
-        assert!(sig.ends_with("..."), "truncated signature must end with ellipsis: {sig}");
+        assert!(
+            sig.ends_with("..."),
+            "truncated signature must end with ellipsis: {sig}"
+        );
         assert!(std::str::from_utf8(sig.as_bytes()).is_ok());
 
         // 3. render_compact byte budget slices cleanly on UTF-8 char boundaries for every byte budget.
@@ -3318,12 +3348,19 @@ export async function boot(cfg: Config): Promise<void> {
             "multiline export {{ ... }} must be preserved: {:?}",
             ts_sum.symbols
         );
-        assert!(ts_sum.symbols.iter().any(|s| s.kind == SymbolKind::Module
-            && s.signature == "export * from './utils'"));
-        assert!(ts_sum.symbols.iter().any(|s| s.kind == SymbolKind::TypeAlias
-            && s.signature == "export type { Config, Mode } from './types'"));
-        assert!(ts_sum.symbols.iter().any(|s| s.kind == SymbolKind::Module
-            && s.signature == "export default MainApp"));
+        assert!(ts_sum
+            .symbols
+            .iter()
+            .any(|s| s.kind == SymbolKind::Module && s.signature == "export * from './utils'"));
+        assert!(ts_sum
+            .symbols
+            .iter()
+            .any(|s| s.kind == SymbolKind::TypeAlias
+                && s.signature == "export type { Config, Mode } from './types'"));
+        assert!(ts_sum
+            .symbols
+            .iter()
+            .any(|s| s.kind == SymbolKind::Module && s.signature == "export default MainApp"));
         assert!(
             !ts_sum
                 .symbols
@@ -3380,8 +3417,7 @@ class PublicService(BaseService):
 "#;
         assert!(map.update_file_from_text(root, &root.join("scripts/service.py"), py_src));
         let py_sum = map.get("scripts/service.py").expect("py summary");
-        let py_rendered =
-            map.render_for_files(&["scripts/service.py"], DEFAULT_REPO_MAP_MAX_BYTES);
+        let py_rendered = map.render_for_files(&["scripts/service.py"], DEFAULT_REPO_MAP_MAX_BYTES);
 
         for forbidden in [
             "fake_in_docstring",
@@ -3413,8 +3449,11 @@ class PublicService(BaseService):
             "inline Python def must stop at header colon: {:?}",
             py_sum.symbols
         );
-        assert!(py_sum.symbols.iter().any(|s| s.kind == SymbolKind::Struct
-            && s.signature == "class PublicService(BaseService):"));
+        assert!(py_sum
+            .symbols
+            .iter()
+            .any(|s| s.kind == SymbolKind::Struct
+                && s.signature == "class PublicService(BaseService):"));
         assert!(py_sum.symbols.iter().any(|s| s.kind == SymbolKind::Method
             && s.signature == "async def handle( self, payload: bytes, ) -> bool:"));
 
@@ -3512,8 +3551,11 @@ func (s *Server) parseHeaders(raw string) {}
         assert_eq!(s1.parse_count, 2);
 
         // Single-file disk modify updates ONLY `one.rs`.
-        fs::write(&one, "pub fn one_v2(flag: bool) -> i32 { if flag { 2 } else { 0 } }\n")
-            .expect("modify one");
+        fs::write(
+            &one,
+            "pub fn one_v2(flag: bool) -> i32 { if flag { 2 } else { 0 } }\n",
+        )
+        .expect("modify one");
         assert!(map.update_file_from_disk(root, &one));
         assert!(!map.update_file_from_disk(root, &one));
         assert_eq!(map.stats().parse_count, 3);

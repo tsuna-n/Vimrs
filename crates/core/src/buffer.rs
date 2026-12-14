@@ -166,7 +166,10 @@ fn advance_point(start: (usize, usize), text: &str) -> (usize, usize) {
     }
 }
 
-fn build_incremental_edits(pre_rope: &Rope, edits_in_apply_order: &[ByteEdit]) -> Vec<IncrementalEdit> {
+fn build_incremental_edits(
+    pre_rope: &Rope,
+    edits_in_apply_order: &[ByteEdit],
+) -> Vec<IncrementalEdit> {
     // `apply_byte_edits` applies `edits_in_apply_order` in reverse order (right-to-left).
     // Applying `Tree::edit` in the exact same reverse order keeps every earlier edit's byte and
     // point coordinates valid without needing post-edit coordinate shifting!
@@ -888,7 +891,11 @@ impl Buffer {
             return;
         }
         let expected_start = self.undo_nodes.len().saturating_sub(chain.len());
-        if chain.iter().enumerate().all(|(i, &idx)| idx == expected_start + i) {
+        if chain
+            .iter()
+            .enumerate()
+            .all(|(i, &idx)| idx == expected_start + i)
+        {
             if let Some(parent) = self.undo_nodes.get_mut(self.current_undo_node) {
                 parent.children.retain(|&c| c != first_child);
                 if parent.active_child == Some(first_child) {
@@ -962,8 +969,7 @@ impl Buffer {
     }
 
     fn prune_undo_tree_if_needed(&mut self) {
-        if self.undo_nodes.len() <= self.max_undo_nodes && self.undo_bytes <= self.max_undo_bytes
-        {
+        if self.undo_nodes.len() <= self.max_undo_nodes && self.undo_bytes <= self.max_undo_bytes {
             return;
         }
 
@@ -979,7 +985,8 @@ impl Buffer {
             // Single oversized step on empty history: if even the single child exceeds max_bytes,
             // evict down to root only when it is strictly larger than max_bytes * 2 so normal
             // single large deletes remain undoable once.
-            if self.undo_bytes > self.max_undo_bytes.saturating_mul(2) && self.undo_nodes.len() > 1 {
+            if self.undo_bytes > self.max_undo_bytes.saturating_mul(2) && self.undo_nodes.len() > 1
+            {
                 self.undo_nodes = vec![UndoNode::root()];
                 self.undo_bytes = 0;
                 self.current_undo_node = 0;

@@ -1,10 +1,39 @@
 # Vimrs
 
-**Vimrs** is a fast, native desktop GUI text editor written in Rust with Neovim-style modal editing, a custom monospace grid renderer built directly on `eframe`/`egui::Painter` (zero `egui::TextEdit`), visible-range tree-sitter syntax highlighting, and full Unicode extended grapheme cluster support (including Thai combining vowels/tone marks and multi-codepoint emoji).
+**Vimrs** is a terminal and native desktop code editor written in Rust with Neovim-style modal editing, a custom monospace grid renderer built directly on `eframe`/`egui::Painter` (zero `egui::TextEdit`), visible-range tree-sitter syntax highlighting, and full Unicode extended grapheme cluster support (including Thai combining vowels/tone marks and multi-codepoint emoji).
 
 The entire editor engine (`vimrs`, `vimrs-core`, `vimrs-modal`, `vimrs-ex`, `vimrs-syntax`, `vimrs-config`) has **zero dependency on `egui` or `eframe`**, allowing deterministic headless integration testing and microsecond-level editing performance even on million-line files.
 
 ---
+
+## Terminal IDE
+
+Run from the project root. No display server or desktop libraries are required for the standalone build.
+
+```bash
+cargo run -p vimrs-tui -- .
+cargo run -p vimrs-tui -- src/lib.rs src/editor.rs
+cargo run -p ui -- --tui .
+cargo install --locked --path crates/tui
+vimrs-tui .
+```
+
+The desktop binary still opens the GUI by default. Pass `--tui` first to use the same terminal interface. A single directory opens a file picker rooted there. With file arguments, the launch directory sets the search and project configuration root.
+
+| Keys | Action |
+| --- | --- |
+| F1 / F2 / F3 | Help, switch buffers, open Ex prompt |
+| Ctrl-P / Ctrl-G | Find paths, search text on disk and jump to a line |
+| Up / Down, Enter, Esc | Select, accept, cancel |
+| Ctrl-N | Request completion after typing a prefix in Insert mode |
+| Ctrl-S / Ctrl-Q | Save or ask for a filename, close window with dirty-buffer protection |
+| F5 / F6 / F7 | Run, check or build, test |
+| F8 | Open the system shell in the project directory. Type `exit` to return |
+| `:sp`, `:vsp`, Ctrl-W w | Split horizontally, split vertically, cycle panes |
+
+Use `i` to insert text, Esc for Normal mode, `/pattern` to search, and `:wq` to save and exit. Bracketed paste inserts literal text. The terminal uses the editor's in-memory clipboard.
+
+Save first. Review the displayed command and press Enter only for trusted projects, or Esc to cancel. Commands run in the foreground with terminal input and output. Use Enter after the result to return. F5 and F6 support Cargo, standalone Rust and C/C++, Python, JavaScript, Bash and Go. F7 uses Cargo tests, Python unittest discovery or Go tests. For npm projects, package scripts start/check/test are used when no file-specific action applies. Runtimes and compilers must be on PATH. Use F8 for other build systems. Desktop extension and AI panels are GUI-only. The terminal does not watch external file changes. Reload clean files with `:e!` before editing after an external change.
 
 ## Architecture Highlights
 

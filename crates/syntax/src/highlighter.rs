@@ -939,13 +939,7 @@ impl Highlighter {
         }
 
         self.inline_tree_cache.clear();
-        match parse_buffer_rope_with_options(
-            &mut self.parser,
-            buffer,
-            None,
-            cancel_flag,
-            timeout,
-        ) {
+        match parse_buffer_rope_with_options(&mut self.parser, buffer, None, cancel_flag, timeout) {
             Ok(new_tree) => {
                 self.tree = Some(new_tree);
                 self.last_version = Some(target_ver);
@@ -962,11 +956,7 @@ impl Highlighter {
     /// Queries highlight [`Span`]s strictly from an already up-to-date syntax tree (or lexical
     /// fallback for non-Tree-sitter / oversized buffers) WITHOUT invoking a Tree-sitter parse.
     #[must_use]
-    pub fn query_visible_cached(
-        &mut self,
-        buffer: &Buffer,
-        visible: Range,
-    ) -> Option<Vec<Span>> {
+    pub fn query_visible_cached(&mut self, buffer: &Buffer, visible: Range) -> Option<Vec<Span>> {
         if self.language == LanguageId::PlainText || buffer.is_empty() {
             return Some(Vec::new());
         }

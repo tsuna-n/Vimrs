@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 vimrs = { path = "../.." }
+vimrs-tui = { path = "../tui" }
 vimrs-core.workspace = true
 vimrs-modal.workspace = true
 vimrs-ex.workspace = true
