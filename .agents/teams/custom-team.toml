@@ -1,0 +1,59 @@
+name = "custom-team"
+description = "ห้องแชททีมแบบควบคุมเอง (เรียกด้วย @ชื่อ)"
+mode = "chat"
+safety = "standard"
+worktree_per_agent = true
+
+[limits]
+max_turns = 10
+max_delegation_depth = 3
+per_agent_timeout_secs = 60
+debate_rounds = 3
+max_messages_in_ram = 500
+
+[[members]]
+name = "codex"
+role = "สถาปนิก"
+role_aliases = []
+provider = "codex"
+auth = "chatgpt"
+command = "codex"
+args = []
+color = "#10B981"
+is_lead = true
+use_worktree = false
+
+[members.env]
+
+[[members]]
+name = "agy"
+role = "นักวิจัย"
+role_aliases = []
+provider = "agy"
+auth = "google"
+command = "agy"
+args = []
+color = "#6366F1"
+is_lead = false
+use_worktree = false
+
+[members.env]
+
+[[members]]
+name = "opencode"
+role = "ผู้ช่วย"
+role_aliases = []
+provider = "opencode"
+auth = "other"
+command = "opencode"
+args = []
+color = "#38BDF8"
+is_lead = false
+use_worktree = false
+
+[members.env]
+
+[[channels]]
+name = "general"
+description = "ห้องสนทนาหลักของทีม"
+members = []
