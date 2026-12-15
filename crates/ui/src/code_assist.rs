@@ -1408,20 +1408,36 @@ impl CodeAssistController {
                         }
                         PaletteState::Error { message } => {
                             ui.separator();
+                            let err_bg = blend_color(
+                                palette.elevated_bg,
+                                palette.danger,
+                                if palette.is_light { 0.08 } else { 0.14 },
+                            );
+                            let err_border = blend_color(
+                                palette.elevated_bg,
+                                palette.danger,
+                                if palette.is_light { 0.35 } else { 0.45 },
+                            );
+                            let err_badge_bg = blend_color(
+                                err_bg,
+                                palette.danger,
+                                if palette.is_light { 0.14 } else { 0.22 },
+                            );
                             egui::Frame::NONE
-                                .fill(with_alpha(
-                                    palette.danger,
-                                    if palette.is_light { 0x16 } else { 0x24 },
-                                ))
-                                .stroke(Stroke::new(1.0_f32, with_alpha(palette.danger, 0x80)))
+                                .fill(err_bg)
+                                .stroke(Stroke::new(1.0_f32, err_border))
                                 .corner_radius(CornerRadius::same(8))
                                 .inner_margin(Margin::symmetric(10, 8))
                                 .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(message)
-                                            .size(12.0)
-                                            .color(palette.danger),
-                                    );
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 4.0;
+                                        pill_badge(ui, "! Error", err_badge_bg, palette.danger);
+                                        ui.label(
+                                            RichText::new(message)
+                                                .size(12.0)
+                                                .color(palette.text_primary),
+                                        );
+                                    });
                                 });
                             ui.horizontal(|ui| {
                                 if self.last_submission.is_some()
@@ -1429,7 +1445,7 @@ impl CodeAssistController {
                                         ui,
                                         "Retry",
                                         None,
-                                        false,
+                                        true,
                                         &palette,
                                         paint_refresh_icon,
                                     )

@@ -231,9 +231,13 @@ fn search_content(
             } else {
                 raw_line
             };
-            if let Some(match_byte) = matcher.find_in_line(line) {
-                let preview =
-                    content::format_line_preview(line, match_byte, limits.max_preview_chars);
+            if let Some((match_byte, match_len)) = matcher.find_in_line(line) {
+                let preview = content::format_line_preview(
+                    line,
+                    match_byte,
+                    match_len,
+                    limits.max_preview_chars,
+                );
                 let label = format!("{rel_label}:{}: {preview}", line_idx + 1);
                 hits.push(Hit {
                     path: path.clone(),

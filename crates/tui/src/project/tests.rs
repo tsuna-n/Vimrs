@@ -294,3 +294,65 @@ fn handles_invalid_roots_and_long_fuzzy_candidates_gracefully() {
     assert!(fuzzy::fuzzy_score("target_file", &long_candidate).is_some());
     assert!(fuzzy::fuzzy_score("zzz_not_present", &long_candidate).is_none());
 }
+
+#[test]
+fn long_thai_and_unicode_preview_never_splits_grapheme_clusters() {
+    let dir = tempfile::tempdir().unwrap();
+    // Each "กั" is 2 chars (base + combining vowel) and each "ที่" is 3 chars (base + vowel + tone).
+    let long_thai = format!("{} คำค้นหาพิเศษ {}\n", "กั".repeat(95), "ที่".repeat(95));
+    write_file(dir.path(), "thai_long.txt", long_thai.as_bytes());
+
+    let cancel = AtomicBool::new(false);
+    let hits = search_with_limits(
+        dir.path(),
+        "คำค้นหาพิเศษ",
+        true,
+        &cancel,
+        SearchLimits {
+            max_preview_chars: 51,
+            ..SearchLimits::default()
+        },
+    );
+    assert_eq!(hits.len(), 1);
+    let preview = hits[0]
+        .label
+        .strip_prefix("thai_long.txt:1: ")
+        .expect("expected path:line prefix");
+    assert!(preview.contains("คำค้นหาพิเศษ"));
+    assert!(preview.chars().count() <= 51);
+    assert!(preview.starts_with('…'));
+    assert!(preview.ends_with('…'));
+
+    // Stripping the ellipses must not expose an orphaned leading Thai combining mark
+    // or a truncated consonant without its combining mark at the tail.
+    let inner = preview.trim_start_matches('…').trim_end_matches('…');
+    let first_ch = inner.chars().next().unwrap();
+    assert!(
+        !matches!(first_ch, '\u{0E31}' | '\u{0E34}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}'),
+        "preview started with orphaned Thai combining mark: {preview:?}"
+    );
+    assert!(
+        !inner.ends_with('ท') && !inner.ends_with('\u{0E35}'),
+        "preview split trailing Thai cluster 'ที่': {preview:?}"
+    );
+
+    // Unicode case-folding expansion ('İ' -> 'i\u{307}') must still align preview on the match.
+    let turkish = format!("{} {} {}", "İ".repeat(80), "ÖrnekMetin", "x".repeat(120));
+    write_file(dir.path(), "unicode_case.txt", turkish.as_bytes());
+    let case_hits = search_with_limits(
+        dir.path(),
+        "örnekmetin",
+        true,
+        &cancel,
+        SearchLimits {
+            max_preview_chars: 48,
+            ..SearchLimits::default()
+        },
+    );
+    assert_eq!(case_hits.len(), 1);
+    assert!(
+        case_hits[0].label.contains("ÖrnekMetin"),
+        "expected full matched token in preview: {:?}",
+        case_hits[0].label
+    );
+}

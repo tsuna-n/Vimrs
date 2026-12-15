@@ -5,6 +5,7 @@ use std::{
     io::Read,
     path::Path,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Number of initial bytes inspected for binary control-character heuristics.
 const BINARY_SNIFF_BYTES: usize = 8192;
@@ -37,22 +38,44 @@ impl<'a> LiteralMatcher<'a> {
         }
     }
 
-    /// Returns the approximate byte offset of the first literal match within `line`.
-    pub(crate) fn find_in_line(&self, line: &str) -> Option<usize> {
+    /// Returns `(byte_start, byte_len)` of the first literal match within `line`.
+    pub(crate) fn find_in_line(&self, line: &str) -> Option<(usize, usize)> {
         if self.query.is_empty() || line.is_empty() {
             return None;
         }
         if self.case_sensitive {
-            return line.find(self.query);
+            return line.find(self.query).map(|start| (start, self.query.len()));
         }
         if self.ascii_query {
             let needle = self.query.as_bytes();
             return line
                 .as_bytes()
                 .windows(needle.len())
-                .position(|window| window.eq_ignore_ascii_case(needle));
+                .position(|window| window.eq_ignore_ascii_case(needle))
+                .map(|start| (start, needle.len()));
         }
-        line.to_lowercase().find(&self.lower_query)
+        let mut lower_line = String::with_capacity(line.len());
+        let mut byte_map: Vec<(usize, usize)> = Vec::with_capacity(line.len());
+        for (orig_byte, ch) in line.char_indices() {
+            let lower_start = lower_line.len();
+            for lc in ch.to_lowercase() {
+                lower_line.push(lc);
+            }
+            byte_map.push((lower_start, orig_byte));
+        }
+        let lower_start = lower_line.find(&self.lower_query)?;
+        let lower_end = lower_start.saturating_add(self.lower_query.len());
+        let orig_start = byte_map
+            .partition_point(|&(lb, _)| lb <= lower_start)
+            .checked_sub(1)
+            .map_or(0, |idx| byte_map[idx].1);
+        let orig_end = if lower_end >= lower_line.len() {
+            line.len()
+        } else {
+            let idx = byte_map.partition_point(|&(lb, _)| lb < lower_end);
+            byte_map.get(idx).map_or(line.len(), |&(_, ob)| ob)
+        };
+        Some((orig_start, orig_end.saturating_sub(orig_start)))
     }
 }
 
@@ -101,8 +124,13 @@ pub(crate) fn is_binary_bytes(bytes: &[u8]) -> bool {
 }
 
 /// Formats a single matched line for picker display, sanitizing control characters and keeping
-/// the match visible when truncating very long lines.
-pub(crate) fn format_line_preview(line: &str, match_byte: usize, max_chars: usize) -> String {
+/// the match visible without splitting Unicode/Thai grapheme clusters when truncating long lines.
+pub(crate) fn format_line_preview(
+    line: &str,
+    match_byte: usize,
+    match_len: usize,
+    max_chars: usize,
+) -> String {
     if max_chars == 0 {
         return String::new();
     }
@@ -110,52 +138,138 @@ pub(crate) fn format_line_preview(line: &str, match_byte: usize, max_chars: usiz
     let trimmed_start = line.trim_start();
     let leading_bytes = line.len().saturating_sub(trimmed_start.len());
     let trimmed = trimmed_start.trim_end();
-    let adjusted_byte = match_byte.saturating_sub(leading_bytes).min(trimmed.len());
+    let adjusted_start = match_byte.saturating_sub(leading_bytes).min(trimmed.len());
+    let adjusted_end = match_byte
+        .saturating_add(match_len)
+        .saturating_sub(leading_bytes)
+        .min(trimmed.len())
+        .max(adjusted_start);
 
-    let mut sanitized = Vec::new();
-    let mut match_char_idx = 0usize;
-    let mut found_match_idx = false;
+    struct Cluster {
+        text: String,
+        char_len: usize,
+    }
 
-    for (byte_idx, ch) in trimmed.char_indices() {
-        if !found_match_idx && byte_idx >= adjusted_byte {
-            match_char_idx = sanitized.len();
-            found_match_idx = true;
+    let mut clusters: Vec<Cluster> = Vec::new();
+    let mut total_chars = 0usize;
+    let mut match_start_idx: Option<usize> = None;
+    let mut match_end_idx: Option<usize> = None;
+
+    for (byte_idx, grapheme) in trimmed.grapheme_indices(true) {
+        let cluster_idx = clusters.len();
+        let grapheme_end = byte_idx.saturating_add(grapheme.len());
+        if match_start_idx.is_none() && grapheme_end > adjusted_start {
+            match_start_idx = Some(cluster_idx);
         }
-        sanitized.push(if ch.is_control() { ' ' } else { ch });
-    }
-    if !found_match_idx {
-        match_char_idx = sanitized.len().saturating_sub(1);
+        if adjusted_end > adjusted_start && byte_idx < adjusted_end {
+            match_end_idx = Some(cluster_idx.saturating_add(1));
+        }
+
+        let sanitized: String = grapheme
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        let char_len = sanitized.chars().count();
+        total_chars = total_chars.saturating_add(char_len);
+        clusters.push(Cluster {
+            text: sanitized,
+            char_len,
+        });
     }
 
-    let total = sanitized.len();
-    if total <= max_chars {
-        return sanitized.into_iter().collect();
+    if total_chars <= max_chars {
+        let mut out = String::with_capacity(trimmed.len());
+        for cluster in &clusters {
+            out.push_str(&cluster.text);
+        }
+        return out;
     }
 
     if max_chars <= 3 {
-        return sanitized.into_iter().take(max_chars).collect();
+        let mut out = String::new();
+        let mut used = 0usize;
+        for cluster in &clusters {
+            if used.saturating_add(cluster.char_len) > max_chars {
+                break;
+            }
+            out.push_str(&cluster.text);
+            used = used.saturating_add(cluster.char_len);
+        }
+        if out.is_empty() {
+            if let Some(first) = clusters.first() {
+                out.extend(first.text.chars().take(max_chars));
+            }
+        }
+        return out;
     }
 
-    if match_char_idx.saturating_add(16) < max_chars {
-        let mut out: String = sanitized.into_iter().take(max_chars - 1).collect();
+    let match_start = match_start_idx.unwrap_or_else(|| clusters.len().saturating_sub(1));
+    let match_end = match_end_idx
+        .unwrap_or_else(|| match_start.saturating_add(1).min(clusters.len()))
+        .min(clusters.len());
+
+    let chars_through_match: usize = clusters[..match_end].iter().map(|c| c.char_len).sum();
+    if chars_through_match < max_chars {
+        let budget = max_chars - 1;
+        let mut out = String::new();
+        let mut used = 0usize;
+        for cluster in &clusters {
+            if used.saturating_add(cluster.char_len) > budget {
+                break;
+            }
+            out.push_str(&cluster.text);
+            used = used.saturating_add(cluster.char_len);
+        }
         out.push('…');
         return out;
     }
 
-    let window = max_chars - 2;
-    let start = match_char_idx
-        .saturating_sub(window / 3)
-        .min(total.saturating_sub(window));
-    let end = (start + window).min(total);
+    let window_budget = max_chars - 2;
+    let mut start = match_start;
+    let mut end = match_start;
+    let mut used = 0usize;
+
+    // 1. Fit as much of the matched span as possible within `window_budget`.
+    while end < match_end && used.saturating_add(clusters[end].char_len) <= window_budget {
+        used = used.saturating_add(clusters[end].char_len);
+        end += 1;
+    }
+
+    // 2. Add up to a third of the remaining budget as leading context before the match.
+    let lead_target = (window_budget.saturating_sub(used)) / 3;
+    let mut lead_used = 0usize;
+    while start > 0 {
+        let prev_len = clusters[start - 1].char_len;
+        if lead_used.saturating_add(prev_len) > lead_target
+            || used.saturating_add(prev_len) > window_budget
+        {
+            break;
+        }
+        start -= 1;
+        lead_used = lead_used.saturating_add(prev_len);
+        used = used.saturating_add(prev_len);
+    }
+
+    // 3. Fill trailing context after the match.
+    while end < clusters.len() && used.saturating_add(clusters[end].char_len) <= window_budget {
+        used = used.saturating_add(clusters[end].char_len);
+        end += 1;
+    }
+
+    // 4. If we reached the end of the line with spare budget, pull in more leading context.
+    while start > 0 && used.saturating_add(clusters[start - 1].char_len) <= window_budget {
+        start -= 1;
+        used = used.saturating_add(clusters[start].char_len);
+    }
 
     let mut out = String::with_capacity(max_chars);
     if start > 0 {
         out.push('…');
     }
-    for &ch in &sanitized[start..end] {
-        out.push(ch);
+    for cluster in &clusters[start..end] {
+        out.push_str(&cluster.text);
     }
-    if end < total {
+    if end < clusters.len() {
         out.push('…');
     }
     out

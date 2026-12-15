@@ -17,7 +17,9 @@ use super::sanitize::{
     fill_row, put_grapheme, sanitize_buffer_grapheme, terminal_grapheme_width,
     write_sanitized_truncated,
 };
-use super::style::{highlight_style, to_color};
+use super::style::{
+    active_pane_header_rgb, highlight_style, readable_accent, readable_muted, to_color,
+};
 
 /// Maximum UTF-8 bytes materialized for a single buffer line in the TUI renderer.
 const MAX_RENDER_LINE_BYTES: usize = 16 * 1024;
@@ -526,12 +528,19 @@ fn draw_pane_header(
     is_active: bool,
     editor: &Editor,
 ) {
-    let ui = editor.theme().ui;
-    let bg = to_color(ui.statusline_bg);
-    let fg = if is_active {
-        to_color(ui.split_border_active)
+    let theme = editor.theme();
+    let ui = theme.ui;
+    let is_light = theme.is_light();
+    let bg_rgb = if is_active {
+        active_pane_header_rgb(theme)
     } else {
-        to_color(ui.gutter_fg)
+        ui.statusline_bg
+    };
+    let bg = to_color(bg_rgb);
+    let fg = if is_active {
+        readable_accent(ui.split_border_active, bg_rgb, is_light)
+    } else {
+        readable_muted(ui.gutter_fg, bg_rgb, is_light)
     };
     let style = if is_active {
         Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD)

@@ -93,7 +93,6 @@ pub fn paint_help_overlay(
     let border = palette.border_strong;
     let fg = palette.text_primary;
     let muted = palette.text_muted;
-    let keycap_bg = palette.pill_bg;
 
     painter.rect_filled(card_rect, CornerRadius::same(12), card_bg);
     painter.rect_stroke(
@@ -120,15 +119,30 @@ pub fn paint_help_overlay(
         muted,
     );
 
-    // Close button in top-right of card.
+    // Close button in top-right of card (26×26px meets WCAG 2.2 AA >= 24×24px pointer target).
     let close_rect = Rect::from_center_size(
-        Pos2::new(card_rect.max.x - 22.0, header_y),
-        Vec2::splat(22.0),
+        Pos2::new(card_rect.max.x - 24.0, header_y),
+        Vec2::splat(26.0),
     );
-    if hover_pos.is_some_and(|p| close_rect.contains(p)) {
-        painter.rect_filled(close_rect, CornerRadius::same(6), keycap_bg);
+    let close_hovered = hover_pos.is_some_and(|p| close_rect.contains(p));
+    if close_hovered {
+        painter.rect_filled(close_rect, CornerRadius::same(7), palette.hover_bg);
+        painter.rect_stroke(
+            close_rect,
+            CornerRadius::same(7),
+            Stroke::new(1.0 / ppp, palette.border_strong),
+            StrokeKind::Inside,
+        );
     }
-    paint_close_icon(painter, close_rect, muted);
+    paint_close_icon(
+        painter,
+        close_rect.shrink(3.0),
+        if close_hovered {
+            palette.text_primary
+        } else {
+            muted
+        },
+    );
 
     // Hairline divider under header.
     painter.hline(

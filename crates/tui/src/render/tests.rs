@@ -554,3 +554,114 @@ fn renders_completion_buffers_and_confirm_overlays() {
         );
     }
 }
+
+#[test]
+fn ui_ux_wcag_contrast_scrim_help_hint_and_error_prefix_across_themes() {
+    use ratatui::style::Color as RColor;
+    use vimrs::config::Color;
+
+    use crate::render::style::{
+        active_pane_header_rgb, overlay_input_rgb, overlay_surface_rgb, readable_accent,
+        readable_fg, readable_muted, wcag_contrast_ratio,
+    };
+
+    let to_rgb = |c: RColor| match c {
+        RColor::Rgb(r, g, b) => Color::rgb(r, g, b),
+        other => panic!("expected RGB color, got {other:?}"),
+    };
+
+    for theme in [
+        Theme::macos_dark(),
+        Theme::macos_light(),
+        Theme::classic_dark(),
+    ] {
+        let is_light = theme.is_light();
+        let surfaces = [
+            theme.ui.statusline_bg,
+            overlay_surface_rgb(&theme),
+            overlay_input_rgb(&theme),
+            active_pane_header_rgb(&theme),
+        ];
+        for bg in surfaces {
+            let muted_rgb = to_rgb(readable_muted(theme.ui.gutter_fg, bg, is_light));
+            let accent_rgb = to_rgb(readable_accent(theme.ui.split_border_active, bg, is_light));
+            let fg_rgb = to_rgb(readable_fg(theme.ui.foreground, bg));
+            assert!(
+                wcag_contrast_ratio(muted_rgb, bg) >= 4.5,
+                "muted contrast < 4.5 on {} ({:?} on {:?})",
+                theme.name,
+                muted_rgb,
+                bg
+            );
+            assert!(
+                wcag_contrast_ratio(accent_rgb, bg) >= 4.5,
+                "accent contrast < 4.5 on {} ({:?} on {:?})",
+                theme.name,
+                accent_rgb,
+                bg
+            );
+            assert!(
+                wcag_contrast_ratio(fg_rgb, bg) >= 4.5,
+                "fg contrast < 4.5 on {} ({:?} on {:?})",
+                theme.name,
+                fg_rgb,
+                bg
+            );
+        }
+    }
+
+    // Wide terminal statusline includes `F1 Help` discoverability cue and error bar has `! ` prefix.
+    let mut editor = Editor::with_text("fn main() {}\nlet x = 1;");
+    editor.notify_error("File is read-only");
+    let term_wide = render_to_terminal(110, 10, &mut editor, None);
+    let buf_wide = term_wide.backend().buffer();
+    let status_wide = buffer_row_text(buf_wide, 8);
+    assert!(
+        status_wide.contains("F1 Help"),
+        "wide status: {status_wide:?}"
+    );
+    let err_row = buffer_row_text(buf_wide, 9);
+    assert!(
+        err_row.starts_with("! File is read-only"),
+        "err row: {err_row:?}"
+    );
+
+    // Overlay renders scrim dimming outside modal, active rail `▎▸ `, context footer, and recovery text.
+    let before_bg = buf_wide.cell((0, 0)).expect("corner cell").bg;
+    let empty_search = Overlay {
+        title: String::from("Search project"),
+        query: String::from("missing_symbol"),
+        rows: Vec::new(),
+        selected: 0,
+    };
+    let term_ov = render_to_terminal(90, 20, &mut editor, Some(&empty_search));
+    let buf_ov = term_ov.backend().buffer();
+    assert_ne!(
+        buf_ov.cell((0, 0)).expect("scrim corner").bg,
+        before_bg,
+        "expected backdrop cell outside modal to be dimmed by scrim"
+    );
+    let ov_text = buffer_all_text(buf_ov);
+    assert!(ov_text.contains("No items"), "empty overlay:\n{ov_text}");
+    assert!(
+        ov_text.contains("Try a different filter"),
+        "expected empty-state recovery hint:\n{ov_text}"
+    );
+
+    let confirm_ov = Overlay {
+        title: String::from("Run command?  Enter / Esc"),
+        query: String::new(),
+        rows: vec![String::from("cargo test")],
+        selected: 0,
+    };
+    let term_conf = render_to_terminal(80, 16, &mut editor, Some(&confirm_ov));
+    let conf_text = buffer_all_text(term_conf.backend().buffer());
+    assert!(
+        conf_text.contains("Enter Confirm · Esc Cancel"),
+        "expected confirm footer:\n{conf_text}"
+    );
+    assert!(
+        conf_text.contains("▎▸ cargo test"),
+        "expected left rail + selection marker:\n{conf_text}"
+    );
+}

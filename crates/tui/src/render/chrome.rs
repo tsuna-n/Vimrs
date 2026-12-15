@@ -11,7 +11,7 @@ use super::sanitize::{
     fill_row, put_grapheme, sanitize_inline, sanitized_display_width, terminal_grapheme_width,
     write_sanitized_clipped, write_sanitized_truncated,
 };
-use super::style::{contrasting_fg, mode_badge_color, to_color};
+use super::style::{contrasting_fg, mode_badge_color, readable_accent, readable_muted, to_color};
 
 /// Formats the Neovim-style scroll percentage indicator (`"All"`, `"Top"`, `"Bot"`, or `"{n}%"`).
 #[must_use]
@@ -39,11 +39,12 @@ pub(super) fn draw_statusline(buf: &mut Buffer, area: Rect, editor: &Editor, sta
 
     let theme = editor.theme();
     let ui = theme.ui;
+    let is_light = theme.is_light();
     let cfg = &editor.config().editor;
     let bg = to_color(ui.statusline_bg);
     let fg = to_color(ui.statusline_fg);
-    let accent = to_color(ui.split_border_active);
-    let muted = to_color(ui.gutter_fg);
+    let accent = readable_accent(ui.split_border_active, ui.statusline_bg, is_light);
+    let muted = readable_muted(ui.gutter_fg, ui.statusline_bg, is_light);
 
     let base_style = Style::default().fg(fg).bg(bg);
     fill_row(buf, area.y, area.x, area.right(), base_style);
@@ -117,6 +118,23 @@ pub(super) fn draw_statusline(buf: &mut Buffer, area: Rect, editor: &Editor, sta
             &indent_text,
             Style::default().fg(muted).bg(bg),
         );
+    }
+
+    // Subtle `F1 Help` discoverability cue on wide terminals so shortcuts are always findable.
+    if area.width >= 96 {
+        let help_text = " F1 Help │";
+        let help_w = u16::try_from(sanitized_display_width(help_text)).unwrap_or(u16::MAX);
+        if right_x.saturating_sub(help_w) > min_left_guard.saturating_add(24) {
+            right_x = right_x.saturating_sub(help_w);
+            let _ = write_sanitized_clipped(
+                buf,
+                area.y,
+                right_x,
+                right_x.saturating_add(help_w),
+                help_text,
+                Style::default().fg(muted).bg(bg),
+            );
+        }
     }
 
     // Pending modal keys (e.g. `d2`, `<Space>f`).
@@ -205,11 +223,12 @@ pub(super) fn draw_cmdline(
         return None;
     }
 
-    let ui = editor.theme().ui;
+    let theme = editor.theme();
+    let ui = theme.ui;
     let bg = to_color(ui.cmdline_bg);
     let fg = to_color(ui.cmdline_fg);
     let error_fg = to_color(ui.error_fg);
-    let accent = to_color(ui.split_border_active);
+    let accent = readable_accent(ui.split_border_active, ui.cmdline_bg, theme.is_light());
 
     let base_style = Style::default().fg(fg).bg(bg);
     fill_row(buf, area.y, area.x, area.right(), base_style);
@@ -307,18 +326,31 @@ pub(super) fn draw_cmdline(
         return Some(RPos::new(cursor_x, area.y));
     }
 
-    // Inactive command line: display latest status or error message.
+    // Inactive command line: display latest status or error message (with non-color `! ` error prefix).
     if let Some(msg) = status.message.as_deref() {
         if !msg.is_empty() {
-            let style = if status.is_error_message {
-                Style::default()
+            if status.is_error_message {
+                let err_style = Style::default()
                     .fg(error_fg)
                     .bg(bg)
-                    .add_modifier(Modifier::BOLD)
+                    .add_modifier(Modifier::BOLD);
+                let formatted = if msg.starts_with('!') {
+                    msg.to_owned()
+                } else {
+                    format!("! {msg}")
+                };
+                let _ = write_sanitized_truncated(
+                    buf,
+                    area.y,
+                    area.x,
+                    area.right(),
+                    &formatted,
+                    err_style,
+                );
             } else {
-                base_style
-            };
-            let _ = write_sanitized_truncated(buf, area.y, area.x, area.right(), msg, style);
+                let _ =
+                    write_sanitized_truncated(buf, area.y, area.x, area.right(), msg, base_style);
+            }
         }
     }
 

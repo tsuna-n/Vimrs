@@ -7,12 +7,13 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Stroke, Vec2};
+use egui::{CornerRadius, FontId, Pos2, Rect, Stroke, Vec2};
 use tokio::sync::mpsc;
 use vimrs::config::Theme;
 
 use crate::grid::{snap_rect_to_pixels, snap_to_pixel, to_color32};
 use crate::icons::{paint_chevron_icon, paint_file_icon, paint_folder_icon, paint_plus_icon};
+use crate::ui_theme::{truncate_text_to_width, with_alpha, AiPalette};
 use crate::worker_pool::UiWorkerPool;
 
 const SIDEBAR_WORKER_CAP: usize = 8;
@@ -184,24 +185,17 @@ impl FileSidebar {
 
         let painter = painter.with_clip_rect(rect);
         let ppp = painter.pixels_per_point().max(1.0);
-        let is_light = theme.is_light();
+        let palette = AiPalette::from_theme(theme);
 
         let bg = to_color32(theme.ui.statusline_bg);
-        let border = to_color32(theme.ui.split_border);
-        let fg = to_color32(theme.ui.foreground);
-        let muted_fg = to_color32(theme.ui.gutter_fg);
-        let accent = to_color32(theme.ui.split_border_active);
-
-        let hover_bg = if is_light {
-            Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x0D)
-        } else {
-            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 0x10)
-        };
-        let active_bg = if is_light {
-            Color32::from_rgba_unmultiplied(0x00, 0x7A, 0xFF, 0x1F)
-        } else {
-            Color32::from_rgba_unmultiplied(0x0A, 0x84, 0xFF, 0x2B)
-        };
+        let border = palette.border;
+        let fg = palette.text_primary;
+        let secondary_fg = palette.text_secondary;
+        let muted_fg = palette.text_muted;
+        let accent = palette.accent;
+        let accent_fg = palette.accent_fg;
+        let hover_bg = palette.hover_bg;
+        let active_bg = palette.pill_active_bg;
 
         // 1. Background and right 1px hairline border.
         painter.rect_filled(rect, CornerRadius::ZERO, bg);
@@ -211,7 +205,7 @@ impl FileSidebar {
         let mut action = SidebarAction::None;
         let mut hovering_clickable = false;
 
-        // 2. Compact workspace header with `+` New File button.
+        // 2. Compact workspace header with `+` New File button and hairline divider.
         let header_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), HEADER_HEIGHT));
         let root_title = self
             .root
@@ -220,17 +214,24 @@ impl FileSidebar {
             .filter(|s| !s.is_empty())
             .unwrap_or("WORKSPACE")
             .to_ascii_uppercase();
+        let header_font = FontId::proportional(10.5);
+        let header_title = truncate_text_to_width(
+            &painter,
+            &root_title,
+            &header_font,
+            (header_rect.width() - 44.0).max(40.0),
+        );
         painter.text(
             Pos2::new(header_rect.min.x + 12.0, header_rect.center().y),
             egui::Align2::LEFT_CENTER,
-            root_title,
-            FontId::proportional(10.5),
+            header_title,
+            header_font,
             muted_fg,
         );
         let new_btn = snap_rect_to_pixels(
             Rect::from_center_size(
                 Pos2::new(header_rect.max.x - 16.0, header_rect.center().y),
-                Vec2::splat(20.0),
+                Vec2::splat(22.0),
             ),
             ppp,
         );
@@ -243,13 +244,44 @@ impl FileSidebar {
         if primary_click.is_some_and(|p| new_btn.contains(p)) {
             action = SidebarAction::NewFile;
         }
+        let header_sep_y = snap_to_pixel(header_rect.max.y - 1.0 / ppp, ppp);
+        painter.hline(
+            (rect.min.x + 8.0)..=(rect.max.x - 9.0),
+            header_sep_y,
+            Stroke::new(1.0 / ppp, with_alpha(border, 0xB0)),
+        );
 
-        // 3. Scrollable list area.
+        // 3. Scrollable list area with explicit loading & empty states.
         let list_rect = Rect::from_min_max(
             Pos2::new(rect.min.x, header_rect.max.y),
             Pos2::new(rect.max.x - 1.0, rect.max.y),
         );
         let list_painter = painter.with_clip_rect(list_rect);
+
+        if self.rows.is_empty() {
+            let cy = list_rect.min.y + (list_rect.height() * 0.28).clamp(28.0, 72.0);
+            let (title, hint) = if self.loading {
+                ("Loading workspace…", "Reading project files")
+            } else {
+                ("Empty folder", "Click + above to create a file")
+            };
+            list_painter.text(
+                Pos2::new(list_rect.center().x, cy),
+                egui::Align2::CENTER_CENTER,
+                title,
+                FontId::proportional(12.0),
+                secondary_fg,
+            );
+            list_painter.text(
+                Pos2::new(list_rect.center().x, cy + 18.0),
+                egui::Align2::CENTER_CENTER,
+                hint,
+                FontId::proportional(11.0),
+                muted_fg,
+            );
+            return (action, hovering_clickable);
+        }
+
         let row_font = FontId::proportional(12.5);
 
         let mut toggle_dir: Option<PathBuf> = None;
@@ -265,10 +297,11 @@ impl FileSidebar {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let visible_count = (list_rect.height() / ROW_HEIGHT).ceil().max(1.0) as usize + 1;
         let end_idx = (first_idx + visible_count).min(self.rows.len());
+        let guide_stroke = Stroke::new(1.0 / ppp, with_alpha(border, 0xAA));
 
         for (idx, row) in self.rows[first_idx..end_idx].iter().enumerate() {
             let abs_idx = first_idx + idx;
-            let row_y = list_rect.min.y + 2.0 + abs_idx as f32 * ROW_HEIGHT - self.scroll_offset;
+            let row_y = list_rect.min.y + 4.0 + abs_idx as f32 * ROW_HEIGHT - self.scroll_offset;
             let row_rect = snap_rect_to_pixels(
                 Rect::from_min_size(
                     Pos2::new(list_rect.min.x + 6.0, row_y),
@@ -283,8 +316,22 @@ impl FileSidebar {
 
             if is_selected {
                 list_painter.rect_filled(row_rect, CornerRadius::same(6), active_bg);
+                let rail_rect = snap_rect_to_pixels(
+                    Rect::from_min_size(
+                        Pos2::new(row_rect.min.x + 1.0, row_rect.min.y + 4.0),
+                        Vec2::new(2.5, (row_rect.height() - 8.0).max(4.0)),
+                    ),
+                    ppp,
+                );
+                list_painter.rect_filled(rail_rect, CornerRadius::same(2), accent);
             } else if is_hovered {
                 list_painter.rect_filled(row_rect, CornerRadius::same(6), hover_bg);
+            }
+
+            // Subtle vertical tree indent guides for nested entries.
+            for level in 0..row.depth.min(8) {
+                let gx = snap_to_pixel(row_rect.min.x + 11.0 + level as f32 * 14.0, ppp);
+                list_painter.vline(gx, row_rect.min.y..=row_rect.max.y, guide_stroke);
             }
 
             let indent = 8.0 + (row.depth.min(8) as f32) * 14.0;
@@ -296,13 +343,13 @@ impl FileSidebar {
                     &list_painter,
                     Pos2::new(x + 3.0, center_y),
                     row.expanded,
-                    muted_fg,
+                    if is_hovered { fg } else { muted_fg },
                 );
                 x += 12.0;
                 paint_folder_icon(
                     &list_painter,
                     Pos2::new(x + 5.0, center_y),
-                    if is_selected { accent } else { muted_fg },
+                    if is_selected { accent_fg } else { muted_fg },
                 );
                 x += 16.0;
             } else {
@@ -310,21 +357,17 @@ impl FileSidebar {
                 paint_file_icon(
                     &list_painter,
                     Pos2::new(x + 4.0, center_y),
-                    if is_selected { accent } else { muted_fg },
+                    if is_selected { accent_fg } else { muted_fg },
                 );
                 x += 15.0;
             }
 
             let text_color = if is_selected {
-                if is_light {
-                    accent
-                } else {
-                    fg
-                }
+                accent_fg
             } else if row.is_dir {
                 fg
             } else {
-                to_color32(theme.ui.statusline_fg)
+                secondary_fg
             };
 
             let label_clip = Rect::from_min_max(
@@ -332,8 +375,9 @@ impl FileSidebar {
                 Pos2::new((row_rect.max.x - 6.0).max(x), row_rect.max.y),
             );
             let label_painter = list_painter.with_clip_rect(label_clip);
-            let galley =
-                label_painter.layout_no_wrap(row.name.clone(), row_font.clone(), text_color);
+            let display_name =
+                truncate_text_to_width(&label_painter, &row.name, &row_font, label_clip.width());
+            let galley = label_painter.layout_no_wrap(display_name, row_font.clone(), text_color);
             label_painter.galley(
                 Pos2::new(x, center_y - galley.size().y * 0.5),
                 galley,
@@ -424,5 +468,44 @@ mod tests {
         sidebar.clear_cache();
         assert!(!sidebar.loaded);
         assert!(sidebar.rows.is_empty());
+    }
+
+    #[test]
+    fn sidebar_renders_empty_state_and_active_file_in_dark_and_light() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let empty_dir = dir.path().join("empty");
+        std::fs::create_dir_all(&empty_dir).expect("create empty dir");
+
+        let ctx = egui::Context::default();
+        for theme in [Theme::macos_dark(), Theme::macos_light()] {
+            let mut empty_sidebar = FileSidebar::new(empty_dir.clone());
+            let out_empty = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(SIDEBAR_WIDTH, 420.0));
+                let (act, _) = empty_sidebar.paint(&painter, rect, None, &theme, None, None);
+                assert_eq!(act, SidebarAction::None);
+            });
+            assert!(!out_empty.shapes.is_empty());
+
+            let sample_file = dir
+                .path()
+                .join("very_long_component_filename_for_truncation.rs");
+            std::fs::write(&sample_file, "fn main() {}\n").expect("write file");
+            let mut populated = FileSidebar::new(dir.path().to_path_buf());
+            let out_pop = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(SIDEBAR_WIDTH, 420.0));
+                let (act, _) = populated.paint(
+                    &painter,
+                    rect,
+                    Some(sample_file.as_path()),
+                    &theme,
+                    Some(Pos2::new(24.0, 42.0)),
+                    None,
+                );
+                assert_eq!(act, SidebarAction::None);
+            });
+            assert!(!out_pop.shapes.is_empty());
+        }
     }
 }

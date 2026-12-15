@@ -14,7 +14,10 @@ use super::sanitize::{
     fill_row, put_grapheme, sanitize_inline, sanitized_display_width, terminal_grapheme_width,
     write_sanitized_clipped, write_sanitized_truncated,
 };
-use super::style::{overlay_surface_bg, to_color};
+use super::style::{
+    dim_color, overlay_input_rgb, overlay_surface_bg, overlay_surface_rgb, readable_accent,
+    readable_fg, readable_muted, to_color,
+};
 
 /// Computes the 0-based scroll offset for a list of `total` items inside `visible_rows`
 /// such that `selected` (clamped) is always visible and smoothly centered when scrolling.
@@ -94,11 +97,15 @@ pub(super) fn draw_overlay(
     }
 
     let ui = theme.ui;
+    let is_light = theme.is_light();
+    let surface_rgb = overlay_surface_rgb(theme);
     let surface_bg = overlay_surface_bg(theme);
-    let fg = to_color(ui.foreground);
-    let muted = to_color(ui.gutter_fg);
-    let accent = to_color(ui.split_border_active);
+    let fg = readable_fg(ui.foreground, surface_rgb);
+    let muted = readable_muted(ui.gutter_fg, surface_rgb, is_light);
+    let accent = readable_accent(ui.split_border_active, surface_rgb, is_light);
     let sel_bg = to_color(ui.selection_bg);
+    let sel_fg = readable_fg(ui.foreground, ui.selection_bg);
+    let sel_accent = readable_accent(ui.split_border_active, ui.selection_bg, is_light);
     let border_dim = to_color(ui.split_border);
 
     let base_style = Style::default().fg(fg).bg(surface_bg);
@@ -148,6 +155,9 @@ pub(super) fn draw_overlay(
 
     let modal = modal_rect_for(area, overlay);
 
+    // 0. Subtle scrim dim on underlying editor cells outside the modal so focus separates cleanly.
+    dim_backdrop(buf, area, modal, theme);
+
     // 1. Erase underlying editor cells and paint modal surface background.
     Clear.render(modal, buf);
     for y in modal.y..modal.bottom() {
@@ -188,8 +198,15 @@ pub(super) fn draw_overlay(
         );
     }
 
-    // Draw subtle bottom footer keybinding hint when wide enough.
-    let footer_hint = " ↑/↓ Move · Enter Select · Esc Close ";
+    // Draw context-aware bottom footer keybinding hint when wide enough.
+    let lower_title = overlay.title.to_ascii_lowercase();
+    let footer_hint = if lower_title.contains("confirm") || lower_title.contains("run command") {
+        " Enter Confirm · Esc Cancel "
+    } else if !should_show_query_bar(overlay) && lower_title.contains("esc to close") {
+        " ↑/↓ Scroll · Esc Close "
+    } else {
+        " ↑/↓ Move · Enter Select · Esc Close "
+    };
     let footer_w = u16::try_from(sanitized_display_width(footer_hint)).unwrap_or(u16::MAX);
     if modal.width > footer_w.saturating_add(4) {
         let fx = modal.right().saturating_sub(2).saturating_sub(footer_w);
@@ -213,7 +230,7 @@ pub(super) fn draw_overlay(
 
     let list_area = if show_query {
         let query_row = Rect::new(inner.x, inner.y, inner.width, 1);
-        query_cursor = draw_query_row(buf, query_row, &overlay.query, theme, surface_bg);
+        query_cursor = draw_query_row(buf, query_row, &overlay.query, theme);
 
         if inner.height >= 3 {
             let sep_y = inner.y.saturating_add(1);
@@ -245,20 +262,39 @@ pub(super) fn draw_overlay(
         return query_cursor;
     }
 
-    // 4. Scrollable rows list (or empty state).
+    // 4. Scrollable rows list (or actionable empty state).
     let visible_rows = usize::from(list_area.height);
     if overlay.rows.is_empty() {
+        let pad_x = list_area.x.saturating_add(1).min(list_area.right());
         let _ = write_sanitized_truncated(
             buf,
             list_area.y,
-            list_area.x.saturating_add(1).min(list_area.right()),
+            pad_x,
             list_area.right(),
             "No items",
             Style::default()
-                .fg(muted)
+                .fg(fg)
                 .bg(surface_bg)
-                .add_modifier(Modifier::ITALIC),
+                .add_modifier(Modifier::BOLD),
         );
+        if visible_rows >= 2 {
+            let recovery = if show_query {
+                "Try a different filter or press Esc to close"
+            } else {
+                "Press Esc to close"
+            };
+            let _ = write_sanitized_truncated(
+                buf,
+                list_area.y.saturating_add(1),
+                pad_x,
+                list_area.right(),
+                recovery,
+                Style::default()
+                    .fg(muted)
+                    .bg(surface_bg)
+                    .add_modifier(Modifier::ITALIC),
+            );
+        }
         return query_cursor;
     }
 
@@ -285,21 +321,21 @@ pub(super) fn draw_overlay(
 
         if is_selected {
             let sel_style = Style::default()
-                .fg(fg)
+                .fg(sel_fg)
                 .bg(sel_bg)
                 .add_modifier(Modifier::BOLD);
             fill_row(buf, y, list_area.x, content_end_x, sel_style);
             let marker_style = Style::default()
-                .fg(accent)
+                .fg(sel_accent)
                 .bg(sel_bg)
                 .add_modifier(Modifier::BOLD);
             let after_marker =
-                write_sanitized_clipped(buf, y, list_area.x, content_end_x, "▸ ", marker_style);
+                write_sanitized_clipped(buf, y, list_area.x, content_end_x, "▎▸ ", marker_style);
             let _ =
                 write_sanitized_truncated(buf, y, after_marker, content_end_x, row_text, sel_style);
         } else {
             let after_pad =
-                write_sanitized_clipped(buf, y, list_area.x, content_end_x, "  ", base_style);
+                write_sanitized_clipped(buf, y, list_area.x, content_end_x, "   ", base_style);
             let _ =
                 write_sanitized_truncated(buf, y, after_pad, content_end_x, row_text, base_style);
         }
@@ -334,25 +370,40 @@ pub(super) fn draw_overlay(
     query_cursor
 }
 
-/// Paints the overlay's `> query` prompt row with horizontal scrolling and returns
-/// the cursor position immediately after the typed query.
-fn draw_query_row(
-    buf: &mut Buffer,
-    row: Rect,
-    query: &str,
-    theme: &Theme,
-    surface_bg: ratatui::style::Color,
-) -> Option<RPos> {
+/// Dims underlying cells outside `modal` to create clear modal/background visual separation.
+fn dim_backdrop(buf: &mut Buffer, area: Rect, modal: Rect, theme: &Theme) {
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            let inside_modal =
+                x >= modal.x && x < modal.right() && y >= modal.y && y < modal.bottom();
+            if inside_modal {
+                continue;
+            }
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.fg = dim_color(cell.fg, theme);
+                cell.bg = dim_color(cell.bg, theme);
+            }
+        }
+    }
+}
+
+/// Paints the overlay's `> query` prompt row inside a recessed input well with horizontal
+/// scrolling and returns the cursor position immediately after the typed query.
+fn draw_query_row(buf: &mut Buffer, row: Rect, query: &str, theme: &Theme) -> Option<RPos> {
     let ui = theme.ui;
-    let accent = to_color(ui.split_border_active);
-    let fg = to_color(ui.foreground);
-    let muted = to_color(ui.gutter_fg);
+    let is_light = theme.is_light();
+    let input_rgb = overlay_input_rgb(theme);
+    let input_bg = to_color(input_rgb);
+    let accent = readable_accent(ui.split_border_active, input_rgb, is_light);
+    let fg = readable_fg(ui.foreground, input_rgb);
+    let muted = readable_muted(ui.gutter_fg, input_rgb, is_light);
 
     let prompt_style = Style::default()
         .fg(accent)
-        .bg(surface_bg)
+        .bg(input_bg)
         .add_modifier(Modifier::BOLD);
-    let input_style = Style::default().fg(fg).bg(surface_bg);
+    let input_style = Style::default().fg(fg).bg(input_bg);
+    fill_row(buf, row.y, row.x, row.right(), input_style);
 
     let input_start = write_sanitized_clipped(buf, row.y, row.x, row.right(), " > ", prompt_style);
     if input_start >= row.right() {
@@ -369,7 +420,7 @@ fn draw_query_row(
             "type to filter…",
             Style::default()
                 .fg(muted)
-                .bg(surface_bg)
+                .bg(input_bg)
                 .add_modifier(Modifier::ITALIC),
         );
         return Some(RPos::new(input_start, row.y));

@@ -6,7 +6,7 @@ use vimrs::StatusInfo;
 
 use crate::grid::{snap_rect_to_pixels, snap_to_pixel, to_color32};
 use crate::icons::paint_sparkle_icon;
-use crate::ui_theme::{blend_color, AiPalette};
+use crate::ui_theme::{blend_color, truncate_text_to_width, with_alpha, AiPalette};
 
 /// Horizontal padding in logical pixels inside the mode badge and statusline segments.
 const SEGMENT_PAD_X: f32 = 8.0;
@@ -261,9 +261,9 @@ fn paint_statusline_core(
     let ppp = painter_clipped.pixels_per_point().max(1.0);
 
     let bg = to_color32(theme.ui.statusline_bg);
-    let fg = to_color32(theme.ui.statusline_fg);
-    let accent_fg = to_color32(theme.ui.split_border_active);
-    let muted_fg = to_color32(theme.ui.gutter_fg);
+    let fg = palette.text_primary;
+    let accent_fg = palette.accent_fg;
+    let muted_fg = palette.text_muted;
 
     let mut action = StatusBarAction::None;
     let mut ai_action = None;
@@ -320,6 +320,7 @@ fn paint_statusline_core(
     );
     if badge_hovered {
         hovering_clickable = true;
+        tooltip = Some("Click to switch Vim ⇄ Standard mode (Ctrl+Shift+V)");
     }
     if view.primary_click.is_some_and(|p| badge_rect.contains(p)) {
         action = StatusBarAction::ToggleVimMode;
@@ -395,6 +396,12 @@ fn paint_statusline_core(
                 egui::CornerRadius::same(5),
                 palette.pill_active_bg,
             );
+            painter_clipped.rect_stroke(
+                vim_rect,
+                egui::CornerRadius::same(5),
+                egui::Stroke::new(1.0 / ppp, with_alpha(palette.accent, 0x66)),
+                egui::StrokeKind::Inside,
+            );
         } else if vim_hovered {
             painter_clipped.rect_filled(vim_rect, egui::CornerRadius::same(5), palette.hover_bg);
         }
@@ -405,6 +412,7 @@ fn paint_statusline_core(
         );
         if vim_hovered {
             hovering_clickable = true;
+            tooltip = Some("Toggle Vim modal editing (:set vim)");
         }
         if view.primary_click.is_some_and(|p| vim_rect.contains(p)) {
             action = StatusBarAction::ToggleVimMode;
@@ -480,6 +488,12 @@ fn paint_statusline_core(
                     fill
                 },
             );
+            painter_clipped.rect_stroke(
+                ai_rect,
+                egui::CornerRadius::same(6),
+                egui::Stroke::new(1.0 / ppp, with_alpha(ai_fg, 0x55)),
+                egui::StrokeKind::Inside,
+            );
         } else if ai_hovered {
             painter_clipped.rect_filled(ai_rect, egui::CornerRadius::same(6), palette.hover_bg);
         }
@@ -549,6 +563,12 @@ fn paint_statusline_core(
                 egui::CornerRadius::same(5),
                 palette.pill_active_bg,
             );
+            painter_clipped.rect_stroke(
+                wrap_rect,
+                egui::CornerRadius::same(5),
+                egui::Stroke::new(1.0 / ppp, with_alpha(palette.accent, 0x66)),
+                egui::StrokeKind::Inside,
+            );
         } else if wrap_hovered {
             painter_clipped.rect_filled(wrap_rect, egui::CornerRadius::same(5), palette.hover_bg);
         }
@@ -559,6 +579,7 @@ fn paint_statusline_core(
         );
         if wrap_hovered {
             hovering_clickable = true;
+            tooltip = Some("Toggle soft word wrap (:set wrap)");
         }
         if view.primary_click.is_some_and(|p| wrap_rect.contains(p)) {
             action = StatusBarAction::ToggleWrap;
@@ -580,7 +601,7 @@ fn paint_statusline_core(
         }
     }
 
-    // 4. Left-middle: filename + dirty dot.
+    // 4. Left-middle: ellipsis-truncated filename + dirty dot.
     let file_area_min_x = badge_rect.max.x + 10.0;
     let file_area_max_x = (right_cursor_x - SEGMENT_PAD_X).max(file_area_min_x);
     if file_area_max_x > file_area_min_x {
@@ -589,7 +610,11 @@ fn paint_statusline_core(
             egui::Pos2::new(file_area_max_x, rect.max.y),
         );
         let file_painter = painter_clipped.with_clip_rect(file_clip);
-        let file_galley = file_painter.layout_no_wrap(status.file_name.clone(), ui_font, fg);
+        let dirty_reserve = if status.is_dirty { 16.0 } else { 0.0 };
+        let max_name_w = (file_clip.width() - dirty_reserve).max(0.0);
+        let display_name =
+            truncate_text_to_width(&file_painter, &status.file_name, &ui_font, max_name_w);
+        let file_galley = file_painter.layout_no_wrap(display_name, ui_font, fg);
         let file_w = file_galley.size().x;
         file_painter.galley(
             egui::Pos2::new(file_area_min_x, center_y - file_galley.size().y * 0.5),
@@ -830,5 +855,34 @@ mod tests {
                 paint_statusline(&painter, rect, &status, &theme, 14.0);
             }
         });
+    }
+
+    #[test]
+    fn statusline_mode_badge_exposes_hover_tooltip_and_toggle_action() {
+        let ctx = egui::Context::default();
+        let theme = Theme::macos_dark();
+        let status = sample_status(Mode::Normal, 4, 42, true);
+        let mut resp = StatusLineResponse::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(960.0, 26.0));
+            let badge_probe = egui::Pos2::new(26.0, 13.0);
+            let view = StatusLineView {
+                status: &status,
+                theme: &theme,
+                font_size: 14.0,
+                wrap_enabled: true,
+                vim_mode: true,
+                tabstop: 4,
+                expandtab: true,
+                hover_pos: Some(badge_probe),
+                primary_click: Some(badge_probe),
+                secondary_click: None,
+            };
+            resp = paint_statusline_with_ai(&painter, rect, &view, AiAssistStatus::CopilotReady);
+        });
+        assert_eq!(resp.action, StatusBarAction::ToggleVimMode);
+        assert!(resp.hovering_clickable);
+        assert!(resp.tooltip.is_some());
     }
 }

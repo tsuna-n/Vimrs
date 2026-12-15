@@ -115,17 +115,17 @@ impl AiPalette {
         let text_secondary = blend_color(status_fg, fg, 0.35);
         let accent_text = contrasting_text_color(accent);
 
-        let success = if is_light {
+        let raw_success = if is_light {
             Color32::from_rgb(0x16, 0x8A, 0x3E)
         } else {
             Color32::from_rgb(0x30, 0xD1, 0x58)
         };
-        let warning = if is_light {
+        let raw_warning = if is_light {
             Color32::from_rgb(0xC2, 0x6D, 0x05)
         } else {
             Color32::from_rgb(0xF5, 0x9E, 0x0B)
         };
-        let danger = to_color32(theme.ui.error_fg);
+        let raw_danger = to_color32(theme.ui.error_fg);
 
         let code_bg = if is_light {
             blend_color(chrome_bg, bg, 0.30)
@@ -195,6 +195,13 @@ impl AiPalette {
             ensure_muted_contrast(gutter_fg, &interactive_surfaces, is_light, text_secondary);
         let accent_fg =
             ensure_accent_fg_contrast(accent, &interactive_surfaces, is_light, text_primary);
+        let feedback_surfaces = [surface_bg, card_bg, elevated_bg, pill_bg, hover_bg];
+        let success =
+            ensure_accent_fg_contrast(raw_success, &feedback_surfaces, is_light, text_primary);
+        let warning =
+            ensure_accent_fg_contrast(raw_warning, &feedback_surfaces, is_light, text_primary);
+        let danger =
+            ensure_accent_fg_contrast(raw_danger, &feedback_surfaces, is_light, text_primary);
         let shadow_color = if is_light {
             Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x26)
         } else {
@@ -932,6 +939,26 @@ mod tests {
                     theme.name,
                     wcag_contrast_ratio(p.accent_fg, bg)
                 );
+            }
+            for (bg_name, bg) in [
+                ("surface_bg", p.surface_bg),
+                ("card_bg", p.card_bg),
+                ("elevated_bg", p.elevated_bg),
+                ("pill_bg", p.pill_bg),
+                ("hover_bg", p.hover_bg),
+            ] {
+                for (tok_name, tok) in [
+                    ("success", p.success),
+                    ("warning", p.warning),
+                    ("danger", p.danger),
+                ] {
+                    assert!(
+                        wcag_contrast_ratio(tok, bg) >= 4.5,
+                        "{}: {tok_name} on {bg_name} below 4.5:1 ({:.2})",
+                        theme.name,
+                        wcag_contrast_ratio(tok, bg)
+                    );
+                }
             }
             assert!(
                 wcag_contrast_ratio(p.accent_text, p.accent) >= 3.5,

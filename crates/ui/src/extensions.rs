@@ -8,15 +8,16 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
+use egui::{CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use serde_json::Value;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use vimrs::config::{
     load_vscode_theme_file, scan_extensions_dir, Config, InstalledExtension, Theme,
 };
 
-use crate::grid::{snap_rect_to_pixels, snap_to_pixel, to_color32};
+use crate::grid::{snap_rect_to_pixels, snap_to_pixel};
 use crate::icons::{paint_close_icon, paint_search_icon};
+use crate::ui_theme::{blend_color, truncate_text_to_width, with_alpha, AiPalette};
 use crate::worker_pool::UiWorkerPool;
 
 const EXT_WORKER_CHANNEL_CAP: usize = 32;
@@ -458,15 +459,11 @@ impl ExtensionsPanel {
         let mut hovering_clickable = false;
 
         let ppp = painter.pixels_per_point().max(1.0);
-        let is_light = theme.is_light();
+        let palette = AiPalette::from_theme(theme);
+        let is_light = palette.is_light;
 
         // Dim backdrop.
-        let backdrop = if is_light {
-            Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x26)
-        } else {
-            Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x66)
-        };
-        painter.rect_filled(viewport_rect, CornerRadius::ZERO, backdrop);
+        painter.rect_filled(viewport_rect, CornerRadius::ZERO, palette.shadow_color);
 
         let card_w = 640.0_f32.min((viewport_rect.width() - 32.0).max(360.0));
         let card_h = 520.0_f32.min((viewport_rect.height() - 36.0).max(300.0));
@@ -482,37 +479,28 @@ impl ExtensionsPanel {
                     .expand(expand)
                     .translate(Vec2::new(0.0, expand * 0.45)),
                 CornerRadius::same(14),
-                Color32::from_rgba_unmultiplied(0, 0, 0, alpha),
+                with_alpha(palette.shadow_color, alpha),
             );
         }
 
-        let card_bg = if is_light {
-            Color32::from_rgb(0xFC, 0xFC, 0xFE)
-        } else {
-            Color32::from_rgb(0x26, 0x27, 0x2E)
-        };
-        let sub_bg = if is_light {
-            Color32::from_rgb(0xF2, 0xF3, 0xF7)
-        } else {
-            Color32::from_rgb(0x1E, 0x1F, 0x25)
-        };
-        let hover_bg = if is_light {
-            Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x0E)
-        } else {
-            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 0x12)
-        };
-        let border = to_color32(theme.ui.split_border);
-        let fg = to_color32(theme.ui.foreground);
-        let muted = to_color32(theme.ui.gutter_fg);
-        let accent = to_color32(theme.ui.split_border_active);
-        let success_col = to_color32(theme.ui.statusline_mode_insert);
-        let error_col = to_color32(theme.ui.error_fg);
+        let card_bg = palette.elevated_bg;
+        let sub_bg = palette.card_bg;
+        let hover_bg = palette.hover_bg;
+        let border = palette.border;
+        let fg = palette.text_primary;
+        let secondary_fg = palette.text_secondary;
+        let muted = palette.text_muted;
+        let accent = palette.accent;
+        let accent_fg = palette.accent_fg;
+        let accent_text = palette.accent_text;
+        let success_col = palette.success;
+        let error_col = palette.danger;
 
         painter.rect_filled(card_rect, CornerRadius::same(12), card_bg);
         painter.rect_stroke(
             card_rect,
             CornerRadius::same(12),
-            Stroke::new(1.0 / ppp, border),
+            Stroke::new(1.0 / ppp, palette.border_strong),
             StrokeKind::Inside,
         );
 
@@ -618,13 +606,26 @@ impl ExtensionsPanel {
             );
             let hovered = hover_pos.is_some_and(|p| pill_rect.contains(p));
             let pill_bg = if self.themes_only {
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 0x28)
+                palette.accent_soft
             } else if hovered {
                 hover_bg
             } else {
-                sub_bg
+                palette.pill_bg
             };
             painter.rect_filled(pill_rect, CornerRadius::same(6), pill_bg);
+            painter.rect_stroke(
+                pill_rect,
+                CornerRadius::same(6),
+                Stroke::new(
+                    1.0 / ppp,
+                    if self.themes_only {
+                        with_alpha(accent, 0x66)
+                    } else {
+                        border
+                    },
+                ),
+                StrokeKind::Inside,
+            );
             painter.text(
                 pill_rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -634,7 +635,7 @@ impl ExtensionsPanel {
                     "All Packages"
                 },
                 FontId::proportional(11.5),
-                if self.themes_only { accent } else { muted },
+                if self.themes_only { accent_fg } else { muted },
             );
             if hovered {
                 hovering_clickable = true;
@@ -720,7 +721,7 @@ impl ExtensionsPanel {
                 egui::Align2::CENTER_CENTER,
                 if self.searching { "..." } else { "Search" },
                 FontId::proportional(12.0),
-                Color32::WHITE,
+                accent_text,
             );
             if go_hovered {
                 hovering_clickable = true;
@@ -778,20 +779,45 @@ impl ExtensionsPanel {
                             ),
                             ppp,
                         );
-                        list_painter.rect_filled(row_rect, CornerRadius::same(8), sub_bg);
+                        let row_hovered = hover_pos
+                            .is_some_and(|p| list_rect.contains(p) && row_rect.contains(p));
+                        list_painter.rect_filled(
+                            row_rect,
+                            CornerRadius::same(8),
+                            if row_hovered {
+                                blend_color(sub_bg, hover_bg, 0.45)
+                            } else {
+                                sub_bg
+                            },
+                        );
                         list_painter.rect_stroke(
                             row_rect,
                             CornerRadius::same(8),
-                            Stroke::new(1.0 / ppp, border.linear_multiply(0.75)),
+                            Stroke::new(
+                                1.0 / ppp,
+                                if row_hovered {
+                                    palette.border_strong
+                                } else {
+                                    border
+                                },
+                            ),
                             StrokeKind::Inside,
                         );
 
-                        // Title + version + publisher.
+                        // Title + version + publisher (ellipsis-truncated safely before button).
+                        let text_max_w = (row_rect.width() - 118.0).max(80.0);
+                        let title_font = FontId::proportional(13.0);
+                        let title_text = truncate_text_to_width(
+                            &list_painter,
+                            &entry.display_name,
+                            &title_font,
+                            text_max_w,
+                        );
                         list_painter.text(
                             Pos2::new(row_rect.min.x + 12.0, row_rect.min.y + 18.0),
                             egui::Align2::LEFT_CENTER,
-                            &entry.display_name,
-                            FontId::proportional(13.0),
+                            title_text,
+                            title_font,
                             fg,
                         );
                         let meta_line = format!(
@@ -800,24 +826,33 @@ impl ExtensionsPanel {
                             entry.version,
                             format_downloads(entry.download_count)
                         );
+                        let meta_font = FontId::proportional(11.0);
+                        let meta_text = truncate_text_to_width(
+                            &list_painter,
+                            &meta_line,
+                            &meta_font,
+                            text_max_w,
+                        );
                         list_painter.text(
                             Pos2::new(row_rect.min.x + 12.0, row_rect.min.y + 34.0),
                             egui::Align2::LEFT_CENTER,
-                            meta_line,
-                            FontId::proportional(11.0),
+                            meta_text,
+                            meta_font.clone(),
                             muted,
                         );
                         if !entry.description.is_empty() {
-                            let desc_clip = list_painter.with_clip_rect(Rect::from_min_max(
-                                Pos2::new(row_rect.min.x + 12.0, row_rect.min.y + 42.0),
-                                Pos2::new(row_rect.max.x - 108.0, row_rect.max.y - 2.0),
-                            ));
-                            desc_clip.text(
+                            let desc_text = truncate_text_to_width(
+                                &list_painter,
+                                &entry.description,
+                                &meta_font,
+                                text_max_w,
+                            );
+                            list_painter.text(
                                 Pos2::new(row_rect.min.x + 12.0, row_rect.min.y + 49.0),
                                 egui::Align2::LEFT_CENTER,
-                                &entry.description,
-                                FontId::proportional(11.0),
-                                to_color32(theme.ui.statusline_fg),
+                                desc_text,
+                                meta_font,
+                                secondary_fg,
                             );
                         }
 
@@ -838,11 +873,10 @@ impl ExtensionsPanel {
                         } else if already_installed {
                             (
                                 "Installed",
-                                Color32::from_rgba_unmultiplied(
-                                    success_col.r(),
-                                    success_col.g(),
-                                    success_col.b(),
-                                    0x28,
+                                blend_color(
+                                    sub_bg,
+                                    success_col,
+                                    if is_light { 0.14 } else { 0.18 },
                                 ),
                                 success_col,
                             )
@@ -854,7 +888,7 @@ impl ExtensionsPanel {
                                 } else {
                                     accent
                                 },
-                                Color32::WHITE,
+                                accent_text,
                             )
                         };
                         list_painter.rect_filled(btn_rect, CornerRadius::same(6), btn_bg);
@@ -972,7 +1006,7 @@ impl ExtensionsPanel {
                             let chip_galley = list_painter.layout_no_wrap(
                                 format!("Apply: {}", t.label),
                                 FontId::proportional(11.0),
-                                accent,
+                                accent_fg,
                             );
                             let cw = (chip_galley.size().x + 12.0).min(170.0);
                             if chip_x + cw > max_chip_x {
@@ -984,13 +1018,18 @@ impl ExtensionsPanel {
                             );
                             let chip_hovered = hover_pos
                                 .is_some_and(|p| list_rect.contains(p) && chip_rect.contains(p));
-                            let chip_bg = Color32::from_rgba_unmultiplied(
-                                accent.r(),
-                                accent.g(),
-                                accent.b(),
-                                if chip_hovered { 0x40 } else { 0x22 },
-                            );
+                            let chip_bg = if chip_hovered {
+                                palette.pill_active_bg
+                            } else {
+                                palette.accent_soft
+                            };
                             list_painter.rect_filled(chip_rect, CornerRadius::same(5), chip_bg);
+                            list_painter.rect_stroke(
+                                chip_rect,
+                                CornerRadius::same(5),
+                                Stroke::new(1.0 / ppp, with_alpha(accent, 0x55)),
+                                StrokeKind::Inside,
+                            );
                             let chip_clip =
                                 list_painter.with_clip_rect(chip_rect.shrink2(Vec2::new(5.0, 0.0)));
                             chip_clip.galley(
@@ -999,7 +1038,7 @@ impl ExtensionsPanel {
                                     chip_rect.center().y - chip_galley.size().y * 0.5,
                                 ),
                                 chip_galley,
-                                accent,
+                                accent_fg,
                             );
                             if chip_hovered {
                                 hovering_clickable = true;
@@ -1028,14 +1067,13 @@ impl ExtensionsPanel {
                                 rm_rect,
                                 CornerRadius::same(6),
                                 if rm_hovered {
-                                    Color32::from_rgba_unmultiplied(
-                                        error_col.r(),
-                                        error_col.g(),
-                                        error_col.b(),
-                                        0x2C,
+                                    blend_color(
+                                        sub_bg,
+                                        error_col,
+                                        if is_light { 0.14 } else { 0.22 },
                                     )
                                 } else {
-                                    hover_bg
+                                    palette.pill_bg
                                 },
                             );
                             list_painter.text(

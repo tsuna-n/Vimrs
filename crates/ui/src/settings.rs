@@ -583,14 +583,27 @@ fn paint_editor_tab_body(
     painter.rect_filled(
         ext_btn,
         CornerRadius::same(6),
-        with_alpha(accent, if ext_hov { 0x36 } else { 0x1E }),
+        if ext_hov {
+            palette.pill_active_bg
+        } else {
+            palette.accent_soft
+        },
+    );
+    painter.rect_stroke(
+        ext_btn,
+        CornerRadius::same(6),
+        Stroke::new(
+            1.0 / ppp,
+            with_alpha(accent, if ext_hov { 0x88 } else { 0x48 }),
+        ),
+        StrokeKind::Inside,
     );
     painter.text(
         ext_btn.center(),
         egui::Align2::CENTER_CENTER,
         "VS Code Themes...",
         FontId::proportional(11.5),
-        accent,
+        palette.accent_fg,
     );
     if ext_hov {
         hovering_clickable = true;
@@ -714,6 +727,15 @@ fn paint_editor_tab_body(
             Pos2::new(group_rect.min.x, ry),
             Vec2::new(group_rect.width(), row_h),
         );
+        let row_hov = hover_pos.is_some_and(|p| row_rect.contains(p));
+        if row_hov {
+            painter.rect_filled(
+                row_rect.shrink2(Vec2::new(2.0, 1.0)),
+                CornerRadius::same(5),
+                hover_bg,
+            );
+            hovering_clickable = true;
+        }
         if idx > 0 {
             painter.hline(
                 (group_rect.min.x + 12.0)..=(group_rect.max.x - 12.0),
@@ -1475,5 +1497,29 @@ mod tests {
         assert!(state.copilot_lsp);
         assert_eq!(state.local_cli_provider.as_deref(), Some("codex"));
         assert!(!state.selection_quick_chip);
+    }
+
+    #[test]
+    fn settings_editor_toggle_row_hover_sets_pointer_across_full_row() {
+        let ctx = egui::Context::default();
+        let cfg = EditorConfig::default();
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let card_min = Pos2::new((1280.0 - 540.0) * 0.5, (800.0 - 640.0) * 0.5);
+        // Hover over the left label portion of the first toggle row (far from the right switch).
+        let left_row_hover = Pos2::new(card_min.x + 60.0, card_min.y + 146.0);
+
+        for theme in [Theme::macos_dark(), Theme::macos_light()] {
+            let mut hovering = false;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                let (_, hov) =
+                    paint_settings_panel(&painter, vp, &cfg, &theme, Some(left_row_hover), None);
+                hovering = hov;
+            });
+            assert!(
+                hovering,
+                "hovering left label of clickable toggle row should indicate clickable pointer"
+            );
+        }
     }
 }

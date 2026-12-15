@@ -5,6 +5,7 @@ use vimrs::core::grapheme::grapheme_to_byte_offset;
 use vimrs::{CommandLineState, StatusInfo};
 
 use crate::grid::{snap_rect_to_pixels, snap_to_pixel, to_color32};
+use crate::ui_theme::{blend_color, truncate_text_to_width, with_alpha, AiPalette};
 
 /// Horizontal padding from the left edge of the command line in logical pixels.
 const CMDLINE_PAD_X: f32 = 8.0;
@@ -138,25 +139,22 @@ pub fn paint_spotlight_cmdline(
     font_size: f32,
 ) -> Option<egui::Rect> {
     let ppp = painter.pixels_per_point().max(1.0);
-    let is_light = theme.is_light();
+    let palette = AiPalette::from_theme(theme);
     let size = font_size.clamp(12.0, 18.0);
     let mono_font = egui::FontId::monospace(size);
     let ui_font = egui::FontId::proportional((size - 1.5).max(11.0));
 
-    let border = to_color32(theme.ui.split_border);
-    let fg = to_color32(theme.ui.foreground);
-    let muted = to_color32(theme.ui.gutter_fg);
-    let error_fg = to_color32(theme.ui.error_fg);
-    let accent = to_color32(theme.ui.split_border_active);
-    let surface_bg = if is_light {
-        egui::Color32::from_rgb(0xFC, 0xFC, 0xFE)
-    } else {
-        egui::Color32::from_rgb(0x2A, 0x2B, 0x33)
-    };
+    let border = palette.border_strong;
+    let fg = palette.text_primary;
+    let muted = palette.text_muted;
+    let error_fg = palette.danger;
+    let accent = palette.accent;
+    let accent_fg = palette.accent_fg;
+    let surface_bg = palette.elevated_bg;
 
     if cmdline.active {
-        let bar_w = 540.0_f32.min((canvas_rect.width() - 32.0).max(220.0));
-        let bar_h = (size * 2.25).max(36.0);
+        let bar_w = 560.0_f32.min((canvas_rect.width() - 32.0).max(220.0));
+        let bar_h = (size * 2.25).max(38.0);
         let bar_rect = snap_rect_to_pixels(
             egui::Rect::from_center_size(
                 egui::Pos2::new(
@@ -168,14 +166,14 @@ pub fn paint_spotlight_cmdline(
             ppp,
         );
 
-        // Subtle macOS floating drop shadow.
+        // Subtle macOS floating drop shadow derived from semantic theme shadow token.
         for (expand, alpha) in [(8.0, 12_u8), (4.0, 20_u8), (1.5, 26_u8)] {
             painter.rect_filled(
                 bar_rect
                     .expand(expand)
                     .translate(egui::Vec2::new(0.0, expand * 0.4)),
                 egui::CornerRadius::same(12),
-                egui::Color32::from_rgba_unmultiplied(0, 0, 0, alpha),
+                with_alpha(palette.shadow_color, alpha),
             );
         }
 
@@ -183,7 +181,7 @@ pub fn paint_spotlight_cmdline(
         painter.rect_stroke(
             bar_rect,
             egui::CornerRadius::same(10),
-            egui::Stroke::new(1.0 / ppp, accent.linear_multiply(0.8)),
+            egui::Stroke::new(1.25 / ppp, accent),
             egui::StrokeKind::Inside,
         );
 
@@ -195,57 +193,87 @@ pub fn paint_spotlight_cmdline(
             cmdline.prefix
         };
 
-        // Prefix pill (`:` Command or `/` Search).
+        // Prefix pill (`:` Command or `/` Search) using opaque semantic accent tint.
         let prefix_label = match prefix {
             '/' => "Find",
             '?' => "Find ↑",
             _ => "Cmd",
         };
-        let badge_bg = if is_light {
-            egui::Color32::from_rgba_unmultiplied(0x00, 0x7A, 0xFF, 0x1A)
-        } else {
-            egui::Color32::from_rgba_unmultiplied(0x0A, 0x84, 0xFF, 0x26)
-        };
+        let badge_bg = palette.accent_soft;
         let badge_galley =
-            bar_painter.layout_no_wrap(prefix_label.to_owned(), ui_font.clone(), accent);
+            bar_painter.layout_no_wrap(prefix_label.to_owned(), ui_font.clone(), accent_fg);
         let badge_w = badge_galley.size().x + 12.0;
         let badge_rect = snap_rect_to_pixels(
             egui::Rect::from_min_size(
-                egui::Pos2::new(bar_rect.min.x + 10.0, center_y - 10.0),
-                egui::Vec2::new(badge_w, 20.0),
+                egui::Pos2::new(bar_rect.min.x + 10.0, center_y - 10.5),
+                egui::Vec2::new(badge_w, 21.0),
             ),
             ppp,
         );
         bar_painter.rect_filled(badge_rect, egui::CornerRadius::same(5), badge_bg);
+        bar_painter.rect_stroke(
+            badge_rect,
+            egui::CornerRadius::same(5),
+            egui::Stroke::new(1.0 / ppp, with_alpha(accent, 0x55)),
+            egui::StrokeKind::Inside,
+        );
         bar_painter.galley(
             egui::Pos2::new(
                 badge_rect.min.x + 6.0,
                 center_y - badge_galley.size().y * 0.5,
             ),
             badge_galley,
-            accent,
+            accent_fg,
         );
 
-        // Right-aligned subtle hint (`↵ · Esc`).
-        let hint_galley = bar_painter.layout_no_wrap(String::from("Esc"), ui_font, muted);
-        let hint_x = bar_rect.max.x - 12.0 - hint_galley.size().x;
-        if hint_x > badge_rect.max.x + 80.0 {
+        // Right-aligned keycap hint (`Esc`), reserving space so input text never overlaps it.
+        let hint_font = egui::FontId::monospace((size - 3.0).clamp(10.0, 11.5));
+        let hint_galley = bar_painter.layout_no_wrap(String::from("Esc"), hint_font, muted);
+        let hint_w = hint_galley.size().x + 10.0;
+        let hint_x = bar_rect.max.x - 10.0 - hint_w;
+        let mut input_max_x = bar_rect.max.x - 12.0;
+        if hint_x > badge_rect.max.x + 84.0 {
+            let hint_rect = snap_rect_to_pixels(
+                egui::Rect::from_min_size(
+                    egui::Pos2::new(hint_x, center_y - 9.5),
+                    egui::Vec2::new(hint_w, 19.0),
+                ),
+                ppp,
+            );
+            bar_painter.rect_filled(hint_rect, egui::CornerRadius::same(5), palette.pill_bg);
+            bar_painter.rect_stroke(
+                hint_rect,
+                egui::CornerRadius::same(5),
+                egui::Stroke::new(1.0 / ppp, palette.border),
+                egui::StrokeKind::Inside,
+            );
             bar_painter.galley(
-                egui::Pos2::new(hint_x, center_y - hint_galley.size().y * 0.5),
+                egui::Pos2::new(
+                    hint_rect.center().x - hint_galley.size().x * 0.5,
+                    center_y - hint_galley.size().y * 0.5,
+                ),
                 hint_galley,
                 muted,
             );
+            input_max_x = hint_rect.min.x - 10.0;
         }
 
-        // Input text + crisp 2px Accent bar cursor.
+        // Clipped input text + crisp 2px Accent bar cursor + helpful empty placeholder.
         let text_x = snap_to_pixel(badge_rect.max.x + 10.0, ppp);
+        let input_clip = egui::Rect::from_min_max(
+            egui::Pos2::new(text_x, bar_rect.min.y),
+            egui::Pos2::new(input_max_x.max(text_x + 12.0), bar_rect.max.y),
+        );
+        let input_painter = bar_painter.with_clip_rect(input_clip);
+
         let mut prompt = String::with_capacity(1 + cmdline.text.len());
         prompt.push(prefix);
         prompt.push_str(&cmdline.text);
 
-        let full_galley = bar_painter.layout_no_wrap(prompt, mono_font.clone(), fg);
+        let full_galley = input_painter.layout_no_wrap(prompt, mono_font.clone(), fg);
         let glyph_height = full_galley.size().y.max(size);
-        bar_painter.galley(
+        let full_w = full_galley.size().x;
+        input_painter.galley(
             egui::Pos2::new(text_x, center_y - full_galley.size().y * 0.5),
             full_galley,
             fg,
@@ -257,7 +285,7 @@ pub fn paint_spotlight_cmdline(
         if let Some(slice) = cmdline.text.get(..byte_idx) {
             before_cursor.push_str(slice);
         }
-        let prefix_galley = bar_painter.layout_no_wrap(before_cursor, mono_font, fg);
+        let prefix_galley = input_painter.layout_no_wrap(before_cursor, mono_font, fg);
         let cursor_x = snap_to_pixel(text_x + prefix_galley.size().x, ppp);
         let bar_w = CMDLINE_CURSOR_WIDTH.max(1.0 / ppp);
 
@@ -268,12 +296,32 @@ pub fn paint_spotlight_cmdline(
             ),
             ppp,
         );
-        bar_painter.rect_filled(cursor_rect, egui::CornerRadius::same(1), accent);
+        input_painter.rect_filled(cursor_rect, egui::CornerRadius::same(1), accent);
+
+        if cmdline.text.is_empty() {
+            let placeholder = match prefix {
+                '/' | '?' => "Type to search in buffer…",
+                _ => "Type command (w, q, vsp, set wrap)…",
+            };
+            let ph_x = text_x + full_w + 8.0;
+            let ph_avail = (input_clip.max.x - ph_x).max(0.0);
+            if ph_avail > 48.0 {
+                let ph_display =
+                    truncate_text_to_width(&input_painter, placeholder, &ui_font, ph_avail);
+                input_painter.text(
+                    egui::Pos2::new(ph_x, center_y),
+                    egui::Align2::LEFT_CENTER,
+                    ph_display,
+                    ui_font,
+                    muted,
+                );
+            }
+        }
         return Some(cursor_rect);
     }
 
     // Inactive: render a compact macOS floating toast pill at the bottom-center when a status
-    // or error message is present.
+    // or error message is present, pairing color with a semantic status indicator dot.
     if let Some(message) = status.message.as_deref() {
         if !message.is_empty() {
             let color = if status.is_error_message {
@@ -281,9 +329,26 @@ pub fn paint_spotlight_cmdline(
             } else {
                 fg
             };
-            let msg_galley = painter.layout_no_wrap(message.to_owned(), ui_font, color);
-            let pill_w = (msg_galley.size().x + 24.0).min((canvas_rect.width() - 32.0).max(120.0));
-            let pill_h = (msg_galley.size().y + 12.0).max(26.0);
+            let dot_color = if status.is_error_message {
+                error_fg
+            } else {
+                accent
+            };
+            let toast_bg = if status.is_error_message {
+                blend_color(
+                    surface_bg,
+                    error_fg,
+                    if palette.is_light { 0.08 } else { 0.14 },
+                )
+            } else {
+                surface_bg
+            };
+            let max_pill_w = (canvas_rect.width() - 32.0).max(120.0);
+            let max_text_w = (max_pill_w - 38.0).max(60.0);
+            let display_msg = truncate_text_to_width(painter, message, &ui_font, max_text_w);
+            let msg_galley = painter.layout_no_wrap(display_msg, ui_font, color);
+            let pill_w = (msg_galley.size().x + 38.0).min(max_pill_w);
+            let pill_h = (msg_galley.size().y + 12.0).max(28.0);
             let pill_rect = snap_rect_to_pixels(
                 egui::Rect::from_center_size(
                     egui::Pos2::new(
@@ -298,11 +363,11 @@ pub fn paint_spotlight_cmdline(
             painter.rect_filled(
                 pill_rect.expand(3.0).translate(egui::Vec2::new(0.0, 2.0)),
                 egui::CornerRadius::same(9),
-                egui::Color32::from_rgba_unmultiplied(0, 0, 0, 24),
+                with_alpha(palette.shadow_color, 24),
             );
-            painter.rect_filled(pill_rect, egui::CornerRadius::same(8), surface_bg);
+            painter.rect_filled(pill_rect, egui::CornerRadius::same(8), toast_bg);
             let stroke_col = if status.is_error_message {
-                error_fg.linear_multiply(0.75)
+                with_alpha(error_fg, 0xB8)
             } else {
                 border
             };
@@ -312,11 +377,16 @@ pub fn paint_spotlight_cmdline(
                 egui::Stroke::new(1.0 / ppp, stroke_col),
                 egui::StrokeKind::Inside,
             );
+            painter.circle_filled(
+                egui::Pos2::new(pill_rect.min.x + 13.0, pill_rect.center().y),
+                3.5,
+                dot_color,
+            );
             let pill_painter =
                 painter.with_clip_rect(pill_rect.shrink2(egui::Vec2::new(10.0, 0.0)));
             pill_painter.galley(
                 egui::Pos2::new(
-                    pill_rect.min.x + 12.0,
+                    pill_rect.min.x + 24.0,
                     pill_rect.center().y - msg_galley.size().y * 0.5,
                 ),
                 msg_galley,

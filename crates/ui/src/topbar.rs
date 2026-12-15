@@ -13,7 +13,7 @@ use crate::icons::{
     paint_sparkle_icon, paint_split_icon, paint_theme_icon, paint_traffic_light, TrafficLightKind,
     TRAFFIC_CLOSE, TRAFFIC_MAXIMIZE, TRAFFIC_MINIMIZE,
 };
-use crate::ui_theme::{with_alpha, AiPalette};
+use crate::ui_theme::{truncate_text_to_width, with_alpha, AiPalette};
 
 /// Height of the unified macOS titlebar / tab bar in logical pixels.
 pub const TOPBAR_HEIGHT: f32 = 38.0;
@@ -140,6 +140,7 @@ pub fn paint_topbar(
     let bar_bg = to_color32(theme.ui.statusline_bg);
     let border_col = palette.border;
     let fg = palette.text_primary;
+    let secondary_fg = palette.text_secondary;
     let muted_fg = palette.text_muted;
     let accent = palette.accent;
     let accent_fg = palette.accent_fg;
@@ -238,13 +239,25 @@ pub fn paint_topbar(
         .is_some_and(|p| sidebar_btn_rect.contains(p));
     if input.sidebar_open {
         painter.rect_filled(sidebar_btn_rect, CornerRadius::same(6), active_pill_bg);
+        painter.rect_stroke(
+            sidebar_btn_rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0 / ppp, with_alpha(accent, 0x77)),
+            StrokeKind::Inside,
+        );
     } else if sidebar_hovered {
         painter.rect_filled(sidebar_btn_rect, CornerRadius::same(6), hover_pill);
     }
     paint_sidebar_icon(
         &painter,
         sidebar_btn_rect,
-        if input.sidebar_open { accent_fg } else { fg },
+        if input.sidebar_open {
+            accent_fg
+        } else if sidebar_hovered {
+            fg
+        } else {
+            secondary_fg
+        },
     );
     if sidebar_hovered {
         hovering_clickable = true;
@@ -306,11 +319,23 @@ pub fn paint_topbar(
         let hovered = input.hover_pos.is_some_and(|p| btn_rect.contains(p));
         if is_toggled {
             painter.rect_filled(btn_rect, CornerRadius::same(6), active_pill_bg);
+            painter.rect_stroke(
+                btn_rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0 / ppp, with_alpha(accent, 0x77)),
+                StrokeKind::Inside,
+            );
         } else if hovered {
             painter.rect_filled(btn_rect, CornerRadius::same(6), hover_pill);
         }
 
-        let icon_color = if is_toggled { accent_fg } else { fg };
+        let icon_color = if is_toggled {
+            accent_fg
+        } else if hovered {
+            fg
+        } else {
+            secondary_fg
+        };
         match btn_action {
             TopBarAction::ToggleHelp => paint_help_icon(&painter, btn_rect, icon_color),
             TopBarAction::ToggleSettings => paint_settings_icon(&painter, btn_rect, icon_color),
@@ -327,11 +352,7 @@ pub fn paint_topbar(
             TopBarAction::SplitVertical => paint_split_icon(&painter, btn_rect, icon_color),
             TopBarAction::OpenSearch => paint_search_icon(&painter, btn_rect, icon_color),
             TopBarAction::Runcode => {
-                paint_play_icon(
-                    &painter,
-                    btn_rect,
-                    to_color32(theme.ui.statusline_mode_insert),
-                );
+                paint_play_icon(&painter, btn_rect, palette.success);
             }
             _ => {}
         }
@@ -373,7 +394,7 @@ pub fn paint_topbar(
         if input.code_assist_open || assist_hovered {
             accent_fg
         } else {
-            fg
+            secondary_fg
         },
     );
     if assist_hovered {
@@ -416,15 +437,24 @@ pub fn paint_topbar(
             );
             let tab_hovered = input.hover_pos.is_some_and(|p| tab_rect.contains(p));
 
-            // Tab pill fill & subtle hairline outline when active.
+            // Tab pill fill, subtle outline, and crisp active bottom accent indicator.
             if tab.is_active {
                 painter.rect_filled(tab_rect, CornerRadius::same(7), active_tab_bg);
                 painter.rect_stroke(
                     tab_rect,
                     CornerRadius::same(7),
-                    Stroke::new(1.0 / ppp, border_col),
+                    Stroke::new(1.0 / ppp, palette.border_strong),
                     StrokeKind::Inside,
                 );
+                let indicator_inset = (tab_rect.width() * 0.16).clamp(8.0, 18.0);
+                let indicator_rect = snap_rect_to_pixels(
+                    Rect::from_min_max(
+                        Pos2::new(tab_rect.min.x + indicator_inset, tab_rect.max.y - 2.0),
+                        Pos2::new(tab_rect.max.x - indicator_inset, tab_rect.max.y),
+                    ),
+                    ppp,
+                );
+                painter.rect_filled(indicator_rect, CornerRadius::same(1), accent);
             } else if tab_hovered {
                 painter.rect_filled(tab_rect, CornerRadius::same(7), hover_pill);
             }
@@ -453,7 +483,7 @@ pub fn paint_topbar(
                 painter.circle_filled(close_rect.center(), 3.2, accent);
             }
 
-            // Clipped tab title text.
+            // Ellipsis-truncated tab title text so long filenames never clip mid-glyph.
             let label_clip = Rect::from_min_max(
                 Pos2::new(tab_rect.min.x + 10.0, tab_rect.min.y),
                 Pos2::new(
@@ -463,8 +493,9 @@ pub fn paint_topbar(
             );
             let label_color = if tab.is_active { fg } else { muted_fg };
             let label_painter = painter.with_clip_rect(label_clip);
-            let galley =
-                label_painter.layout_no_wrap(tab.title.clone(), tab_font.clone(), label_color);
+            let display_title =
+                truncate_text_to_width(&label_painter, &tab.title, &tab_font, label_clip.width());
+            let galley = label_painter.layout_no_wrap(display_title, tab_font.clone(), label_color);
             label_painter.galley(
                 Pos2::new(label_clip.min.x, center_y - galley.size().y * 0.5),
                 galley,
