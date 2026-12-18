@@ -56,6 +56,8 @@ pub struct ActivityBarInput {
     pub settings_open: bool,
     /// Whether the Shortcuts sheet is currently open.
     pub help_open: bool,
+    /// Number of currently open editor panes (`> 1` indicates active split view).
+    pub split_pane_count: usize,
 }
 
 /// Output from [`paint_activity_bar`].
@@ -118,8 +120,12 @@ pub fn paint_activity_bar(
         ),
         (
             ActivityBarAction::SplitVertical,
-            "Split Pane Vertically",
-            false,
+            if input.split_pane_count > 1 {
+                "Split Pane Vertically (Ctrl+\\ · Close with × or Ctrl+W)"
+            } else {
+                "Split Pane Vertically (Ctrl+\\)"
+            },
+            input.split_pane_count > 1,
         ),
         (
             ActivityBarAction::OpenCommandPalette,

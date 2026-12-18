@@ -31,6 +31,7 @@ const AI_AND_TOOLS_SHORTCUT_ITEMS: &[(&str, &str)] = &[
     ("Alt+\\", "Trigger Inline AI Suggestion"),
     ("Tab / Alt+→", "Accept AI Suggestion / Next Word"),
     (":Runcode / Play ▶", "Save & run code in Kitty terminal"),
+    ("Ctrl+\\ · Ctrl+W", "Split pane vertically · Close pane / tab"),
     ("Ctrl+Shift+X / Ctrl+,", "VS Code Themes / Settings"),
     ("F1 / Esc", "Toggle or close this panel"),
 ];

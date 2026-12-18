@@ -2072,6 +2072,54 @@ impl Editor {
         self.split_active_window(SplitDirection::Horizontal, None);
     }
 
+    /// Closes the specified split pane (`window_id`) when more than one pane is open.
+    ///
+    /// Never quits the application when only a single pane remains (returns `false` in that case
+    /// or if `window_id` does not exist). When closing the active pane, focus transfers cleanly
+    /// to its adjacent sibling pane; closing an inactive pane preserves the current focus.
+    pub fn close_window(&mut self, window_id: WindowId) -> bool {
+        if self.windows.len() <= 1 || !self.windows.iter().any(|w| w.id == window_id) {
+            return false;
+        }
+        let Some(fallback_id) = self.split_layout.close(window_id) else {
+            return false;
+        };
+        self.windows.retain(|w| w.id != window_id);
+        if self.active_window == window_id
+            || !self.windows.iter().any(|w| w.id == self.active_window)
+        {
+            self.standard_selection = None;
+            if matches!(self.modal.mode(), Mode::Visual(_)) {
+                self.modal.set_mode(if self.config.editor.vim_mode {
+                    Mode::Normal
+                } else {
+                    Mode::Insert
+                });
+            }
+            self.active_window = fallback_id;
+        }
+        true
+    }
+
+    /// Closes the currently focused split pane when more than one pane is open.
+    ///
+    /// Returns `true` if a split pane was closed, or `false` if only a single pane remains.
+    pub fn close_active_pane(&mut self) -> bool {
+        self.close_window(self.active_window)
+    }
+
+    /// Closes all split panes except the currently focused pane, returning the number closed.
+    pub fn close_other_windows(&mut self) -> usize {
+        if self.windows.len() <= 1 {
+            return 0;
+        }
+        let keep = self.active_window;
+        let removed = self.windows.len().saturating_sub(1);
+        self.windows.retain(|w| w.id == keep);
+        self.split_layout = SplitLayout::new(keep);
+        removed
+    }
+
     /// Opens the Ex command prompt (`:`) directly from a GUI control.
     pub fn open_command_prompt(&mut self) {
         self.clear_message();
@@ -4712,5 +4760,47 @@ mod tests {
         // Single Ctrl+Z restores original buffer.
         ed.handle_key(KeyEvent::ctrl('z')).expect("ctrl+z");
         assert_eq!(ed.active_buffer().text(), "hello world\n");
+    }
+
+    #[test]
+    fn close_window_and_close_other_windows_manage_vertical_splits_without_quitting() {
+        let mut ed = Editor::with_text("pane test\n");
+        let w1 = ed.active_window_id();
+
+        // Refuses to close the last remaining window and never sets should_quit.
+        assert!(!ed.close_window(w1));
+        assert!(!ed.close_active_pane());
+        assert!(!ed.should_quit());
+        assert_eq!(ed.windows().len(), 1);
+
+        // Split vertically twice -> 3 panes (w1, w2, w3; active = w3).
+        ed.split_vertical();
+        let w2 = ed.active_window_id();
+        ed.split_vertical();
+        let w3 = ed.active_window_id();
+        assert_eq!(ed.windows().len(), 3);
+        assert_ne!(w1, w2);
+        assert_ne!(w2, w3);
+
+        // Closing an inactive pane (w1) removes w1 while keeping active window w3 focused.
+        assert!(ed.close_window(w1));
+        assert_eq!(ed.windows().len(), 2);
+        assert_eq!(ed.active_window_id(), w3);
+        assert!(!ed.should_quit());
+
+        // Closing the active pane (w3) transfers focus cleanly to remaining pane (w2).
+        assert!(ed.close_active_pane());
+        assert_eq!(ed.windows().len(), 1);
+        assert_eq!(ed.active_window_id(), w2);
+        assert!(!ed.should_quit());
+
+        // Splitting again and calling close_other_windows collapses back to the active pane.
+        ed.split_vertical();
+        ed.split_vertical();
+        let keep = ed.active_window_id();
+        assert_eq!(ed.close_other_windows(), 2);
+        assert_eq!(ed.windows().len(), 1);
+        assert_eq!(ed.active_window_id(), keep);
+        assert!(!ed.should_quit());
     }
 }

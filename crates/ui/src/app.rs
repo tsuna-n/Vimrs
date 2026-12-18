@@ -36,7 +36,8 @@ use crate::grid::{
     to_color32, GridMetrics, WindowLayout,
 };
 use crate::icons::{
-    paint_copy_icon, paint_insert_icon, paint_search_icon, paint_settings_icon, paint_sparkle_icon,
+    file_extension_accent, paint_close_icon, paint_copy_icon, paint_insert_icon,
+    paint_search_icon, paint_settings_icon, paint_sparkle_icon, paint_split_icon,
 };
 use crate::activity_bar::{
     paint_activity_bar, ActivityBarAction, ActivityBarInput, ACTIVITY_BAR_WIDTH,
@@ -54,7 +55,7 @@ use crate::statusline::{
 };
 use crate::syntax_worker::SyntaxWorker;
 use crate::topbar::{paint_topbar, TabItem, TopBarAction, TopBarInput, TOPBAR_HEIGHT};
-use crate::ui_theme::{apply_egui_theme_visuals, with_alpha, AiPalette};
+use crate::ui_theme::{apply_egui_theme_visuals, blend_color, with_alpha, AiPalette};
 use crate::watcher::FileWatcher;
 use crate::worker_pool::UiWorkerPool;
 
@@ -69,6 +70,12 @@ const MIN_WINDOW_SIZE: [f32; 2] = [480.0, 320.0];
 
 /// Slim workbench status bar height in logical pixels.
 const STATUSBAR_HEIGHT: f32 = 26.0;
+
+/// Compact per-pane header bar height shown only when multiple split panes are open.
+const PANE_HEADER_HEIGHT: f32 = 26.0;
+
+/// Minimum width per split pane in logical pixels before GUI split actions refuse to subdivide further.
+const MIN_SPLIT_PANE_WIDTH: f32 = 140.0;
 
 /// Outer resize border thickness in logical pixels for the borderless window.
 const RESIZE_EDGE_PX: f32 = 5.0;
@@ -613,6 +620,7 @@ enum GuiShortcut {
     ToggleComment,
     NewBuffer,
     CloseBuffer,
+    SplitVertical,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -640,6 +648,163 @@ enum EditorContextAction {
     Copy,
     Paste,
     OpenCommandPalette,
+    SplitVertical,
+    CloseSplitPane,
+}
+
+/// Computed screen geometry for an editor split pane, including its optional multi-pane header bar.
+#[derive(Clone, Copy, Debug)]
+struct PaneLayout {
+    window_id: WindowId,
+    /// Full bounding rectangle of this pane (header + editor grid).
+    pane_rect: egui::Rect,
+    /// Optional slim pane header bar (present whenever more than one split pane is open).
+    header_rect: Option<egui::Rect>,
+    /// Close (`×`) button rect inside `header_rect`.
+    close_btn_rect: Option<egui::Rect>,
+    /// Quick vertical-split (`◫`) button rect inside `header_rect` when width permits.
+    split_btn_rect: Option<egui::Rect>,
+    /// Inner monospace editor layout (gutter + text grid, strictly below `header_rect`).
+    editor: WindowLayout,
+}
+
+/// Paints a compact Workbench header bar above a split editor pane with filename, active
+/// indicator, quick split button, and a clear `×` close button.
+fn paint_pane_header(
+    painter: &egui::Painter,
+    pane: PaneLayout,
+    label: &str,
+    is_dirty: bool,
+    is_active: bool,
+    theme: &Theme,
+    hover_pos: Option<egui::Pos2>,
+) -> (bool, Option<&'static str>) {
+    let Some(header_rect) = pane.header_rect else {
+        return (false, None);
+    };
+    if header_rect.width() < 24.0 || header_rect.height() < 12.0 {
+        return (false, None);
+    }
+
+    let ppp = painter.pixels_per_point().max(1.0);
+    let palette = AiPalette::from_theme(theme);
+    let is_light = theme.is_light();
+
+    let header_bg = if is_active {
+        palette.surface_bg
+    } else if is_light {
+        blend_color(palette.surface_bg, egui::Color32::BLACK, 0.035)
+    } else {
+        blend_color(palette.surface_bg, egui::Color32::BLACK, 0.16)
+    };
+    painter.rect_filled(header_rect, egui::CornerRadius::ZERO, header_bg);
+
+    if is_active {
+        let accent_y = snap_to_pixel(header_rect.min.y + 1.0, ppp);
+        painter.hline(
+            header_rect.x_range(),
+            accent_y,
+            egui::Stroke::new(2.0_f32, palette.accent),
+        );
+    }
+
+    let bottom_y = snap_to_pixel(header_rect.max.y - 0.5 / ppp, ppp);
+    painter.hline(
+        header_rect.x_range(),
+        bottom_y,
+        egui::Stroke::new(1.0 / ppp, palette.border),
+    );
+
+    let mut hovering_clickable = false;
+    let mut tooltip: Option<&'static str> = None;
+
+    let close_hovered = pane
+        .close_btn_rect
+        .is_some_and(|r| hover_pos.is_some_and(|p| r.contains(p)));
+    let split_hovered = pane
+        .split_btn_rect
+        .is_some_and(|r| hover_pos.is_some_and(|p| r.contains(p)));
+
+    if let Some(split_rect) = pane.split_btn_rect {
+        if split_hovered {
+            hovering_clickable = true;
+            tooltip = Some("Split Pane Vertically (Ctrl+\\)");
+            painter.rect_filled(split_rect, egui::CornerRadius::same(4), palette.hover_bg);
+        }
+        let icon_col = if split_hovered {
+            palette.text_primary
+        } else if is_active {
+            palette.text_secondary
+        } else {
+            palette.text_muted
+        };
+        paint_split_icon(painter, split_rect, icon_col);
+    }
+
+    if let Some(close_rect) = pane.close_btn_rect {
+        if close_hovered {
+            hovering_clickable = true;
+            tooltip = Some("Close Split Pane (Ctrl+W)");
+            let close_hover_bg = with_alpha(egui::Color32::from_rgb(235, 87, 87), 46);
+            painter.rect_filled(close_rect, egui::CornerRadius::same(4), close_hover_bg);
+        }
+        let icon_col = if close_hovered {
+            egui::Color32::from_rgb(248, 113, 113)
+        } else if is_active {
+            palette.text_secondary
+        } else {
+            palette.text_muted
+        };
+        paint_close_icon(painter, close_rect, icon_col);
+    }
+
+    // Reserve right edge strictly before action buttons so long filenames never collide with `×`.
+    let right_limit = pane
+        .split_btn_rect
+        .or(pane.close_btn_rect)
+        .map_or(header_rect.max.x - 6.0, |r| r.min.x - 6.0);
+    let title_left = header_rect.min.x + 10.0;
+    if right_limit > title_left + 12.0 {
+        let title_clip = egui::Rect::from_min_max(
+            egui::Pos2::new(title_left, header_rect.min.y),
+            egui::Pos2::new(right_limit, header_rect.max.y),
+        );
+        let clipped = painter.with_clip_rect(title_clip);
+        let base_dot = file_extension_accent(label, is_light).unwrap_or(palette.accent);
+        let dot_color = if is_active {
+            base_dot
+        } else {
+            with_alpha(base_dot, 170)
+        };
+        let cy = header_rect.center().y;
+        clipped.circle_filled(egui::Pos2::new(title_left + 3.0, cy), 3.0, dot_color);
+
+        let text_x = title_left + 12.0;
+        let text_color = if is_active {
+            palette.text_primary
+        } else {
+            palette.text_muted
+        };
+        let font_id = egui::FontId::proportional(11.5);
+        let display_label = if is_dirty {
+            format!("{label} ●")
+        } else {
+            label.to_owned()
+        };
+        clipped.text(
+            egui::Pos2::new(text_x, cy),
+            egui::Align2::LEFT_CENTER,
+            display_label,
+            font_id,
+            text_color,
+        );
+    }
+
+    if !hovering_clickable && hover_pos.is_some_and(|p| header_rect.contains(p)) {
+        hovering_clickable = true;
+    }
+
+    (hovering_clickable, tooltip)
 }
 
 /// High-level OS clipboard action extracted from `egui::Event::{Copy, Cut, Paste}`.
@@ -706,8 +871,14 @@ fn extract_gui_shortcuts(
                 egui::Key::N if !vim_mode && primary_mod && !modifiers.shift && !modifiers.alt => {
                     Some(GuiShortcut::NewBuffer)
                 }
+                egui::Key::W if !vim_mode && primary_mod && !modifiers.shift && !modifiers.alt => {
+                    Some(GuiShortcut::CloseBuffer)
+                }
                 egui::Key::W if primary_mod && modifiers.shift && !modifiers.alt => {
                     Some(GuiShortcut::CloseBuffer)
+                }
+                egui::Key::Backslash if primary_mod && !modifiers.shift && !modifiers.alt => {
+                    Some(GuiShortcut::SplitVertical)
                 }
                 egui::Key::Plus | egui::Key::Equals if primary_mod && !modifiers.alt => {
                     Some(GuiShortcut::ZoomIn)
@@ -769,10 +940,13 @@ fn selection_chip_bounds(
 fn editor_context_menu_rect(
     anchor: egui::Pos2,
     viewport: egui::Rect,
+    can_close_split: bool,
     pixels_per_point: f32,
 ) -> egui::Rect {
     let w = CONTEXT_MENU_WIDTH.min((viewport.width() - 16.0).max(180.0));
-    let h = (6.0 * CONTEXT_MENU_ROW_H + 9.0 + 12.0).min((viewport.height() - 16.0).max(160.0));
+    let split_rows = if can_close_split { 2.0 } else { 1.0 };
+    let h = ((6.0 + split_rows) * CONTEXT_MENU_ROW_H + 18.0 + 12.0)
+        .min((viewport.height() - 16.0).max(160.0));
     let min_x = viewport.min.x + 8.0;
     let max_x = (viewport.max.x - 8.0 - w).max(min_x);
     let min_y = viewport.min.y + 8.0;
@@ -787,19 +961,20 @@ fn editor_context_menu_rect(
 
 type IconPaintFn = fn(&egui::Painter, egui::Rect, egui::Color32);
 
-/// Paints the macOS-styled right-click editor context menu exposing AI Code Assist,
-/// AI Settings, and core edit actions with vector icons (zero emojis).
+/// Paints the Workbench right-click editor context menu exposing AI Code Assist,
+/// AI Settings, core edit actions, and split pane controls with vector icons (zero emojis).
 fn paint_editor_context_menu(
     painter: &egui::Painter,
     viewport: egui::Rect,
     anchor: egui::Pos2,
     theme: &Theme,
+    can_close_split: bool,
     hover_pos: Option<egui::Pos2>,
     primary_click: Option<egui::Pos2>,
 ) -> (EditorContextAction, bool) {
     let palette = AiPalette::from_theme(theme);
     let ppp = painter.pixels_per_point().max(1.0);
-    let menu_rect = editor_context_menu_rect(anchor, viewport, ppp);
+    let menu_rect = editor_context_menu_rect(anchor, viewport, can_close_split, ppp);
 
     for (expand, alpha) in [(4.0, 14_u8), (2.0, 22_u8)] {
         painter.rect_filled(
@@ -940,6 +1115,35 @@ fn paint_editor_context_menu(
     for (label, shortcut, icon_fn, row_act, accent) in edit_rows {
         paint_row(y, label, shortcut, icon_fn, row_act, accent);
         y += CONTEXT_MENU_ROW_H;
+    }
+
+    let sep2_y = snap_to_pixel(y + 4.0, ppp);
+    painter.hline(
+        (menu_rect.min.x + 10.0)..=(menu_rect.max.x - 10.0),
+        sep2_y,
+        egui::Stroke::new(1.0 / ppp, palette.border),
+    );
+    y += 9.0;
+
+    paint_row(
+        y,
+        "Split Pane Vertically",
+        "Ctrl+\\",
+        paint_split_icon,
+        EditorContextAction::SplitVertical,
+        false,
+    );
+    y += CONTEXT_MENU_ROW_H;
+
+    if can_close_split {
+        paint_row(
+            y,
+            "Close Split Pane",
+            "Ctrl+W",
+            paint_close_icon,
+            EditorContextAction::CloseSplitPane,
+            false,
+        );
     }
 
     if action == EditorContextAction::None && primary_click.is_some_and(|p| !menu_rect.contains(p))
@@ -1619,7 +1823,12 @@ impl VimrsApp {
         }
     }
 
-    fn apply_editor_context_action(&mut self, act: EditorContextAction, ctx: &egui::Context) {
+    fn apply_editor_context_action(
+        &mut self,
+        act: EditorContextAction,
+        splits_rect: egui::Rect,
+        ctx: &egui::Context,
+    ) {
         match act {
             EditorContextAction::None => {}
             EditorContextAction::Close => {
@@ -1649,6 +1858,15 @@ impl VimrsApp {
             EditorContextAction::OpenCommandPalette => {
                 self.editor_context_menu = None;
                 self.editor.open_command_prompt();
+            }
+            EditorContextAction::SplitVertical => {
+                self.editor_context_menu = None;
+                self.try_split_vertical(splits_rect);
+            }
+            EditorContextAction::CloseSplitPane => {
+                self.editor_context_menu = None;
+                let active_id = self.editor.active_window_id();
+                let _ = self.close_split_pane(active_id);
             }
         }
     }
@@ -1878,7 +2096,7 @@ impl VimrsApp {
 
     fn multiline_selection_anchor(
         &self,
-        layouts: &[(WindowId, WindowLayout)],
+        layouts: &[PaneLayout],
         metrics: GridMetrics,
     ) -> Option<egui::Pos2> {
         if !self.ai_settings.selection_quick_chip {
@@ -1895,7 +2113,10 @@ impl VimrsApp {
             return None;
         }
         let active_id = self.editor.active_window_id();
-        let (_, layout) = layouts.iter().find(|(id, _)| *id == active_id)?;
+        let layout = layouts
+            .iter()
+            .find(|p| p.window_id == active_id)?
+            .editor;
         let win = self.editor.active_window();
         let vis_end = win.scroll_line.saturating_add(layout.visible_rows);
         if end_line < win.scroll_line || start_line >= vis_end {
@@ -1922,7 +2143,53 @@ impl VimrsApp {
         }
     }
 
-    fn apply_gui_shortcut(&mut self, shortcut: GuiShortcut, ctx: &egui::Context) {
+    fn try_split_vertical(&mut self, splits_rect: egui::Rect) {
+        let active_id = self.editor.active_window_id();
+        let active_width = self
+            .editor
+            .split_layout()
+            .layout_rects(
+                splits_rect.min.x,
+                splits_rect.min.y,
+                splits_rect.width(),
+                splits_rect.height(),
+            )
+            .into_iter()
+            .find(|wr| wr.window_id == active_id)
+            .map_or(splits_rect.width(), |wr| wr.width);
+
+        if active_width < MIN_SPLIT_PANE_WIDTH * 2.0 {
+            self.editor
+                .notify_info("Pane is too narrow to split further (close a pane with × or Ctrl+W)");
+            return;
+        }
+        self.editor.split_vertical();
+    }
+
+    fn close_split_pane(&mut self, window_id: WindowId) -> bool {
+        if !self.editor.close_window(window_id) {
+            return false;
+        }
+        self.highlight_cache.pop(&window_id);
+        if self.dragging_scrollbar == Some(window_id) {
+            self.dragging_scrollbar = None;
+        }
+        if self
+            .dragging_selection
+            .is_some_and(|(win_id, _)| win_id == window_id)
+        {
+            self.dragging_selection = None;
+        }
+        self.clear_all_inline_suggestions();
+        true
+    }
+
+    fn apply_gui_shortcut(
+        &mut self,
+        shortcut: GuiShortcut,
+        splits_rect: egui::Rect,
+        ctx: &egui::Context,
+    ) {
         match shortcut {
             GuiShortcut::Save => self.save_or_prompt(),
             GuiShortcut::ToggleHelp => self.toggle_modal(ActiveModal::Help, ctx),
@@ -1949,8 +2216,16 @@ impl VimrsApp {
                 let _ = self.editor.new_scratch_buffer();
             }
             GuiShortcut::CloseBuffer => {
-                let active_buf = self.editor.active_window().buffer_id;
-                let _ = self.editor.close_buffer(active_buf, false);
+                if self.editor.windows().len() > 1 {
+                    let active_id = self.editor.active_window_id();
+                    let _ = self.close_split_pane(active_id);
+                } else {
+                    let active_buf = self.editor.active_window().buffer_id;
+                    let _ = self.editor.close_buffer(active_buf, false);
+                }
+            }
+            GuiShortcut::SplitVertical => {
+                self.try_split_vertical(splits_rect);
             }
             GuiShortcut::ZoomIn => {
                 let next = self.editor.config().editor.font_size + 1.0;
@@ -2468,18 +2743,66 @@ impl VimrsApp {
         splits_rect: egui::Rect,
         metrics: GridMetrics,
         ppp: f32,
-    ) -> Vec<(WindowId, WindowLayout)> {
+    ) -> Vec<PaneLayout> {
         let win_rects = self.editor.split_layout().layout_rects(
             splits_rect.min.x,
             splits_rect.min.y,
             splits_rect.width(),
             splits_rect.height(),
         );
+        let show_pane_headers = win_rects.len() > 1;
         let number = self.editor.config().editor.number;
         let relativenumber = self.editor.config().editor.relativenumber;
 
         let mut layouts = Vec::with_capacity(win_rects.len());
         for wr in win_rects {
+            let pane_rect = to_egui_rect(wr);
+            let (header_rect, close_btn_rect, split_btn_rect, editor_rect) = if show_pane_headers {
+                let header_h = PANE_HEADER_HEIGHT.min((pane_rect.height() * 0.35).max(0.0));
+                let header = snap_rect_to_pixels(
+                    egui::Rect::from_min_max(
+                        pane_rect.min,
+                        egui::Pos2::new(pane_rect.max.x, pane_rect.min.y + header_h),
+                    ),
+                    ppp,
+                );
+                let btn_size = 20.0_f32.min((header.height() - 4.0).max(12.0));
+                let close_btn = if header.width() >= btn_size + 6.0 {
+                    Some(snap_rect_to_pixels(
+                        egui::Rect::from_center_size(
+                            egui::Pos2::new(header.max.x - 4.0 - btn_size * 0.5, header.center().y),
+                            egui::Vec2::splat(btn_size),
+                        ),
+                        ppp,
+                    ))
+                } else {
+                    None
+                };
+                let split_btn = close_btn.and_then(|close_r| {
+                    if header.width() >= 112.0 {
+                        Some(snap_rect_to_pixels(
+                            egui::Rect::from_center_size(
+                                egui::Pos2::new(
+                                    close_r.min.x - 2.0 - btn_size * 0.5,
+                                    header.center().y,
+                                ),
+                                egui::Vec2::splat(btn_size),
+                            ),
+                            ppp,
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                let editor_r = egui::Rect::from_min_max(
+                    egui::Pos2::new(pane_rect.min.x, header.max.y),
+                    pane_rect.max,
+                );
+                (Some(header), close_btn, split_btn, editor_r)
+            } else {
+                (None, None, None, pane_rect)
+            };
+
             let total_lines = self
                 .editor
                 .windows()
@@ -2487,8 +2810,8 @@ impl VimrsApp {
                 .find(|w| w.id == wr.window_id)
                 .and_then(|w| self.editor.buffer(w.buffer_id))
                 .map_or(1, |b| b.len_lines().max(1));
-            let layout = WindowLayout::compute(
-                to_egui_rect(wr),
+            let editor = WindowLayout::compute(
+                editor_rect,
                 total_lines,
                 number,
                 relativenumber,
@@ -2496,8 +2819,15 @@ impl VimrsApp {
                 ppp,
             );
             self.editor
-                .set_window_viewport(wr.window_id, layout.visible_rows, layout.visible_cols);
-            layouts.push((wr.window_id, layout));
+                .set_window_viewport(wr.window_id, editor.visible_rows, editor.visible_cols);
+            layouts.push(PaneLayout {
+                window_id: wr.window_id,
+                pane_rect,
+                header_rect,
+                close_btn_rect,
+                split_btn_rect,
+                editor,
+            });
         }
 
         // Prune stale cache entries if split windows were closed.
@@ -2505,7 +2835,7 @@ impl VimrsApp {
             .highlight_cache
             .iter()
             .map(|(id, _)| *id)
-            .filter(|id| !layouts.iter().any(|(wid, _)| wid == id))
+            .filter(|id| !layouts.iter().any(|p| p.window_id == *id))
             .collect();
         for id in stale {
             self.highlight_cache.pop(&id);
@@ -2517,36 +2847,52 @@ impl VimrsApp {
     fn buffer_pos_at_pointer(
         &self,
         pos: egui::Pos2,
-        layouts: &[(WindowId, WindowLayout)],
+        layouts: &[PaneLayout],
         metrics: GridMetrics,
     ) -> Option<(WindowId, Position)> {
-        let &(window_id, layout) = layouts
+        let pane = layouts
             .iter()
-            .find(|(_, layout)| layout.window_rect.contains(pos))?;
-        let cell = layout.screen_cell_at(pos, metrics)?;
+            .find(|p| p.editor.window_rect.contains(pos))?;
+        let cell = pane.editor.screen_cell_at(pos, metrics)?;
         let editor_config = &self.editor.config().editor;
         let allow_eol = !editor_config.vim_mode || matches!(self.editor.mode(), Mode::Insert);
-        let win = self.editor.windows().iter().find(|w| w.id == window_id)?;
+        let win = self.editor.windows().iter().find(|w| w.id == pane.window_id)?;
         let buf = self.editor.buffer(win.buffer_id)?;
-        let target = buffer_pos_at_screen_cell(buf, win, layout, cell, editor_config, allow_eol);
-        Some((window_id, target))
+        let target = buffer_pos_at_screen_cell(buf, win, pane.editor, cell, editor_config, allow_eol);
+        Some((pane.window_id, target))
     }
 
     fn handle_mouse_click(
         &mut self,
         pos: egui::Pos2,
-        layouts: &[(WindowId, WindowLayout)],
+        layouts: &[PaneLayout],
+        splits_rect: egui::Rect,
         metrics: GridMetrics,
         ppp: f32,
     ) {
-        let Some(&(window_id, layout)) = layouts
-            .iter()
-            .find(|(_, layout)| layout.window_rect.contains(pos))
-        else {
+        let Some(&pane) = layouts.iter().find(|p| p.pane_rect.contains(pos)) else {
             return;
         };
 
-        // Check if click landed on the macOS overlay scrollbar track/thumb.
+        // 1. Check split pane header controls first (`×` close, `◫` split, or focus pane).
+        if pane.header_rect.is_some_and(|r| r.contains(pos)) {
+            if pane.close_btn_rect.is_some_and(|r| r.contains(pos)) {
+                let _ = self.close_split_pane(pane.window_id);
+                return;
+            }
+            if pane.split_btn_rect.is_some_and(|r| r.contains(pos)) {
+                self.editor.focus_window(pane.window_id);
+                self.try_split_vertical(splits_rect);
+                return;
+            }
+            self.editor.focus_window(pane.window_id);
+            return;
+        }
+
+        let window_id = pane.window_id;
+        let layout = pane.editor;
+
+        // 2. Check if click landed on the overlay scrollbar track/thumb.
         if let Some(win) = self.editor.windows().iter().find(|w| w.id == window_id) {
             if let Some(buf) = self.editor.buffer(win.buffer_id) {
                 let total_lines = buf.len_lines().max(1);
@@ -2601,7 +2947,7 @@ impl VimrsApp {
         wheel: (egui::MouseWheelUnit, egui::Vec2, bool),
         hover_pos: Option<egui::Pos2>,
         sidebar_rect: Option<egui::Rect>,
-        layouts: &[(WindowId, WindowLayout)],
+        layouts: &[PaneLayout],
         metrics: GridMetrics,
     ) {
         let (unit, delta, shift_held) = wheel;
@@ -2621,17 +2967,19 @@ impl VimrsApp {
             .and_then(|pos| {
                 layouts
                     .iter()
-                    .find(|(_, layout)| layout.window_rect.contains(pos))
+                    .find(|p| p.pane_rect.contains(pos))
                     .copied()
             })
             .or_else(|| {
                 let active = self.editor.active_window_id();
-                layouts.iter().find(|(id, _)| *id == active).copied()
+                layouts.iter().find(|p| p.window_id == active).copied()
             });
 
-        let Some((window_id, layout)) = target else {
+        let Some(pane) = target else {
             return;
         };
+        let window_id = pane.window_id;
+        let layout = pane.editor;
 
         // Hold Shift while scrolling (or horizontal trackpad swipe) to scroll horizontally.
         if shift_held && delta.y != 0.0 {
@@ -2859,7 +3207,8 @@ impl VimrsApp {
                     self.dragging_scrollbar = None;
                     self.dragging_selection = None;
                 } else if let (Some(win_id), Some(pos)) = (self.dragging_scrollbar, hover_pos) {
-                    if let Some((_, layout)) = pre_layouts.iter().find(|(id, _)| *id == win_id) {
+                    if let Some(pane) = pre_layouts.iter().find(|p| p.window_id == win_id) {
+                        let layout = pane.editor;
                         let total_lines = self
                             .editor
                             .windows()
@@ -2888,7 +3237,7 @@ impl VimrsApp {
                 let code_assist_was_open = self.code_assist.is_open();
                 for sc in gui_shortcuts {
                     if !code_assist_was_open || sc == GuiShortcut::OpenCodeAssist {
-                        self.apply_gui_shortcut(sc, ctx);
+                        self.apply_gui_shortcut(sc, pre_editor_splits_rect, ctx);
                     }
                 }
 
@@ -2915,8 +3264,14 @@ impl VimrsApp {
                     });
 
                 // Prevent context-menu clicks (or outside-dismiss clicks) from leaking to editor.
+                let can_close_split_pre = self.editor.windows().len() > 1;
                 let clicked_context_menu = self.editor_context_menu.is_some_and(|anchor| {
-                    let menu_rect = editor_context_menu_rect(anchor, pre_editor_splits_rect, ppp);
+                    let menu_rect = editor_context_menu_rect(
+                        anchor,
+                        pre_editor_splits_rect,
+                        can_close_split_pre,
+                        ppp,
+                    );
                     primary_click.is_some_and(|p| menu_rect.contains(p))
                 });
                 let dismissed_context_menu_click =
@@ -2946,7 +3301,19 @@ impl VimrsApp {
                 {
                     if let Some(pos) = secondary_click {
                         if pre_editor_splits_rect.contains(pos) {
+                            if let Some(pane) = pre_layouts.iter().find(|p| p.pane_rect.contains(pos))
+                            {
+                                self.editor.focus_window(pane.window_id);
+                            }
                             self.editor_context_menu = Some(pos);
+                        }
+                    }
+                    if let Some(pos) = middle_click {
+                        if let Some(pane) = pre_layouts
+                            .iter()
+                            .find(|p| p.header_rect.is_some_and(|r| r.contains(pos)))
+                        {
+                            let _ = self.close_split_pane(pane.window_id);
                         }
                     }
                     if !clicked_selection_chip {
@@ -2961,7 +3328,13 @@ impl VimrsApp {
                             }
                         } else if let Some(pos) = primary_click {
                             if pre_editor_splits_rect.contains(pos) {
-                                self.handle_mouse_click(pos, &pre_layouts, metrics, ppp);
+                                self.handle_mouse_click(
+                                    pos,
+                                    &pre_layouts,
+                                    pre_editor_splits_rect,
+                                    metrics,
+                                    ppp,
+                                );
                             }
                         }
                     }
@@ -3245,7 +3618,7 @@ impl VimrsApp {
                 let metrics = self.cached_metrics(ctx, font_size, ppp);
                 let chrome = MacChromeLayout::compute(panel_rect, self.sidebar_open, ppp);
                 let editor_splits_rect = chrome.splits_rect;
-                let layouts = self.compute_window_layouts(editor_splits_rect, metrics, ppp);
+                let mut layouts = self.compute_window_layouts(editor_splits_rect, metrics, ppp);
 
                 let painter = ui.painter();
                 let mut cursor_icon = egui::CursorIcon::Default;
@@ -3330,7 +3703,7 @@ impl VimrsApp {
                         let _ = self.editor.new_scratch_buffer();
                     }
                     TopBarAction::OpenSearch => self.editor.open_search_prompt(),
-                    TopBarAction::SplitVertical => self.editor.split_vertical(),
+                    TopBarAction::SplitVertical => self.try_split_vertical(editor_splits_rect),
                     TopBarAction::Save => self.save_or_prompt(),
                     TopBarAction::Runcode => {
                         self.editor.trigger_runcode(Vec::new());
@@ -3376,6 +3749,7 @@ impl VimrsApp {
                             extensions_open: self.active_modal == ActiveModal::Extensions,
                             settings_open: self.active_modal == ActiveModal::Settings,
                             help_open: self.active_modal == ActiveModal::Help,
+                            split_pane_count: self.editor.windows().len(),
                         },
                     );
                     if rail_resp.hovering_clickable {
@@ -3388,7 +3762,9 @@ impl VimrsApp {
                         ActivityBarAction::None => {}
                         ActivityBarAction::ToggleSidebar => self.toggle_sidebar(),
                         ActivityBarAction::OpenSearch => self.editor.open_search_prompt(),
-                        ActivityBarAction::SplitVertical => self.editor.split_vertical(),
+                        ActivityBarAction::SplitVertical => {
+                            self.try_split_vertical(editor_splits_rect);
+                        }
                         ActivityBarAction::OpenCommandPalette => self.editor.open_command_prompt(),
                         ActivityBarAction::ToggleExtensions => {
                             self.toggle_modal(ActiveModal::Extensions, ctx);
@@ -3440,16 +3816,61 @@ impl VimrsApp {
                     }
                 }
 
+                // Recompute split pane layouts immediately if topbar/activity-bar actions
+                // added or removed a pane on this frame so rendering stays zero-lag.
+                if self.editor.windows().len() != layouts.len() {
+                    layouts = self.compute_window_layouts(editor_splits_rect, metrics, ppp);
+                }
+
                 // 12. Paint all split editor panes using cached syntax spans (ZERO TextEdit!).
                 let active_id = self.editor.active_window_id();
                 let mut active_cursor_rect: Option<egui::Rect> = None;
 
-                for &(win_id, layout) in &layouts {
+                for &pane in &layouts {
+                    let win_id = pane.window_id;
                     let is_active = win_id == active_id;
-                    let spans = self.spans_for_window(win_id, layout.visible_rows, ctx);
+                    if pane.header_rect.is_some() {
+                        let (pane_label, pane_dirty) = self
+                            .editor
+                            .windows()
+                            .iter()
+                            .find(|w| w.id == win_id)
+                            .and_then(|w| self.editor.buffer(w.buffer_id))
+                            .map_or_else(
+                                || (String::from("Untitled"), false),
+                                |buf| {
+                                    let name = buf
+                                        .path()
+                                        .and_then(|p| p.file_name())
+                                        .and_then(|n| n.to_str())
+                                        .map_or_else(|| String::from("Untitled"), str::to_owned);
+                                    (name, buf.is_dirty())
+                                },
+                            );
+                        let (hdr_hov, hdr_tip) = paint_pane_header(
+                            painter,
+                            pane,
+                            &pane_label,
+                            pane_dirty,
+                            is_active,
+                            self.editor.theme(),
+                            if overlay_blocks_chrome || self.editor_context_menu.is_some() {
+                                None
+                            } else {
+                                hover_pos
+                            },
+                        );
+                        if hdr_hov {
+                            cursor_icon = egui::CursorIcon::PointingHand;
+                        }
+                        if hdr_tip.is_some() {
+                            active_tooltip = hdr_tip;
+                        }
+                    }
+                    let spans = self.spans_for_window(win_id, pane.editor.visible_rows, ctx);
                     let cur = paint_window_with_spans(
                         painter,
-                        layout.window_rect,
+                        pane.editor.window_rect,
                         &mut self.editor,
                         win_id,
                         is_active,
@@ -3472,31 +3893,16 @@ impl VimrsApp {
                     |r| egui::Pos2::new(r.min.x, r.max.y),
                 );
 
-                // Paint crisp 1px split hairlines + subtle macOS active-pane top accent line.
+                // Paint crisp 1px split hairlines framing each pane.
                 if layouts.len() > 1 {
                     let inactive_border = to_color32(self.editor.theme().ui.split_border);
-                    let active_border = to_color32(self.editor.theme().ui.split_border_active);
-                    let mut active_pane_rect = None;
-
-                    for &(win_id, layout) in &layouts {
-                        let r = snap_rect_to_pixels(layout.window_rect, ppp);
-                        if win_id == active_id {
-                            active_pane_rect = Some(r);
-                        }
+                    for &pane in &layouts {
+                        let r = snap_rect_to_pixels(pane.pane_rect, ppp);
                         painter.rect_stroke(
                             r,
                             egui::CornerRadius::ZERO,
                             egui::Stroke::new(1.0_f32 / ppp, inactive_border),
                             egui::StrokeKind::Inside,
-                        );
-                    }
-
-                    if let Some(r) = active_pane_rect {
-                        let top_y = snap_to_pixel(r.min.y + 1.0, ppp);
-                        painter.hline(
-                            r.x_range(),
-                            top_y,
-                            egui::Stroke::new(2.0_f32, active_border),
                         );
                     }
                 }
@@ -3777,8 +4183,13 @@ impl VimrsApp {
                     ActiveModal::None => {
                         if let Some(menu_anchor) = self.editor_context_menu {
                             let theme_snapshot = self.editor.theme().clone();
-                            let menu_rect =
-                                editor_context_menu_rect(menu_anchor, editor_splits_rect, ppp);
+                            let can_close_split = self.editor.windows().len() > 1;
+                            let menu_rect = editor_context_menu_rect(
+                                menu_anchor,
+                                editor_splits_rect,
+                                can_close_split,
+                                ppp,
+                            );
                             let mut ctx_act = EditorContextAction::None;
                             let mut ctx_hov = false;
                             egui::Area::new(egui::Id::new("vimrs_editor_context_menu"))
@@ -3795,6 +4206,7 @@ impl VimrsApp {
                                         editor_splits_rect,
                                         menu_anchor,
                                         &theme_snapshot,
+                                        can_close_split,
                                         hover_pos,
                                         primary_click,
                                     );
@@ -3804,7 +4216,7 @@ impl VimrsApp {
                             if ctx_hov {
                                 cursor_icon = egui::CursorIcon::PointingHand;
                             }
-                            self.apply_editor_context_action(ctx_act, ctx);
+                            self.apply_editor_context_action(ctx_act, editor_splits_rect, ctx);
                         } else if let (Some(tip), Some(pos)) = (active_tooltip, hover_pos) {
                             let tip_painter = ctx.layer_painter(egui::LayerId::new(
                                 egui::Order::Tooltip,
@@ -4193,13 +4605,14 @@ mod tests {
             let mut got_action = EditorContextAction::None;
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 let painter = ctx.layer_painter(egui::LayerId::background());
-                let rect = editor_context_menu_rect(anchor, viewport, 1.0);
+                let rect = editor_context_menu_rect(anchor, viewport, true, 1.0);
                 let first_row_click = egui::Pos2::new(rect.center().x, rect.min.y + 18.0);
                 let (act, hov) = paint_editor_context_menu(
                     &painter,
                     viewport,
                     anchor,
                     &theme,
+                    true,
                     Some(first_row_click),
                     Some(first_row_click),
                 );
@@ -4407,7 +4820,11 @@ mod tests {
         assert!(app.editor.config().editor.ai_selection_quick_chip);
 
         // Ctrl+Shift+P (OpenCommandPalette) activates the command line.
-        app.apply_gui_shortcut(GuiShortcut::OpenCommandPalette, &ctx);
+        app.apply_gui_shortcut(
+            GuiShortcut::OpenCommandPalette,
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1280.0, 800.0)),
+            &ctx,
+        );
         assert!(app.editor.cmdline().active);
     }
 
@@ -4477,5 +4894,181 @@ mod tests {
             .push(egui::Event::Paste(String::from("สวัสดี\nextra")));
         let _ = ctx.run(cmd_paste, |ctx| app.update_ui(ctx));
         assert_eq!(app.editor.cmdline().text, "สวัสดี");
+    }
+
+    #[test]
+    fn split_panes_render_headers_close_via_button_middle_click_and_shortcuts() {
+        let ctx = egui::Context::default();
+        let mut cfg = Config::default();
+        cfg.editor.vim_mode = false;
+        cfg.editor.copilot_enabled = false;
+        let mut editor = Editor::new(cfg);
+        editor.insert_text_at_cursor("fn main() {\n    println!(\"vimrs\");\n}\n");
+        let mut app = VimrsApp::new(editor);
+        let screen_rect =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1280.0, 800.0));
+        let raw_idle = || egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        };
+        let ctrl_mod = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..egui::Modifiers::NONE
+        };
+
+        // 1. Single pane has no split header bar.
+        let mut single_has_header = false;
+        let _ = ctx.run(raw_idle(), |ctx| {
+            app.update_ui(ctx);
+            let ppp = ctx.pixels_per_point().max(1.0);
+            let metrics = app.cached_metrics(ctx, app.editor.config().editor.font_size, ppp);
+            let chrome = MacChromeLayout::compute(screen_rect, app.sidebar_open, ppp);
+            let layouts = app.compute_window_layouts(chrome.splits_rect, metrics, ppp);
+            assert_eq!(layouts.len(), 1);
+            single_has_header = layouts[0].header_rect.is_some();
+        });
+        assert!(!single_has_header);
+
+        // 2. Press Ctrl+\ twice to open 3 vertical split panes.
+        for _ in 0..2 {
+            let mut split_in = raw_idle();
+            split_in.events.push(egui::Event::Key {
+                key: egui::Key::Backslash,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl_mod,
+            });
+            let _ = ctx.run(split_in, |ctx| app.update_ui(ctx));
+        }
+        assert_eq!(app.editor.windows().len(), 3);
+
+        // 3. Measure all 3 pane headers and click `×` on the FIRST (inactive) pane.
+        let active_before = app.editor.active_window_id();
+        let mut inactive_close_center = None;
+        let mut inactive_win_id = None;
+        let _ = ctx.run(raw_idle(), |ctx| {
+            app.update_ui(ctx);
+            let ppp = ctx.pixels_per_point().max(1.0);
+            let metrics = app.cached_metrics(ctx, app.editor.config().editor.font_size, ppp);
+            let chrome = MacChromeLayout::compute(screen_rect, app.sidebar_open, ppp);
+            let layouts = app.compute_window_layouts(chrome.splits_rect, metrics, ppp);
+            assert_eq!(layouts.len(), 3);
+            for pane in &layouts {
+                assert!(pane.header_rect.is_some());
+                assert!(pane.close_btn_rect.is_some());
+            }
+            let first = layouts
+                .iter()
+                .find(|p| p.window_id != active_before)
+                .expect("inactive pane");
+            inactive_win_id = Some(first.window_id);
+            inactive_close_center = first.close_btn_rect.map(|r| r.center());
+        });
+
+        let mut close_click = raw_idle();
+        close_click.events.push(egui::Event::PointerButton {
+            pos: inactive_close_center.expect("close button rect"),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(close_click, |ctx| app.update_ui(ctx));
+        assert_eq!(app.editor.windows().len(), 2);
+        assert_eq!(app.editor.active_window_id(), active_before);
+        assert!(app
+            .editor
+            .windows()
+            .iter()
+            .all(|w| Some(w.id) != inactive_win_id));
+
+        // 4. Press Ctrl+W in Standard Mode -> closes the active split pane cleanly (2 -> 1).
+        let mut ctrl_w = raw_idle();
+        ctrl_w.events.push(egui::Event::Key {
+            key: egui::Key::W,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: ctrl_mod,
+        });
+        let _ = ctx.run(ctrl_w, |ctx| app.update_ui(ctx));
+        assert_eq!(app.editor.windows().len(), 1);
+        assert!(!app.editor.should_quit());
+
+        // 5. Split again and verify middle-click on pane header closes it (2 -> 1).
+        let mut split_again = raw_idle();
+        split_again.events.push(egui::Event::Key {
+            key: egui::Key::Backslash,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: ctrl_mod,
+        });
+        let _ = ctx.run(split_again, |ctx| app.update_ui(ctx));
+        assert_eq!(app.editor.windows().len(), 2);
+
+        let mut header_center = None;
+        let _ = ctx.run(raw_idle(), |ctx| {
+            app.update_ui(ctx);
+            let ppp = ctx.pixels_per_point().max(1.0);
+            let metrics = app.cached_metrics(ctx, app.editor.config().editor.font_size, ppp);
+            let chrome = MacChromeLayout::compute(screen_rect, app.sidebar_open, ppp);
+            let layouts = app.compute_window_layouts(chrome.splits_rect, metrics, ppp);
+            header_center = layouts[1].header_rect.map(|r| r.center());
+        });
+        let mut mid_click = raw_idle();
+        mid_click.events.push(egui::Event::PointerButton {
+            pos: header_center.expect("pane header rect"),
+            button: egui::PointerButton::Middle,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(mid_click, |ctx| app.update_ui(ctx));
+        assert_eq!(app.editor.windows().len(), 1);
+
+        // 6. Minimum pane width guard prevents infinitely subdividing into unusable 0px slivers.
+        let narrow_rect =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(220.0, 600.0));
+        app.try_split_vertical(narrow_rect);
+        assert_eq!(app.editor.windows().len(), 1);
+        assert!(app
+            .editor
+            .status()
+            .message
+            .is_some_and(|m| m.contains("too narrow")));
+
+        // 7. In Vim mode, bare Ctrl+W is NOT intercepted as CloseBuffer (preserves Vim Ctrl-w prefix),
+        //    while Ctrl+Shift+W still closes an open split pane.
+        let (vim_sc, _) = extract_gui_shortcuts(
+            &[egui::Event::Key {
+                key: egui::Key::W,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl_mod,
+            }],
+            true,
+        );
+        assert!(vim_sc.is_empty());
+
+        app.editor.set_vim_mode(true);
+        app.editor.split_vertical();
+        assert_eq!(app.editor.windows().len(), 2);
+        let mut ctrl_shift_w = raw_idle();
+        ctrl_shift_w.events.push(egui::Event::Key {
+            key: egui::Key::W,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                ctrl: true,
+                command: true,
+                shift: true,
+                ..egui::Modifiers::NONE
+            },
+        });
+        let _ = ctx.run(ctrl_shift_w, |ctx| app.update_ui(ctx));
+        assert_eq!(app.editor.windows().len(), 1);
     }
 }
