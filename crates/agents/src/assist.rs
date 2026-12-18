@@ -501,16 +501,109 @@ impl std::fmt::Debug for AcpAssistExecutor {
     }
 }
 
+// Codex CLI does not speak ACP. Keep the prompt off argv and avoid loading
+// workspace instructions, local MCP servers or writable project paths.
+const CODEX_ARGS: &[&str] = &[
+    "--ask-for-approval",
+    "never",
+    "exec",
+    "--ignore-user-config",
+    "--ephemeral",
+    "--skip-git-repo-check",
+    "--sandbox",
+    "read-only",
+    "--disable",
+    "shell_tool",
+    "--json",
+    "-",
+];
+
+fn codex_response(stdout: &[u8], success: bool) -> Result<String, AgentsError> {
+    use crate::compliance::redact_sensitive_text;
+    let mut answer = None;
+    for line in stdout
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let event: serde_json::Value = serde_json::from_slice(line)
+            .map_err(|_| AgentsError::SessionClosed("Invalid Codex JSON response".into()))?;
+        match event["type"].as_str() {
+            Some("item.completed") if event["item"]["type"] == "agent_message" => {
+                answer = event["item"]["text"].as_str().map(str::to_owned);
+            }
+            Some("turn.failed") => {
+                let msg = event["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Codex turn failed");
+                return Err(AgentsError::SessionClosed(redact_sensitive_text(msg)));
+            }
+            Some("turn.completed") if success => {
+                if let Some(text) = answer.filter(|s| !s.trim().is_empty()) {
+                    return Ok(text);
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+    Err(AgentsError::SessionClosed(
+        "Codex exec returned no complete answer. Check codex login status and codex exec --help."
+            .into(),
+    ))
+}
+
 impl AcpAssistExecutor {
-    /// Creates a lazy [`AcpAssistExecutor`] targeting `provider` with its default ACP arguments
+    async fn run_codex(&self, prompt: &str) -> Result<String, AgentsError> {
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt;
+        self.spec.validate_syntax()?;
+        let approved = self.compliance.authorize_launch(&self.spec).await?;
+        let provider = approved.binary.provider;
+        let rates = self.compliance.rate_guard();
+        let limits = &approved.rate_limits;
+        let _permit = rates.try_acquire(provider, limits)?;
+        let dir = tempfile::tempdir()?;
+        let mut child = tokio::process::Command::new(approved.binary.resolved_path)
+            .args(CODEX_ARGS)
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| AgentsError::SessionClosed("Codex stdin unavailable".into()))?;
+        let (_, output) = tokio::try_join!(
+            async move { stdin.write_all(prompt.as_bytes()).await },
+            child.wait_with_output()
+        )?;
+        let result = codex_response(&output.stdout, output.status.success());
+        match &result {
+            Ok(_) => rates.record_success(provider),
+            Err(err) if crate::compliance::looks_like_rate_limit_error(&err.to_string()) => {
+                rates.record_rate_limited(provider, limits);
+            }
+            _ => {}
+        }
+        result
+    }
+}
+
+impl AcpAssistExecutor {
+    /// Creates a lazy [`AcpAssistExecutor`] targeting `provider` with its default Code Assist arguments
     /// and Safe Mode authentication mode.
     #[must_use]
     pub fn new(provider: OfficialProvider, cwd: PathBuf, compliance: Arc<ComplianceGuard>) -> Self {
-        let args: Vec<String> = provider
-            .default_acp_args()
-            .iter()
-            .map(|arg| (*arg).to_string())
-            .collect();
+        let args: Vec<String> = if provider == OfficialProvider::Codex {
+            CODEX_ARGS
+        } else {
+            provider.default_acp_args()
+        }
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .collect();
         let spec = AgentSpec {
             name: format!("assist-{}", provider.binary_name()),
             provider: Some(provider),
@@ -586,6 +679,13 @@ impl AssistExecutor for AcpAssistExecutor {
         let prompt_owned = prompt.to_string();
         Box::pin(async move {
             self.compliance.rate_guard().record_user_interaction();
+            if self.spec.provider == Some(OfficialProvider::Codex) && self.spec.args == CODEX_ARGS {
+                let text = self.run_codex(prompt).await?;
+                if let Some(tx) = chunk_tx {
+                    let _ = tx.send(text.clone()).await;
+                }
+                return Ok(text);
+            }
             let agent = self.ensure_agent().await?;
             let result = agent.send_prompt_streaming(prompt_owned, chunk_tx).await;
             match result {
@@ -1125,6 +1225,68 @@ mod tests {
 
     use super::*;
     use crate::skills::{parse_skill_markdown, SkillScope};
+
+    #[test]
+    fn codex_exec_args_pass_safe_mode() {
+        let args = CODEX_ARGS.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        crate::compliance::validate_no_credential_access_or_spoofing(
+            OfficialProvider::Codex.default_safe_auth(),
+            &args,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn codex_requires_complete_successful_turn() {
+        let data = br#"{"type":"item.completed","item":{"type":"agent_message","text":"draft"}}
+{"type":"item.completed","item":{"type":"agent_message","text":"final"}}
+{"type":"turn.completed"}"#;
+        assert_eq!(codex_response(data, true).unwrap(), "final");
+        assert!(codex_response(data, false).is_err());
+        assert!(codex_response(&data[..data.len() - 25], true).is_err());
+        assert!(codex_response(
+            br#"{"type":"turn.failed","error":{"message":"rate limit"}}"#,
+            false
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("rate limit"));
+    }
+
+    #[tokio::test]
+    #[ignore = "uses a signed-in Codex CLI and consumes one request"]
+    async fn live_codex_go_selection() {
+        let engine = CodeAssistEngine::for_provider(
+            OfficialProvider::Codex,
+            std::env::current_dir().unwrap(),
+            Arc::new(ComplianceGuard::load_default().unwrap()),
+        );
+        let instruction =
+            "ให้มัน log port ตอนรันด้วย ใช้ fmt.Println ตอบเป็นโค้ด Go ใน fenced code block".to_owned();
+        let result = engine
+            .run_action(
+                AssistRequest {
+                    id: 1,
+                    action: CodeActionKind::Custom(instruction.clone()),
+                    instruction,
+                    context: CodeContext {
+                        language: "go".into(),
+                        selected_text: Some(
+                            "func main() { r := gin.Default(); r.Run(\":8080\") }".into(),
+                        ),
+                        ..Default::default()
+                    },
+                    skills: vec![],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let code = result.proposed_code.unwrap();
+        assert!(code.contains("Println") && code.contains("8080"));
+        assert!(!result.diff_lines.is_empty());
+    }
 
     struct MockAssistExecutor {
         chunks: Vec<String>,
