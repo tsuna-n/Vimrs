@@ -1,14 +1,15 @@
 //! Native `eframe`/`egui` GUI frontend for Vimrs.
 //!
-//! Renders the macOS-inspired unified titlebar, buffer tabs, collapsible lazy file sidebar,
-//! monospace text grid, cursors, selections, search highlights, overlay scrollbars, split panes,
-//! status bar, and Spotlight-style command bar via lightweight `egui::Painter` calls
+//! Renders the modern Vimrs workbench titlebar, connected IDE buffer tabs, left activity rail,
+//! collapsible lazy file sidebar, monospace text grid, cursors, selections, search highlights,
+//! scrollbars, split panes, status bar, and command palette via lightweight `egui::Painter` calls
 //! (never `egui::TextEdit`) for minimal RAM usage and crisp HiDPI typography.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 #![warn(missing_docs)]
 
+pub mod activity_bar;
 pub mod app;
 pub mod autocomplete;
 pub mod clipboard;

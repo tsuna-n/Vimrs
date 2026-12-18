@@ -1,5 +1,6 @@
 //! Top-level headless [`Editor`] facade wiring core, modal, ex, syntax, config, and windows.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -257,6 +258,7 @@ pub struct Editor {
     leader_seq: String,
     standard_selection: Option<Selection>,
     clipboard: Box<dyn Clipboard>,
+    pending_clipboard_sync: Option<String>,
     hooks: Vec<Box<dyn EditorHook>>,
 }
 
@@ -330,6 +332,7 @@ impl Editor {
             leader_seq: String::new(),
             standard_selection: None,
             clipboard: Box::new(MemoryClipboard::new()),
+            pending_clipboard_sync: None,
             hooks: Vec::new(),
         }
     }
@@ -339,6 +342,12 @@ impl Editor {
     pub fn with_clipboard(mut self, clipboard: Box<dyn Clipboard>) -> Self {
         self.clipboard = clipboard;
         self
+    }
+
+    /// Drains the most recent text written to the clipboard so a GUI host (such as `egui-winit`
+    /// on Wayland/X11/macOS/Windows) can mirror it directly into the windowing system clipboard.
+    pub fn take_clipboard_sync(&mut self) -> Option<String> {
+        self.pending_clipboard_sync.take()
     }
 
     /// Enables or disables deferred async I/O / regex offloading (used by `VimrsApp` so the UI
@@ -487,6 +496,21 @@ impl Editor {
     pub fn handle_key(&mut self, key: KeyEvent) -> Result<(), EditorError> {
         let cur_mode = self.modal.mode();
 
+        // Spotlight command/search prompt (`:` / `/`) supports Ctrl+C and Ctrl+V in every mode.
+        if self.cmdline.active && key.modifiers.ctrl && !key.modifiers.alt {
+            match key.code {
+                KeyCode::Char('c') => {
+                    self.copy_cmdline();
+                    return Ok(());
+                }
+                KeyCode::Char('v') => {
+                    self.paste_clipboard_into_cmdline();
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
         // Standard (beginner-friendly, modeless) coding mode handles editing directly unless
         // the Spotlight command/search prompt (`:` / `/`) is currently open.
         if !self.config.editor.vim_mode {
@@ -498,6 +522,31 @@ impl Editor {
                 return res;
             }
             return self.handle_standard_key(key);
+        }
+
+        // Intuitive OS clipboard shortcuts in Vim mode (preserving Ctrl-V Visual Block in Normal):
+        // - Ctrl+C copies selection (or current line)
+        // - Ctrl+X cuts selection (or current line)
+        // - Ctrl+V pastes atomically in Insert/Visual mode (or when a mouse selection is active)
+        if !self.cmdline.active && key.modifiers.ctrl && !key.modifiers.alt {
+            match key.code {
+                KeyCode::Char('c') => {
+                    self.copy_selection();
+                    return Ok(());
+                }
+                KeyCode::Char('x') => {
+                    self.cut_selection();
+                    return Ok(());
+                }
+                KeyCode::Char('v')
+                    if matches!(cur_mode, Mode::Insert | Mode::Visual(_))
+                        || self.standard_selection.is_some() =>
+                {
+                    self.paste_clipboard();
+                    return Ok(());
+                }
+                _ => {}
+            }
         }
 
         // Vim Insert mode smart auto-pairs / auto-tag when enabled.
@@ -726,6 +775,7 @@ impl Editor {
             match outcome {
                 ModalOutcome::Handled | ModalOutcome::Noop => {}
                 ModalOutcome::ClipboardWrite(text) => {
+                    self.pending_clipboard_sync = Some(text.clone());
                     if let Err(err) = self.clipboard.set_text(&text) {
                         self.set_error(format!("clipboard write failed: {err}"));
                     }
@@ -1332,11 +1382,7 @@ impl Editor {
     /// Inserts arbitrary text (e.g. an accepted GitHub Copilot inline completion) atomically at
     /// the active cursor.
     pub fn insert_text_at_cursor(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        self.replace_selection_or_insert(&normalized);
+        self.paste_text(text);
     }
 
     /// Returns the active selected half-open buffer [`Range`] without copying any selected text.
@@ -1591,17 +1637,68 @@ impl Editor {
 
     /// Copies arbitrary `text` to the configured clipboard backend and updates the status notice.
     pub fn copy_text_to_clipboard(&mut self, text: &str) {
-        if let Err(err) = self.clipboard.set_text(text) {
-            self.set_error(format!("Copy failed: {err}"));
-        } else {
-            self.set_info("Copied to clipboard".to_owned());
+        self.write_clipboard_text(text.to_owned(), "Copied to clipboard");
+    }
+
+    /// Copies the active command/search bar text (`:` / `/`) to the system clipboard.
+    pub fn copy_cmdline(&mut self) {
+        if !self.cmdline.active || self.cmdline.text.is_empty() {
+            return;
+        }
+        let text = self.cmdline.text.clone();
+        self.write_clipboard_text(text, "Copied to clipboard");
+    }
+
+    /// Pastes single-line `text` into the active command/search bar (`:` / `/`) in one batch,
+    /// triggering incremental search preview at most once.
+    pub fn paste_into_cmdline(&mut self, text: &str) {
+        const MAX_CMDLINE_PASTE_CHARS: usize = 4096;
+        if !self.cmdline.active || text.is_empty() {
+            return;
+        }
+        let mut added = false;
+        for ch in text.chars().take(MAX_CMDLINE_PASTE_CHARS) {
+            if ch == '\r' || ch == '\n' {
+                if !self.cmdline.text.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            if !ch.is_control() {
+                self.cmdline.text.push(ch);
+                added = true;
+            }
+        }
+        if added {
+            self.cmdline.cursor_col = grapheme_count(&self.cmdline.text);
+            self.update_incremental_search_preview();
         }
     }
 
-    /// Copies the active selection (or current line if nothing is selected) to the system clipboard.
-    pub fn copy_selection(&mut self) {
+    /// Reads plain text from the system clipboard and pastes it into the active command/search bar.
+    pub fn paste_clipboard_into_cmdline(&mut self) {
+        if !self.cmdline.active {
+            return;
+        }
+        match self.clipboard.get_text() {
+            Ok(text) => self.paste_into_cmdline(&text),
+            Err(err) => self.set_error(format!("Paste failed: {err}")),
+        }
+    }
+
+    fn write_clipboard_text(&mut self, text: String, notice: &str) {
+        self.modal.registers_mut().set_clipboard_cache(text.clone());
+        self.pending_clipboard_sync = Some(text.clone());
+        if let Err(err) = self.clipboard.set_text(&text) {
+            self.set_error(format!("Copy failed: {err}"));
+        } else {
+            self.set_info(notice.to_owned());
+        }
+    }
+
+    fn selected_or_line_text(&self, sel: Option<Selection>) -> String {
         let buf_idx = self.active_buffer_index();
-        let text = if let Some(sel) = self.visual_selection() {
+        if let Some(sel) = sel {
             let range = selection_to_half_open_range(&self.buffers[buf_idx], sel);
             let s = self.buffers[buf_idx].pos_to_byte(range.start);
             let e = self.buffers[buf_idx].pos_to_byte(range.end);
@@ -1611,22 +1708,51 @@ impl Editor {
             let mut s = self.buffers[buf_idx].line_text(line).unwrap_or_default();
             s.push('\n');
             s
-        };
-        if let Err(err) = self.clipboard.set_text(&text) {
-            self.set_error(format!("Copy failed: {err}"));
-        } else {
-            self.set_info("Copied to clipboard".to_owned());
         }
+    }
+
+    /// Copies the active selection (or current line if nothing is selected) to the system clipboard.
+    pub fn copy_selection(&mut self) {
+        let sel = self.visual_selection();
+        let text = self.selected_or_line_text(sel);
+        if matches!(self.modal.mode(), Mode::Visual(_)) {
+            let prev = self.modal.mode();
+            let next = if self.config.editor.vim_mode {
+                Mode::Normal
+            } else {
+                Mode::Insert
+            };
+            self.modal.set_mode(next);
+            self.emit_event(&EditorEvent::ModeChanged {
+                from: prev,
+                to: next,
+            });
+        }
+        self.write_clipboard_text(text, "Copied to clipboard");
     }
 
     /// Cuts the active selection (or current line) to the system clipboard.
     pub fn cut_selection(&mut self) {
-        self.copy_selection();
+        let sel = self.visual_selection();
+        let text = self.selected_or_line_text(sel);
         let buf_idx = self.active_buffer_index();
         let cursor_before = self.active_window().cursor.pos;
-        if let Some(sel) = self.visual_selection() {
+        if let Some(sel) = sel {
             let range = selection_to_half_open_range(&self.buffers[buf_idx], sel);
             self.standard_selection = None;
+            if matches!(self.modal.mode(), Mode::Visual(_)) {
+                let prev = self.modal.mode();
+                let next = if self.config.editor.vim_mode {
+                    Mode::Normal
+                } else {
+                    Mode::Insert
+                };
+                self.modal.set_mode(next);
+                self.emit_event(&EditorEvent::ModeChanged {
+                    from: prev,
+                    to: next,
+                });
+            }
             let tx = Transaction::single(Edit::delete(range), cursor_before, range.start);
             self.apply_coding_transaction(tx);
         } else {
@@ -1648,6 +1774,17 @@ impl Editor {
             let tx = Transaction::single(Edit::delete(range), cursor_before, range.start);
             self.apply_coding_transaction(tx);
         }
+        self.write_clipboard_text(text, "Cut to clipboard");
+    }
+
+    /// Pastes `text` atomically at the cursor (replacing any active Standard or Visual selection)
+    /// as a single undoable [`Transaction`].
+    pub fn paste_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let normalized = normalize_line_endings(text);
+        self.replace_selection_or_insert(&normalized);
     }
 
     /// Pastes text from the system clipboard at the cursor (replacing any active selection).
@@ -1659,11 +1796,7 @@ impl Editor {
                 return;
             }
         };
-        if text.is_empty() {
-            return;
-        }
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        self.replace_selection_or_insert(&normalized);
+        self.paste_text(&text);
     }
 
     /// Undoes the last transaction in the active buffer.
@@ -3495,11 +3628,28 @@ impl Editor {
     fn replace_selection_or_insert(&mut self, replacement: &str) {
         let buf_idx = self.active_buffer_index();
         let cursor_before = self.active_window().cursor.pos;
-        let range = if let Some(sel) = self.standard_selection.take() {
+        let active_sel = self
+            .standard_selection
+            .take()
+            .or_else(|| self.modal.visual_selection(cursor_before));
+        let range = if let Some(sel) = active_sel {
             selection_to_half_open_range(&self.buffers[buf_idx], sel)
         } else {
             Range::new(cursor_before, cursor_before)
         };
+        if matches!(self.modal.mode(), Mode::Visual(_)) {
+            let prev = self.modal.mode();
+            let next = if self.config.editor.vim_mode {
+                Mode::Normal
+            } else {
+                Mode::Insert
+            };
+            self.modal.set_mode(next);
+            self.emit_event(&EditorEvent::ModeChanged {
+                from: prev,
+                to: next,
+            });
+        }
         let cursor_after = position_after_insert(range.start, replacement);
         let tx = Transaction::single(
             Edit::replace(range, replacement.to_owned()),
@@ -3971,6 +4121,13 @@ impl Editor {
         }
         self.ensure_active_cursor_visible();
     }
+}
+
+fn normalize_line_endings(text: &str) -> Cow<'_, str> {
+    if !text.contains('\r') {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
 fn selection_to_half_open_range(buffer: &Buffer, sel: Selection) -> Range {
@@ -4493,7 +4650,67 @@ mod tests {
     fn copy_text_to_clipboard_round_trips_through_clipboard() {
         let mut ed = Editor::with_text("");
         ed.copy_text_to_clipboard("fn hello() {}");
+        assert_eq!(
+            ed.take_clipboard_sync().as_deref(),
+            Some("fn hello() {}")
+        );
+        assert_eq!(ed.take_clipboard_sync(), None);
         ed.paste_clipboard();
         assert_eq!(ed.active_buffer().text(), "fn hello() {}");
+    }
+
+    #[test]
+    fn vim_mode_ctrl_c_ctrl_x_ctrl_v_and_cmdline_paste_work_atomically() {
+        let mut ed = Editor::with_text("alpha beta gamma\n");
+        // Visual select "alpha" and press Ctrl+C -> copies and exits Visual mode.
+        ed.handle_keys("vllll").expect("visual select");
+        ed.handle_key(KeyEvent::ctrl('c')).expect("ctrl+c");
+        assert_eq!(ed.mode(), Mode::Normal);
+        assert_eq!(ed.take_clipboard_sync().as_deref(), Some("alpha"));
+
+        // Visual select "alpha" and paste directly -> replaces atomically in 1 transaction.
+        ed.handle_keys("0vllll").expect("visual select alpha");
+        ed.paste_text("สวัสดี\r\nโลก");
+        assert_eq!(ed.mode(), Mode::Normal);
+        assert_eq!(ed.active_buffer().text(), "สวัสดี\nโลก beta gamma\n");
+
+        // Single undo restores the entire buffer prior to paste.
+        ed.undo_active();
+        assert_eq!(ed.active_buffer().text(), "alpha beta gamma\n");
+
+        // Visual cut with Ctrl+X deletes selection and syncs clipboard.
+        ed.handle_keys("0vllll").expect("visual select alpha");
+        ed.handle_key(KeyEvent::ctrl('x')).expect("ctrl+x");
+        assert_eq!(ed.mode(), Mode::Normal);
+        assert_eq!(ed.take_clipboard_sync().as_deref(), Some("alpha"));
+        assert_eq!(ed.active_buffer().text(), " beta gamma\n");
+
+        // Command line paste & copy (`/` search).
+        ed.open_search_prompt();
+        ed.paste_into_cmdline("beta\nignored_second_line");
+        assert_eq!(ed.cmdline().text, "beta");
+        ed.handle_key(KeyEvent::ctrl('c')).expect("copy cmdline");
+        assert_eq!(ed.take_clipboard_sync().as_deref(), Some("beta"));
+    }
+
+    #[test]
+    fn standard_mode_ctrl_c_v_x_round_trip_and_single_undo() {
+        let mut cfg = Config::default();
+        cfg.editor.vim_mode = false;
+        cfg.editor.auto_pairs = true;
+        let mut ed = Editor::from_config_and_buffer(cfg, Buffer::from_text(BufferId(1), "hello world\n"));
+
+        // Select all -> Ctrl+C -> syncs clipboard.
+        ed.handle_key(KeyEvent::ctrl('a')).expect("ctrl+a");
+        ed.handle_key(KeyEvent::ctrl('c')).expect("ctrl+c");
+        assert_eq!(ed.take_clipboard_sync().as_deref(), Some("hello world\n"));
+
+        // Paste text containing brackets/quotes directly -> NOT mangled by auto_pairs.
+        ed.paste_text("if (x) { \"ok\" }");
+        assert_eq!(ed.active_buffer().text(), "if (x) { \"ok\" }");
+
+        // Single Ctrl+Z restores original buffer.
+        ed.handle_key(KeyEvent::ctrl('z')).expect("ctrl+z");
+        assert_eq!(ed.active_buffer().text(), "hello world\n");
     }
 }

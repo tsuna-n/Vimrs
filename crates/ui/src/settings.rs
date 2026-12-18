@@ -1,4 +1,4 @@
-//! Interactive macOS-style Settings sheet synced live with Neovim `:set`, `config.toml`,
+//! Interactive Vimrs Settings dialog synced live with Neovim `:set`, `config.toml`,
 //! and Vimrs AI Code Assist preferences.
 //!
 //! Painted directly with `egui::Painter` primitives for zero persistent widget overhead.
@@ -233,12 +233,12 @@ pub fn paint_settings_panel_tabbed(
         ppp,
     );
 
-    for (expand, alpha) in [(10.0, 14_u8), (5.0, 22_u8), (2.0, 28_u8)] {
+    for (expand, alpha) in [(6.0, 14_u8), (3.0, 22_u8)] {
         painter.rect_filled(
             card_rect
                 .expand(expand)
                 .translate(Vec2::new(0.0, expand * 0.45)),
-            CornerRadius::same(14),
+            CornerRadius::same(10),
             Color32::from_rgba_unmultiplied(0, 0, 0, alpha),
         );
     }
@@ -251,10 +251,10 @@ pub fn paint_settings_panel_tabbed(
     let muted = palette.text_muted;
     let accent = palette.accent;
 
-    painter.rect_filled(card_rect, CornerRadius::same(12), card_bg);
+    painter.rect_filled(card_rect, CornerRadius::same(8), card_bg);
     painter.rect_stroke(
         card_rect,
-        CornerRadius::same(12),
+        CornerRadius::same(8),
         Stroke::new(1.0 / ppp, palette.border_strong),
         StrokeKind::Inside,
     );
@@ -530,13 +530,14 @@ fn paint_editor_tab_body(
     y += 22.0;
 
     let presets = [
-        ("macos-dark", "macOS Dark"),
-        ("macos-light", "macOS Light"),
-        ("classic-dark", "Classic"),
+        ("vimrs-dark", "macos-dark", "Vimrs Dark"),
+        ("vimrs-light", "macos-light", "Vimrs Light"),
+        ("classic-dark", "classic-dark", "Classic"),
     ];
     let mut px = card_rect.min.x + 20.0;
-    for (id, label) in presets {
-        let active = theme.name.eq_ignore_ascii_case(id);
+    for (id, legacy_alias, label) in presets {
+        let active = theme.name.eq_ignore_ascii_case(id)
+            || theme.name.eq_ignore_ascii_case(legacy_alias);
         let btn_rect = snap_rect_to_pixels(
             Rect::from_min_size(Pos2::new(px, y), Vec2::new(98.0, 26.0)),
             ppp,
@@ -549,11 +550,11 @@ fn paint_editor_tab_body(
         } else {
             sub_bg
         };
-        painter.rect_filled(btn_rect, CornerRadius::same(6), bg);
+        painter.rect_filled(btn_rect, CornerRadius::same(5), bg);
         if !active {
             painter.rect_stroke(
                 btn_rect,
-                CornerRadius::same(6),
+                CornerRadius::same(5),
                 Stroke::new(1.0 / ppp, border),
                 StrokeKind::Inside,
             );

@@ -252,7 +252,9 @@ impl ExtensionsPanel {
                         self.search_query.pop();
                     }
                 }
-                egui::Event::Text(text) | egui::Event::Ime(egui::ImeEvent::Commit(text))
+                egui::Event::Text(text)
+                | egui::Event::Ime(egui::ImeEvent::Commit(text))
+                | egui::Event::Paste(text)
                     if self.tab == ExtensionsTab::Marketplace =>
                 {
                     for ch in text.chars() {
@@ -444,7 +446,7 @@ impl ExtensionsPanel {
         }
     }
 
-    /// Paints the macOS-styled Extensions sheet centered inside `viewport_rect`.
+    /// Paints the Extensions & VS Code Themes dialog centered inside `viewport_rect`.
     #[must_use]
     pub fn paint(
         &mut self,
@@ -472,13 +474,13 @@ impl ExtensionsPanel {
             ppp,
         );
 
-        // Layered macOS sheet shadow.
-        for (expand, alpha) in [(10.0, 14_u8), (5.0, 22_u8), (2.0, 28_u8)] {
+        // Crisp dialog shadow.
+        for (expand, alpha) in [(6.0, 14_u8), (3.0, 22_u8)] {
             painter.rect_filled(
                 card_rect
                     .expand(expand)
                     .translate(Vec2::new(0.0, expand * 0.45)),
-                CornerRadius::same(14),
+                CornerRadius::same(10),
                 with_alpha(palette.shadow_color, alpha),
             );
         }
@@ -496,10 +498,10 @@ impl ExtensionsPanel {
         let success_col = palette.success;
         let error_col = palette.danger;
 
-        painter.rect_filled(card_rect, CornerRadius::same(12), card_bg);
+        painter.rect_filled(card_rect, CornerRadius::same(8), card_bg);
         painter.rect_stroke(
             card_rect,
-            CornerRadius::same(12),
+            CornerRadius::same(8),
             Stroke::new(1.0 / ppp, palette.border_strong),
             StrokeKind::Inside,
         );

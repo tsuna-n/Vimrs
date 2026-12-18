@@ -1,4 +1,4 @@
-//! Floating macOS HUD overlay for quick keyboard/mouse shortcuts.
+//! Floating shortcuts cheat-sheet dialog for quick keyboard and mouse reference.
 //!
 //! Painted purely with `egui::Painter` primitives so it adds zero persistent memory overhead.
 
@@ -17,7 +17,7 @@ const EDITING_SHORTCUT_ITEMS: &[(&str, &str)] = &[
     ("Ctrl+/ · Ctrl+D", "Toggle comment · Duplicate line"),
     ("Tab / Shift+Tab", "Indent / Dedent selected lines"),
     ("Mouse Drag / Dbl-Click", "Select text / Select word"),
-    ("Ctrl+Shift+P / :", "Spotlight Command Palette"),
+    ("Ctrl+Shift+P / :", "Command Palette"),
     ("F2 / Shift+Wheel", "File Sidebar / Horizontal scroll"),
     ("Vim: h/u/j/k · l · Space", "Move · Undo · Leader + Thai"),
 ];
@@ -78,13 +78,13 @@ pub fn paint_help_overlay(
         ppp,
     );
 
-    // Soft layered drop shadow.
-    for (expand, alpha) in [(10.0, 14_u8), (5.0, 22_u8), (2.0, 28_u8)] {
+    // Crisp layered shadow.
+    for (expand, alpha) in [(6.0, 14_u8), (3.0, 22_u8)] {
         painter.rect_filled(
             card_rect
                 .expand(expand)
                 .translate(Vec2::new(0.0, expand * 0.45)),
-            CornerRadius::same(14),
+            CornerRadius::same(10),
             with_alpha(palette.shadow_color, alpha),
         );
     }
@@ -94,10 +94,10 @@ pub fn paint_help_overlay(
     let fg = palette.text_primary;
     let muted = palette.text_muted;
 
-    painter.rect_filled(card_rect, CornerRadius::same(12), card_bg);
+    painter.rect_filled(card_rect, CornerRadius::same(8), card_bg);
     painter.rect_stroke(
         card_rect,
-        CornerRadius::same(12),
+        CornerRadius::same(8),
         Stroke::new(1.0 / ppp, border),
         StrokeKind::Inside,
     );

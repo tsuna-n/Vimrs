@@ -1,7 +1,7 @@
-//! Cohesive macOS Sequoia design system and `egui` visual synchronization for Vimrs AI panels.
+//! Cohesive Vimrs Workbench design system and `egui` visual synchronization.
 //!
-//! Derives elevated surfaces, semantic status colors, diff tints, and native-feeling `egui`
-//! widget visuals directly from Vimrs's active [`Theme`] (`macos-dark`, `macos-light`,
+//! Derives elevated surfaces, semantic status colors, diff tints, and crisp native `egui`
+//! widget visuals directly from Vimrs's active [`Theme`] (`vimrs-dark`, `vimrs-light`,
 //! `classic-dark`, or any installed VS Code theme).
 
 use std::time::Duration;
@@ -244,7 +244,7 @@ impl AiPalette {
 ///
 /// Call whenever the active theme changes (or on startup) so stock `egui` widgets (`ScrollArea`,
 /// `TextEdit`, `Window`, `ComboBox`, `Button`, `SelectableLabel`, selection highlight, shadows)
-/// blend seamlessly with Vimrs's macOS Sequoia chrome in both dark and light themes.
+/// blend seamlessly with the Vimrs Workbench chrome in both dark and light themes.
 pub fn apply_egui_theme_visuals(ctx: &egui::Context, theme: &Theme) {
     let p = AiPalette::from_theme(theme);
     let mut visuals = if p.is_light {
@@ -256,16 +256,16 @@ pub fn apply_egui_theme_visuals(ctx: &egui::Context, theme: &Theme) {
     visuals.panel_fill = p.surface_bg;
     visuals.window_fill = p.elevated_bg;
     visuals.window_stroke = Stroke::new(1.0_f32, p.border_strong);
-    visuals.window_corner_radius = CornerRadius::same(12);
+    visuals.window_corner_radius = CornerRadius::same(8);
     visuals.window_shadow = egui::epaint::Shadow {
-        offset: [0, 8],
-        blur: 20,
+        offset: [0, 6],
+        blur: 16,
         spread: 0,
         color: p.shadow_color,
     };
     visuals.popup_shadow = egui::epaint::Shadow {
         offset: [0, 4],
-        blur: 12,
+        blur: 10,
         spread: 0,
         color: p.shadow_color,
     };
@@ -285,33 +285,33 @@ pub fn apply_egui_theme_visuals(ctx: &egui::Context, theme: &Theme) {
     visuals.widgets.noninteractive.weak_bg_fill = p.card_bg;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(4);
 
     visuals.widgets.inactive.bg_fill = p.pill_bg;
     visuals.widgets.inactive.weak_bg_fill = p.pill_bg;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(7);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(5);
 
     visuals.widgets.hovered.bg_fill = p.hover_bg;
     visuals.widgets.hovered.weak_bg_fill = p.hover_bg;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.border_strong);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(7);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(5);
     visuals.widgets.hovered.expansion = 0.0;
 
     visuals.widgets.active.bg_fill = p.pill_active_bg;
     visuals.widgets.active.weak_bg_fill = p.pill_active_bg;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
-    visuals.widgets.active.corner_radius = CornerRadius::same(7);
+    visuals.widgets.active.corner_radius = CornerRadius::same(5);
     visuals.widgets.active.expansion = 0.0;
 
     visuals.widgets.open.bg_fill = p.elevated_bg;
     visuals.widgets.open.weak_bg_fill = p.pill_active_bg;
     visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.accent);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
-    visuals.widgets.open.corner_radius = CornerRadius::same(7);
+    visuals.widgets.open.corner_radius = CornerRadius::same(5);
 
     ctx.style_mut(|style| {
         style.visuals = visuals;

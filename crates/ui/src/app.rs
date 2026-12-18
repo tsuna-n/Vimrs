@@ -1,4 +1,4 @@
-//! Top-level `eframe::App` driving [`vimrs::Editor`] with a macOS-inspired, low-RAM UI.
+//! Top-level `eframe::App` driving [`vimrs::Editor`] with a modern, low-RAM workbench UI.
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -38,6 +38,9 @@ use crate::grid::{
 use crate::icons::{
     paint_copy_icon, paint_insert_icon, paint_search_icon, paint_settings_icon, paint_sparkle_icon,
 };
+use crate::activity_bar::{
+    paint_activity_bar, ActivityBarAction, ActivityBarInput, ACTIVITY_BAR_WIDTH,
+};
 use crate::input::extract_key_events;
 use crate::overlay::paint_help_overlay;
 use crate::runcode::spawn_runcode_async;
@@ -64,16 +67,16 @@ const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
 /// Minimum window dimensions in logical pixels.
 const MIN_WINDOW_SIZE: [f32; 2] = [480.0, 320.0];
 
-/// Slim macOS status bar height in logical pixels.
+/// Slim workbench status bar height in logical pixels.
 const STATUSBAR_HEIGHT: f32 = 26.0;
 
-/// Outer resize border thickness in logical pixels for the borderless macOS-style window.
+/// Outer resize border thickness in logical pixels for the borderless window.
 const RESIZE_EDGE_PX: f32 = 5.0;
 
 /// Debounce interval before firing a local-CLI inline completion fallback after typing.
 const LOCAL_INLINE_DEBOUNCE: Duration = Duration::from_millis(650);
 
-/// Width of the floating macOS-styled editor context menu in logical pixels.
+/// Width of the floating editor context menu in logical pixels.
 const CONTEXT_MENU_WIDTH: f32 = 244.0;
 
 /// Row height inside the floating editor context menu in logical pixels.
@@ -205,21 +208,24 @@ impl ChromeLayout {
     }
 }
 
-/// Computed macOS-style layout bands: unified topbar, optional sidebar, split canvas, and slim footer.
+/// Computed workbench layout bands: top header/tabs, left activity rail, optional sidebar,
+/// split editor canvas, and slim footer status bar.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MacChromeLayout {
-    /// Top unified macOS titlebar, tabs, and toolbar strip.
+    /// Top workbench titlebar, connected tabs, primary actions, and window controls.
     pub topbar_rect: egui::Rect,
+    /// Slim far-left vertical activity rail (`None` on ultra-narrow viewports).
+    pub activity_bar_rect: Option<egui::Rect>,
     /// Optional left file-explorer sidebar rectangle (`None` when collapsed).
     pub sidebar_rect: Option<egui::Rect>,
     /// Main editor split-pane canvas rectangle.
     pub splits_rect: egui::Rect,
-    /// Bottom slim macOS status bar rectangle.
+    /// Bottom slim status bar rectangle.
     pub statusline_rect: egui::Rect,
 }
 
 impl MacChromeLayout {
-    /// Partitions `total_rect` into unified topbar, optional sidebar, splits canvas, and status bar.
+    /// Partitions `total_rect` into topbar, activity rail, optional sidebar, splits canvas, and status bar.
     #[must_use]
     pub fn compute(total_rect: egui::Rect, sidebar_open: bool, pixels_per_point: f32) -> Self {
         let top_h =
@@ -242,19 +248,32 @@ impl MacChromeLayout {
             total_rect.max,
         );
 
-        let (sidebar_rect, splits_min_x) = if sidebar_open && total_rect.width() > 380.0 {
+        let (activity_bar_rect, after_rail_x) = if total_rect.width() > 360.0 {
+            let rail_w = snap_to_pixel(ACTIVITY_BAR_WIDTH, pixels_per_point);
+            let rail_max_x = snap_to_pixel(total_rect.min.x + rail_w, pixels_per_point);
+            let rail = egui::Rect::from_min_max(
+                egui::Pos2::new(total_rect.min.x, content_top),
+                egui::Pos2::new(rail_max_x, status_top),
+            );
+            (Some(rail), rail_max_x)
+        } else {
+            (None, total_rect.min.x)
+        };
+
+        let (sidebar_rect, splits_min_x) = if sidebar_open && total_rect.width() > 420.0 {
+            let remaining_w = (total_rect.max.x - after_rail_x).max(0.0);
             let sb_w = snap_to_pixel(
-                SIDEBAR_WIDTH.min(total_rect.width() * 0.35),
+                SIDEBAR_WIDTH.min(remaining_w * 0.38),
                 pixels_per_point,
             );
-            let sb_max_x = snap_to_pixel(total_rect.min.x + sb_w, pixels_per_point);
+            let sb_max_x = snap_to_pixel(after_rail_x + sb_w, pixels_per_point);
             let sb = egui::Rect::from_min_max(
-                egui::Pos2::new(total_rect.min.x, content_top),
+                egui::Pos2::new(after_rail_x, content_top),
                 egui::Pos2::new(sb_max_x, status_top),
             );
             (Some(sb), sb_max_x)
         } else {
-            (None, total_rect.min.x)
+            (None, after_rail_x)
         };
 
         let splits_rect = egui::Rect::from_min_max(
@@ -264,6 +283,7 @@ impl MacChromeLayout {
 
         Self {
             topbar_rect,
+            activity_bar_rect,
             sidebar_rect,
             splits_rect,
             statusline_rect,
@@ -622,6 +642,14 @@ enum EditorContextAction {
     OpenCommandPalette,
 }
 
+/// High-level OS clipboard action extracted from `egui::Event::{Copy, Cut, Paste}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ClipboardAction {
+    Copy,
+    Cut,
+    Paste(String),
+}
+
 fn extract_gui_shortcuts(
     events: &[egui::Event],
     vim_mode: bool,
@@ -773,19 +801,19 @@ fn paint_editor_context_menu(
     let ppp = painter.pixels_per_point().max(1.0);
     let menu_rect = editor_context_menu_rect(anchor, viewport, ppp);
 
-    for (expand, alpha) in [(6.0, 14_u8), (3.0, 22_u8), (1.0, 30_u8)] {
+    for (expand, alpha) in [(4.0, 14_u8), (2.0, 22_u8)] {
         painter.rect_filled(
             menu_rect
                 .expand(expand)
                 .translate(egui::Vec2::new(0.0, expand * 0.4)),
-            egui::CornerRadius::same(10),
+            egui::CornerRadius::same(8),
             with_alpha(palette.shadow_color, alpha),
         );
     }
-    painter.rect_filled(menu_rect, egui::CornerRadius::same(9), palette.elevated_bg);
+    painter.rect_filled(menu_rect, egui::CornerRadius::same(7), palette.elevated_bg);
     painter.rect_stroke(
         menu_rect,
-        egui::CornerRadius::same(9),
+        egui::CornerRadius::same(7),
         egui::Stroke::new(1.0 / ppp, palette.border_strong),
         egui::StrokeKind::Inside,
     );
@@ -1178,9 +1206,9 @@ impl VimrsApp {
         if has_user_or_project_config {
             config.theme = config.resolved_theme();
         } else {
-            // Default GUI look: beginner-friendly macOS Dark coding editor out of the box.
-            config.theme = Theme::macos_dark();
-            config.editor.theme = String::from("macos-dark");
+            // Default GUI look: modern Vimrs Obsidian Slate Dark coding workbench.
+            config.theme = Theme::vimrs_dark();
+            config.editor.theme = String::from("vimrs-dark");
             config.editor.vim_mode = false;
             config.editor.auto_pairs = true;
             config.editor.auto_tag = true;
@@ -1190,7 +1218,8 @@ impl VimrsApp {
         }
 
         let preferred_font = config.editor.font_family.clone();
-        let mut editor = Editor::new(config).with_clipboard(Box::new(SystemClipboard::new()));
+        let mut editor =
+            Editor::new(config).with_clipboard(Box::new(SystemClipboard::new_for_gui()));
 
         for path in &files {
             if let Err(err) = editor.open_file(path) {
@@ -1341,9 +1370,9 @@ impl VimrsApp {
 
     fn toggle_theme(&mut self) {
         let next = if self.editor.theme().is_light() {
-            Theme::macos_dark()
+            Theme::vimrs_dark()
         } else {
-            Theme::macos_light()
+            Theme::vimrs_light()
         };
         self.editor.set_theme(next);
     }
@@ -1578,9 +1607,15 @@ impl VimrsApp {
                 }
             }
             CodeAssistAction::Copy(text) => {
-                ctx.copy_text(text.clone());
                 self.editor.copy_text_to_clipboard(&text);
+                self.flush_clipboard_sync(ctx);
             }
+        }
+    }
+
+    fn flush_clipboard_sync(&mut self, ctx: &egui::Context) {
+        if let Some(text) = self.editor.take_clipboard_sync() {
+            ctx.copy_text(text);
         }
     }
 
@@ -1604,9 +1639,11 @@ impl VimrsApp {
             EditorContextAction::Copy => {
                 self.editor_context_menu = None;
                 self.editor.copy_selection();
+                self.flush_clipboard_sync(ctx);
             }
             EditorContextAction::Paste => {
                 self.editor_context_menu = None;
+                self.clear_all_inline_suggestions();
                 self.editor.paste_clipboard();
             }
             EditorContextAction::OpenCommandPalette => {
@@ -2696,11 +2733,12 @@ impl VimrsApp {
                 let current_mode = self.editor.mode();
                 let is_vim_mode = self.editor.is_vim_mode();
                 let cmdline_active = self.editor.cmdline().active;
+                let has_selection = self.editor.visual_selection().is_some();
                 let (
                     gui_shortcuts,
                     remaining_events,
                     key_events,
-                    standard_clipboard,
+                    clipboard_actions,
                     primary_click,
                     secondary_click,
                     middle_click,
@@ -2714,27 +2752,29 @@ impl VimrsApp {
                     let (shortcuts, remaining_events) =
                         extract_gui_shortcuts(&input.events, is_vim_mode);
                     let mut keys = extract_key_events(&remaining_events);
-                    let mut standard_clipboard: Vec<Option<String>> = Vec::new();
+                    let mut clipboard_actions: Vec<ClipboardAction> = Vec::new();
+                    let is_non_mac_ctrl = input.modifiers.ctrl && !input.modifiers.mac_cmd;
 
-                    if !is_vim_mode && !cmdline_active {
-                        for ev in &remaining_events {
-                            match ev {
-                                egui::Event::Copy => standard_clipboard.push(None),
-                                egui::Event::Cut => {
-                                    standard_clipboard.push(Some(String::from("\0CUT")))
+                    for ev in &remaining_events {
+                        match ev {
+                            egui::Event::Copy => clipboard_actions.push(ClipboardAction::Copy),
+                            egui::Event::Cut => clipboard_actions.push(ClipboardAction::Cut),
+                            egui::Event::Paste(text) => {
+                                // Preserve Vim Normal-mode `Ctrl-V` (Visual Block) on Linux/Windows
+                                // when no selection is active; paste atomically everywhere else.
+                                if is_vim_mode
+                                    && !cmdline_active
+                                    && is_non_mac_ctrl
+                                    && !has_selection
+                                    && matches!(current_mode, Mode::Normal)
+                                {
+                                    keys.push(KeyEvent::ctrl('v'));
+                                } else {
+                                    clipboard_actions.push(ClipboardAction::Paste(text.clone()));
                                 }
-                                egui::Event::Paste(text) => {
-                                    standard_clipboard.push(Some(text.clone()))
-                                }
-                                _ => {}
                             }
+                            _ => {}
                         }
-                    } else {
-                        keys.extend(synthesize_clipboard_events(
-                            &remaining_events,
-                            input.modifiers,
-                            current_mode,
-                        ));
                     }
 
                     let mut primary_click = None;
@@ -2791,7 +2831,7 @@ impl VimrsApp {
                         shortcuts,
                         remaining_events,
                         keys,
-                        standard_clipboard,
+                        clipboard_actions,
                         primary_click,
                         secondary_click,
                         middle_click,
@@ -2998,11 +3038,28 @@ impl VimrsApp {
                     match self.active_modal {
                         ActiveModal::Extensions | ActiveModal::Help | ActiveModal::Settings => {}
                         ActiveModal::None => {
-                            for clip_ev in standard_clipboard {
-                                match clip_ev {
-                                    None => self.editor.copy_selection(),
-                                    Some(s) if s == "\0CUT" => self.editor.cut_selection(),
-                                    Some(_) => self.editor.paste_clipboard(),
+                            for clip_ev in clipboard_actions {
+                                if self.editor.cmdline().active {
+                                    match clip_ev {
+                                        ClipboardAction::Copy | ClipboardAction::Cut => {
+                                            self.editor.copy_cmdline();
+                                        }
+                                        ClipboardAction::Paste(text) => {
+                                            self.editor.paste_into_cmdline(&text);
+                                        }
+                                    }
+                                } else {
+                                    match clip_ev {
+                                        ClipboardAction::Copy => self.editor.copy_selection(),
+                                        ClipboardAction::Cut => {
+                                            self.clear_all_inline_suggestions();
+                                            self.editor.cut_selection();
+                                        }
+                                        ClipboardAction::Paste(text) => {
+                                            self.clear_all_inline_suggestions();
+                                            self.editor.paste_text(&text);
+                                        }
+                                    }
                                 }
                             }
                             for key in key_events {
@@ -3101,6 +3158,7 @@ impl VimrsApp {
                                     break;
                                 }
                             }
+                            self.flush_clipboard_sync(ctx);
 
                             // Refresh symbol/Web autocomplete & schedule inline AI suggestions.
                             let buf = self.editor.active_buffer();
@@ -3231,6 +3289,7 @@ impl VimrsApp {
                             primary_pressed_pos
                         },
                         window_focused,
+                        is_maximized: self.is_maximized,
                         sidebar_open: self.sidebar_open,
                         active_dirty,
                         help_open: self.active_modal == ActiveModal::Help,
@@ -3299,7 +3358,53 @@ impl VimrsApp {
                     }
                 }
 
-                // 11. Paint optional lazy-loaded macOS file explorer sidebar.
+                // 10b. Paint slim left workbench Activity Rail.
+                if let Some(rail_rect) = chrome.activity_bar_rect {
+                    let rail_resp = paint_activity_bar(
+                        painter,
+                        rail_rect,
+                        self.editor.theme(),
+                        ActivityBarInput {
+                            hover_pos,
+                            primary_click: if overlay_blocks_chrome || edge_resize.is_some() {
+                                None
+                            } else {
+                                primary_click
+                            },
+                            sidebar_open: self.sidebar_open,
+                            cmdline_active: self.editor.cmdline().active,
+                            extensions_open: self.active_modal == ActiveModal::Extensions,
+                            settings_open: self.active_modal == ActiveModal::Settings,
+                            help_open: self.active_modal == ActiveModal::Help,
+                        },
+                    );
+                    if rail_resp.hovering_clickable {
+                        cursor_icon = egui::CursorIcon::PointingHand;
+                    }
+                    if rail_resp.tooltip.is_some() {
+                        active_tooltip = rail_resp.tooltip;
+                    }
+                    match rail_resp.action {
+                        ActivityBarAction::None => {}
+                        ActivityBarAction::ToggleSidebar => self.toggle_sidebar(),
+                        ActivityBarAction::OpenSearch => self.editor.open_search_prompt(),
+                        ActivityBarAction::SplitVertical => self.editor.split_vertical(),
+                        ActivityBarAction::OpenCommandPalette => self.editor.open_command_prompt(),
+                        ActivityBarAction::ToggleExtensions => {
+                            self.toggle_modal(ActiveModal::Extensions, ctx);
+                        }
+                        ActivityBarAction::ToggleTheme => self.toggle_theme(),
+                        ActivityBarAction::ToggleSettings => {
+                            self.sync_ai_settings_snapshot();
+                            self.toggle_modal(ActiveModal::Settings, ctx);
+                        }
+                        ActivityBarAction::ToggleHelp => {
+                            self.toggle_modal(ActiveModal::Help, ctx);
+                        }
+                    }
+                }
+
+                // 11. Paint optional lazy-loaded file explorer sidebar.
                 if let Some(sb_rect) = chrome.sidebar_rect {
                     let active_file_path = self.editor.active_buffer().path().map(PathBuf::from);
                     let theme_ref = self.editor.theme().clone();
@@ -3812,13 +3917,22 @@ mod tests {
         let total = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1280.0, 800.0));
         let closed = MacChromeLayout::compute(total, false, 2.0);
         assert!(closed.sidebar_rect.is_none());
+        let rail = closed
+            .activity_bar_rect
+            .expect("activity rail should be visible");
+        assert_eq!(rail.width(), ACTIVITY_BAR_WIDTH);
+        assert_eq!(rail.max.x, closed.splits_rect.min.x);
         assert_eq!(closed.topbar_rect.height(), TOPBAR_HEIGHT);
         assert_eq!(closed.statusline_rect.height(), STATUSBAR_HEIGHT);
         assert_eq!(closed.splits_rect.min.y, closed.topbar_rect.max.y);
         assert_eq!(closed.splits_rect.max.y, closed.statusline_rect.min.y);
 
         let open = MacChromeLayout::compute(total, true, 2.0);
+        let open_rail = open
+            .activity_bar_rect
+            .expect("activity rail should remain visible");
         let sb = open.sidebar_rect.expect("sidebar should be visible");
+        assert_eq!(sb.min.x, open_rail.max.x);
         assert_eq!(sb.width(), SIDEBAR_WIDTH);
         assert_eq!(sb.max.x, open.splits_rect.min.x);
         assert_eq!(sb.min.y, open.topbar_rect.max.y);
@@ -4295,5 +4409,73 @@ mod tests {
         // Ctrl+Shift+P (OpenCommandPalette) activates the command line.
         app.apply_gui_shortcut(GuiShortcut::OpenCommandPalette, &ctx);
         assert!(app.editor.cmdline().active);
+    }
+
+    #[test]
+    fn headless_gui_ctrl_c_syncs_host_clipboard_and_ctrl_v_uses_paste_payload_directly() {
+        let ctx = egui::Context::default();
+        let mut cfg = Config::default();
+        cfg.editor.vim_mode = false;
+        cfg.editor.auto_pairs = true;
+        let mut editor = Editor::new(cfg);
+        editor.insert_text_at_cursor("hello world");
+        editor.select_all();
+        let mut app = VimrsApp::new(editor);
+
+        let screen_rect =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1280.0, 800.0));
+        let raw_idle = || egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        };
+
+        // 1. egui::Event::Copy emits OutputCommand::CopyText so Wayland/OS clipboard stays in sync.
+        let mut copy_in = raw_idle();
+        copy_in.events.push(egui::Event::Copy);
+        let out = ctx.run(copy_in, |ctx| app.update_ui(ctx));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(text) if text == "hello world"
+            )),
+            "expected CopyText command with selected text, got: {:?}",
+            out.platform_output.commands
+        );
+
+        // 2. egui::Event::Paste(text) pastes its payload directly (even if editor clipboard differs)
+        //    and does not mangle brackets/quotes with auto_pairs.
+        let mut paste_in = raw_idle();
+        paste_in
+            .events
+            .push(egui::Event::Paste(String::from("fn ok() { \"สวัสดี\" }")));
+        let _ = ctx.run(paste_in, |ctx| app.update_ui(ctx));
+        assert_eq!(app.editor.active_buffer().text(), "fn ok() { \"สวัสดี\" }");
+
+        // 3. In Vim Insert mode, egui::Event::Paste also pastes atomically without auto_pairs corruption.
+        app.editor.set_vim_mode(true);
+        app.editor.handle_keys("o").expect("enter insert on new line");
+        let mut vim_paste = raw_idle();
+        vim_paste.modifiers = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..egui::Modifiers::NONE
+        };
+        vim_paste
+            .events
+            .push(egui::Event::Paste(String::from("let v = vec![1, 2];")));
+        let _ = ctx.run(vim_paste, |ctx| app.update_ui(ctx));
+        assert_eq!(
+            app.editor.active_buffer().text(),
+            "fn ok() { \"สวัสดี\" }\nlet v = vec![1, 2];"
+        );
+
+        // 4. In CommandLine (`/`), egui::Event::Paste inserts into cmdline cleanly.
+        app.editor.open_search_prompt();
+        let mut cmd_paste = raw_idle();
+        cmd_paste
+            .events
+            .push(egui::Event::Paste(String::from("สวัสดี\nextra")));
+        let _ = ctx.run(cmd_paste, |ctx| app.update_ui(ctx));
+        assert_eq!(app.editor.cmdline().text, "สวัสดี");
     }
 }

@@ -1,4 +1,4 @@
-//! Lazy-loaded, low-RAM macOS Finder/Xcode-style collapsible file sidebar.
+//! Lazy-loaded, low-RAM collapsible workspace file explorer sidebar.
 //!
 //! Reads only the root directory and explicitly expanded folders on demand—never recursively
 //! indexing the filesystem—so memory footprint remains a few kilobytes even in huge repositories.
@@ -11,8 +11,11 @@ use egui::{CornerRadius, FontId, Pos2, Rect, Stroke, Vec2};
 use tokio::sync::mpsc;
 use vimrs::config::Theme;
 
-use crate::grid::{snap_rect_to_pixels, snap_to_pixel, to_color32};
-use crate::icons::{paint_chevron_icon, paint_file_icon, paint_folder_icon, paint_plus_icon};
+use crate::grid::{snap_rect_to_pixels, snap_to_pixel};
+use crate::icons::{
+    file_extension_accent, paint_chevron_icon, paint_file_icon, paint_folder_icon, paint_plus_icon,
+    paint_refresh_icon,
+};
 use crate::ui_theme::{truncate_text_to_width, with_alpha, AiPalette};
 use crate::worker_pool::UiWorkerPool;
 
@@ -170,7 +173,7 @@ impl FileSidebar {
         self.generation = self.generation.saturating_add(1);
     }
 
-    /// Paints the macOS-styled file sidebar inside `rect` and handles folder/file clicks.
+    /// Paints the workspace file explorer sidebar inside `rect` and handles folder/file clicks.
     #[must_use]
     pub fn paint(
         &mut self,
@@ -185,9 +188,10 @@ impl FileSidebar {
 
         let painter = painter.with_clip_rect(rect);
         let ppp = painter.pixels_per_point().max(1.0);
+        let is_light = theme.is_light();
         let palette = AiPalette::from_theme(theme);
 
-        let bg = to_color32(theme.ui.statusline_bg);
+        let bg = palette.surface_bg;
         let border = palette.border;
         let fg = palette.text_primary;
         let secondary_fg = palette.text_secondary;
@@ -205,7 +209,7 @@ impl FileSidebar {
         let mut action = SidebarAction::None;
         let mut hovering_clickable = false;
 
-        // 2. Compact workspace header with `+` New File button and hairline divider.
+        // 2. Compact workspace header with Refresh + New File buttons and hairline divider.
         let header_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), HEADER_HEIGHT));
         let root_title = self
             .root
@@ -219,7 +223,7 @@ impl FileSidebar {
             &painter,
             &root_title,
             &header_font,
-            (header_rect.width() - 44.0).max(40.0),
+            (header_rect.width() - 66.0).max(40.0),
         );
         painter.text(
             Pos2::new(header_rect.min.x + 12.0, header_rect.center().y),
@@ -237,13 +241,33 @@ impl FileSidebar {
         );
         let new_hov = hover_pos.is_some_and(|p| new_btn.contains(p));
         if new_hov {
-            painter.rect_filled(new_btn, CornerRadius::same(5), hover_bg);
+            painter.rect_filled(new_btn, CornerRadius::same(4), hover_bg);
             hovering_clickable = true;
         }
         paint_plus_icon(&painter, new_btn, if new_hov { fg } else { muted_fg });
         if primary_click.is_some_and(|p| new_btn.contains(p)) {
             action = SidebarAction::NewFile;
         }
+
+        let refresh_btn = snap_rect_to_pixels(
+            Rect::from_center_size(
+                Pos2::new(new_btn.min.x - 14.0, header_rect.center().y),
+                Vec2::splat(22.0),
+            ),
+            ppp,
+        );
+        let refresh_hov = hover_pos.is_some_and(|p| refresh_btn.contains(p));
+        if refresh_hov {
+            painter.rect_filled(refresh_btn, CornerRadius::same(4), hover_bg);
+            hovering_clickable = true;
+        }
+        paint_refresh_icon(
+            &painter,
+            refresh_btn.shrink(2.0),
+            if refresh_hov { fg } else { muted_fg },
+        );
+        let trigger_refresh = primary_click.is_some_and(|p| refresh_btn.contains(p));
+
         let header_sep_y = snap_to_pixel(header_rect.max.y - 1.0 / ppp, ppp);
         painter.hline(
             (rect.min.x + 8.0)..=(rect.max.x - 9.0),
@@ -315,17 +339,17 @@ impl FileSidebar {
                 hover_pos.is_some_and(|p| list_rect.contains(p) && row_rect.contains(p));
 
             if is_selected {
-                list_painter.rect_filled(row_rect, CornerRadius::same(6), active_bg);
+                list_painter.rect_filled(row_rect, CornerRadius::same(4), active_bg);
                 let rail_rect = snap_rect_to_pixels(
                     Rect::from_min_size(
-                        Pos2::new(row_rect.min.x + 1.0, row_rect.min.y + 4.0),
-                        Vec2::new(2.5, (row_rect.height() - 8.0).max(4.0)),
+                        Pos2::new(row_rect.min.x, row_rect.min.y + 3.0),
+                        Vec2::new(2.5, (row_rect.height() - 6.0).max(4.0)),
                     ),
                     ppp,
                 );
-                list_painter.rect_filled(rail_rect, CornerRadius::same(2), accent);
+                list_painter.rect_filled(rail_rect, CornerRadius::same(1), accent);
             } else if is_hovered {
-                list_painter.rect_filled(row_rect, CornerRadius::same(6), hover_bg);
+                list_painter.rect_filled(row_rect, CornerRadius::same(4), hover_bg);
             }
 
             // Subtle vertical tree indent guides for nested entries.
@@ -354,10 +378,15 @@ impl FileSidebar {
                 x += 16.0;
             } else {
                 x += 10.0;
+                let file_icon_color = if is_selected {
+                    accent_fg
+                } else {
+                    file_extension_accent(&row.name, is_light).unwrap_or(muted_fg)
+                };
                 paint_file_icon(
                     &list_painter,
                     Pos2::new(x + 4.0, center_y),
-                    if is_selected { accent_fg } else { muted_fg },
+                    file_icon_color,
                 );
                 x += 15.0;
             }
@@ -400,6 +429,8 @@ impl FileSidebar {
             if !self.expanded_dirs.remove(&dir_path) {
                 self.expanded_dirs.insert(dir_path);
             }
+            self.refresh();
+        } else if trigger_refresh {
             self.refresh();
         }
 

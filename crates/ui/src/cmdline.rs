@@ -125,10 +125,10 @@ pub fn paint_cmdline_and_cursor_rect(
     None
 }
 
-/// Paints a macOS Spotlight-style floating command / search pill near the top of `canvas_rect`
+/// Paints a modern floating Command Palette / Find bar near the top of `canvas_rect`
 /// when `cmdline.active` is `true`, and returns the bar cursor's screen rectangle for OS IME
-/// anchoring. When `cmdline.active` is `false`, paints a subtle floating status/error toast at the
-/// bottom-center if `status.message` is present.
+/// anchoring. When `cmdline.active` is `false`, paints a subtle status/error toast at the
+/// bottom-right if `status.message` is present.
 #[must_use]
 pub fn paint_spotlight_cmdline(
     painter: &egui::Painter,
@@ -166,21 +166,21 @@ pub fn paint_spotlight_cmdline(
             ppp,
         );
 
-        // Subtle macOS floating drop shadow derived from semantic theme shadow token.
-        for (expand, alpha) in [(8.0, 12_u8), (4.0, 20_u8), (1.5, 26_u8)] {
+        // Crisp floating shadow derived from semantic theme shadow token.
+        for (expand, alpha) in [(6.0, 12_u8), (3.0, 20_u8)] {
             painter.rect_filled(
                 bar_rect
                     .expand(expand)
-                    .translate(egui::Vec2::new(0.0, expand * 0.4)),
-                egui::CornerRadius::same(12),
+                    .translate(egui::Vec2::new(0.0, expand * 0.45)),
+                egui::CornerRadius::same(9),
                 with_alpha(palette.shadow_color, alpha),
             );
         }
 
-        painter.rect_filled(bar_rect, egui::CornerRadius::same(10), surface_bg);
+        painter.rect_filled(bar_rect, egui::CornerRadius::same(7), surface_bg);
         painter.rect_stroke(
             bar_rect,
-            egui::CornerRadius::same(10),
+            egui::CornerRadius::same(7),
             egui::Stroke::new(1.25 / ppp, accent),
             egui::StrokeKind::Inside,
         );
@@ -320,8 +320,8 @@ pub fn paint_spotlight_cmdline(
         return Some(cursor_rect);
     }
 
-    // Inactive: render a compact macOS floating toast pill at the bottom-center when a status
-    // or error message is present, pairing color with a semantic status indicator dot.
+    // Inactive: render a crisp bottom-right toast notification when a status or error message
+    // is present, pairing color with a semantic status indicator dot.
     if let Some(message) = status.message.as_deref() {
         if !message.is_empty() {
             let color = if status.is_error_message {
@@ -350,10 +350,10 @@ pub fn paint_spotlight_cmdline(
             let pill_w = (msg_galley.size().x + 38.0).min(max_pill_w);
             let pill_h = (msg_galley.size().y + 12.0).max(28.0);
             let pill_rect = snap_rect_to_pixels(
-                egui::Rect::from_center_size(
+                egui::Rect::from_min_size(
                     egui::Pos2::new(
-                        canvas_rect.center().x,
-                        canvas_rect.max.y - 14.0 - pill_h * 0.5,
+                        (canvas_rect.max.x - 16.0 - pill_w).max(canvas_rect.min.x + 12.0),
+                        canvas_rect.max.y - 14.0 - pill_h,
                     ),
                     egui::Vec2::new(pill_w, pill_h),
                 ),
@@ -361,11 +361,11 @@ pub fn paint_spotlight_cmdline(
             );
 
             painter.rect_filled(
-                pill_rect.expand(3.0).translate(egui::Vec2::new(0.0, 2.0)),
-                egui::CornerRadius::same(9),
-                with_alpha(palette.shadow_color, 24),
+                pill_rect.expand(2.5).translate(egui::Vec2::new(0.0, 2.0)),
+                egui::CornerRadius::same(7),
+                with_alpha(palette.shadow_color, 22),
             );
-            painter.rect_filled(pill_rect, egui::CornerRadius::same(8), toast_bg);
+            painter.rect_filled(pill_rect, egui::CornerRadius::same(6), toast_bg);
             let stroke_col = if status.is_error_message {
                 with_alpha(error_fg, 0xB8)
             } else {
@@ -373,7 +373,7 @@ pub fn paint_spotlight_cmdline(
             };
             painter.rect_stroke(
                 pill_rect,
-                egui::CornerRadius::same(8),
+                egui::CornerRadius::same(6),
                 egui::Stroke::new(1.0 / ppp, stroke_col),
                 egui::StrokeKind::Inside,
             );

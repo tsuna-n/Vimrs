@@ -1,31 +1,28 @@
-//! Unified macOS-style titlebar, buffer tab strip, and compact action toolbar.
+//! Modern Vimrs workbench header bar: brand emblem, connected flat IDE buffer tabs,
+//! labeled primary actions (`Save`, `Run`, `AI`), and crisp monochrome window controls.
 //!
 //! Painted directly via `egui::Painter` for zero layout-widget overhead and minimal RAM usage.
 
-use egui::{CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
+use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use vimrs::config::Theme;
 use vimrs::core::BufferId;
 
+use crate::activity_bar::ACTIVITY_BAR_WIDTH;
 use crate::grid::{snap_rect_to_pixels, snap_to_pixel, to_color32};
 use crate::icons::{
-    paint_close_icon, paint_extensions_icon, paint_help_icon, paint_play_icon, paint_plus_icon,
-    paint_save_icon, paint_search_icon, paint_settings_icon, paint_sidebar_icon,
-    paint_sparkle_icon, paint_split_icon, paint_theme_icon, paint_traffic_light, TrafficLightKind,
-    TRAFFIC_CLOSE, TRAFFIC_MAXIMIZE, TRAFFIC_MINIMIZE,
+    file_extension_accent, paint_close_icon, paint_play_icon, paint_plus_icon, paint_save_icon,
+    paint_sparkle_icon, paint_vimrs_logo, paint_window_close_icon, paint_window_maximize_icon,
+    paint_window_minimize_icon,
 };
-use crate::ui_theme::{truncate_text_to_width, with_alpha, AiPalette};
+use crate::ui_theme::{blend_color, truncate_text_to_width, with_alpha, AiPalette};
 
-/// Height of the unified macOS titlebar / tab bar in logical pixels.
+/// Height of the workbench top tab bar in logical pixels.
 pub const TOPBAR_HEIGHT: f32 = 38.0;
 
-/// Radius of each macOS traffic-light button in logical pixels.
-const TRAFFIC_RADIUS: f32 = 6.0;
-/// Center-to-center spacing between traffic-light buttons in logical pixels.
-const TRAFFIC_STEP: f32 = 20.0;
-/// Standard square toolbar icon button dimension in logical pixels.
-const ICON_BTN_SIZE: f32 = 26.0;
-/// Gap between adjacent toolbar buttons.
-const ICON_BTN_GAP: f32 = 4.0;
+/// Width of each right-aligned monochrome desktop window control (`─`, `□`, `×`).
+const WIN_CTRL_WIDTH: f32 = 38.0;
+/// Gap between adjacent primary action pills.
+const ACTION_GAP: f32 = 6.0;
 
 /// Lightweight descriptor for a buffer tab rendered in the top bar.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,13 +64,13 @@ pub enum TopBarAction {
     SplitVertical,
     /// Save the active buffer (`:w`).
     Save,
-    /// Save and run the active source file in Kitty (`:Runcode`).
+    /// Save and run the active source file (`:Runcode`).
     Runcode,
-    /// Toggle between macOS Dark and macOS Light themes.
+    /// Toggle between Dark and Light themes.
     ToggleTheme,
     /// Toggle the VS Code / Open VSX Extensions panel.
     ToggleExtensions,
-    /// Toggle the Neovim / macOS Settings panel.
+    /// Toggle the Settings panel.
     ToggleSettings,
     /// Toggle the floating shortcuts cheat-sheet HUD.
     ToggleHelp,
@@ -98,6 +95,8 @@ pub struct TopBarInput {
     pub primary_pressed_pos: Option<Pos2>,
     /// Whether the native window currently has OS focus.
     pub window_focused: bool,
+    /// Whether the window is currently maximized.
+    pub is_maximized: bool,
     /// Whether the file sidebar is currently open.
     pub sidebar_open: bool,
     /// Whether the active buffer has unsaved changes.
@@ -123,7 +122,8 @@ pub struct TopBarResponse {
     pub tooltip: Option<&'static str>,
 }
 
-/// Paints the unified macOS top titlebar, traffic lights, buffer tabs, and right toolbar actions.
+/// Paints the modern Vimrs workbench top bar: brand mark, connected flat IDE buffer tabs,
+/// compact labeled primary actions (`Save`, `Run`, `AI`), and right-side window controls.
 #[must_use]
 pub fn paint_topbar(
     painter: &egui::Painter,
@@ -137,18 +137,21 @@ pub fn paint_topbar(
     let is_light = theme.is_light();
     let palette = AiPalette::from_theme(theme);
 
-    let bar_bg = to_color32(theme.ui.statusline_bg);
+    let editor_bg = to_color32(theme.ui.background);
+    let bar_bg = if is_light {
+        blend_color(palette.surface_bg, Color32::BLACK, 0.03)
+    } else {
+        blend_color(palette.surface_bg, Color32::BLACK, 0.14)
+    };
     let border_col = palette.border;
     let fg = palette.text_primary;
     let secondary_fg = palette.text_secondary;
     let muted_fg = palette.text_muted;
     let accent = palette.accent;
     let accent_fg = palette.accent_fg;
-    let hover_pill = palette.hover_bg;
-    let active_tab_bg = palette.elevated_bg;
-    let active_pill_bg = palette.pill_active_bg;
+    let hover_bg = palette.hover_bg;
 
-    // 1. Background + crisp bottom 1px hairline separator.
+    // 1. Recessed header background + crisp 1px bottom hairline.
     painter.rect_filled(rect, CornerRadius::ZERO, bar_bg);
     let bottom_y = snap_to_pixel(rect.max.y - 1.0 / ppp, ppp);
     painter.hline(rect.x_range(), bottom_y, Stroke::new(1.0 / ppp, border_col));
@@ -158,320 +161,356 @@ pub fn paint_topbar(
     let mut hovering_clickable = false;
     let mut tooltip: Option<&'static str> = None;
 
-    // 2. macOS Traffic Lights (Close, Minimize, Maximize).
-    let traffic_x0 = rect.min.x + 18.0;
-    let traffic_group_rect = Rect::from_min_max(
-        Pos2::new(
-            traffic_x0 - TRAFFIC_RADIUS - 2.0,
-            center_y - TRAFFIC_RADIUS - 3.0,
-        ),
-        Pos2::new(
-            traffic_x0 + TRAFFIC_STEP * 2.0 + TRAFFIC_RADIUS + 2.0,
-            center_y + TRAFFIC_RADIUS + 3.0,
-        ),
-    );
-    let hovering_traffic = input
-        .hover_pos
-        .is_some_and(|p| traffic_group_rect.contains(p));
-
-    let unfocused_dot = palette.border_strong;
-    let dot_border = with_alpha(palette.shadow_color, if is_light { 0x22 } else { 0x40 });
-
-    let lights = [
-        (
-            TrafficLightKind::Close,
-            TRAFFIC_CLOSE,
-            TopBarAction::CloseWindow,
-            "Close Window",
-        ),
-        (
-            TrafficLightKind::Minimize,
-            TRAFFIC_MINIMIZE,
-            TopBarAction::MinimizeWindow,
-            "Minimize",
-        ),
-        (
-            TrafficLightKind::Maximize,
-            TRAFFIC_MAXIMIZE,
-            TopBarAction::ToggleMaximize,
-            "Zoom Window",
-        ),
-    ];
-
-    for (idx, (kind, color, light_action, tip)) in lights.into_iter().enumerate() {
-        let cx = traffic_x0 + idx as f32 * TRAFFIC_STEP;
-        let center = Pos2::new(cx, center_y);
-        let hit_rect = Rect::from_center_size(center, Vec2::splat(TRAFFIC_RADIUS * 2.0 + 4.0));
-        let fill = if input.window_focused || hovering_traffic {
-            color
-        } else {
-            unfocused_dot
-        };
-        paint_traffic_light(
-            &painter,
-            center,
-            TRAFFIC_RADIUS,
-            fill,
-            dot_border,
-            hovering_traffic,
-            kind,
-        );
-        if input.hover_pos.is_some_and(|p| hit_rect.contains(p)) {
-            hovering_clickable = true;
-            tooltip = Some(tip);
-        }
-        if input.primary_click.is_some_and(|p| hit_rect.contains(p)) {
-            action = light_action;
-        }
-    }
-
-    // 3. Sidebar toggle button right after the traffic lights.
-    let sidebar_btn_x = traffic_x0 + TRAFFIC_STEP * 2.0 + 18.0;
-    let sidebar_btn_rect = snap_rect_to_pixels(
-        Rect::from_min_size(
-            Pos2::new(sidebar_btn_x, center_y - ICON_BTN_SIZE * 0.5),
-            Vec2::splat(ICON_BTN_SIZE),
-        ),
+    // 2. Left Vimrs brand mark (aligned with the 44px left activity rail).
+    let brand_w = ACTIVITY_BAR_WIDTH.min(rect.width() * 0.25);
+    let brand_rect = snap_rect_to_pixels(
+        Rect::from_min_size(rect.min, Vec2::new(brand_w, rect.height() - 1.0 / ppp)),
         ppp,
     );
-    let sidebar_hovered = input
-        .hover_pos
-        .is_some_and(|p| sidebar_btn_rect.contains(p));
-    if input.sidebar_open {
-        painter.rect_filled(sidebar_btn_rect, CornerRadius::same(6), active_pill_bg);
-        painter.rect_stroke(
-            sidebar_btn_rect,
-            CornerRadius::same(6),
-            Stroke::new(1.0 / ppp, with_alpha(accent, 0x77)),
-            StrokeKind::Inside,
-        );
-    } else if sidebar_hovered {
-        painter.rect_filled(sidebar_btn_rect, CornerRadius::same(6), hover_pill);
+    let brand_hovered = input.hover_pos.is_some_and(|p| brand_rect.contains(p));
+    if brand_hovered {
+        painter.rect_filled(brand_rect, CornerRadius::ZERO, hover_bg);
+        hovering_clickable = true;
+        tooltip = Some("Vimrs · Toggle Files Explorer (F2)");
     }
-    paint_sidebar_icon(
+    paint_vimrs_logo(
         &painter,
-        sidebar_btn_rect,
-        if input.sidebar_open {
-            accent_fg
-        } else if sidebar_hovered {
+        brand_rect.shrink(6.0),
+        if input.window_focused || brand_hovered {
+            accent
+        } else {
+            muted_fg
+        },
+        if input.window_focused || brand_hovered {
             fg
         } else {
-            secondary_fg
+            muted_fg
         },
     );
-    if sidebar_hovered {
-        hovering_clickable = true;
-        tooltip = Some("Toggle Sidebar (F2)");
-    }
-    if input
-        .primary_click
-        .is_some_and(|p| sidebar_btn_rect.contains(p))
-    {
+    if input.primary_click.is_some_and(|p| brand_rect.contains(p)) {
         action = TopBarAction::ToggleSidebar;
     }
+    let brand_sep_x = snap_to_pixel(brand_rect.max.x - 1.0 / ppp, ppp);
+    painter.vline(brand_sep_x, rect.y_range(), Stroke::new(1.0 / ppp, border_col));
 
-    // 4. Right toolbar cluster (laid out right-to-left).
-    let right_buttons: [(&'static str, TopBarAction, bool); 8] = [
-        ("Shortcuts (F1)", TopBarAction::ToggleHelp, input.help_open),
+    // 3. Far-right modern monochrome window controls (`─`, `□`, `×`).
+    let win_controls = [
+        (TopBarAction::CloseWindow, "Close Window", true),
         (
-            "Settings (Ctrl+,)",
-            TopBarAction::ToggleSettings,
-            input.settings_open,
-        ),
-        (
-            "Extensions — VS Code / Open VSX (Ctrl+Shift+X)",
-            TopBarAction::ToggleExtensions,
-            input.extensions_open,
-        ),
-        (
-            if is_light {
-                "Switch to Dark Theme"
+            TopBarAction::ToggleMaximize,
+            if input.is_maximized {
+                "Restore Window"
             } else {
-                "Switch to Light Theme"
+                "Maximize Window"
             },
-            TopBarAction::ToggleTheme,
             false,
         ),
-        ("Save File (Ctrl+S / Space+w)", TopBarAction::Save, false),
-        (
-            "Split Vertical (Space+sv)",
-            TopBarAction::SplitVertical,
-            false,
-        ),
-        (
-            "Find in File (Space+df / /)",
-            TopBarAction::OpenSearch,
-            false,
-        ),
-        ("Run File in Kitty (:Runcode)", TopBarAction::Runcode, false),
+        (TopBarAction::MinimizeWindow, "Minimize", false),
     ];
 
-    let mut right_x = rect.max.x - 10.0;
-    for (tip, btn_action, is_toggled) in right_buttons {
-        right_x -= ICON_BTN_SIZE;
-        let btn_rect = snap_rect_to_pixels(
+    let mut right_x = rect.max.x;
+    for (ctrl_action, tip, is_close) in win_controls {
+        right_x -= WIN_CTRL_WIDTH;
+        let ctrl_rect = snap_rect_to_pixels(
             Rect::from_min_size(
-                Pos2::new(right_x, center_y - ICON_BTN_SIZE * 0.5),
-                Vec2::splat(ICON_BTN_SIZE),
+                Pos2::new(right_x, rect.min.y),
+                Vec2::new(WIN_CTRL_WIDTH, rect.height() - 1.0 / ppp),
             ),
             ppp,
         );
-        let hovered = input.hover_pos.is_some_and(|p| btn_rect.contains(p));
-        if is_toggled {
-            painter.rect_filled(btn_rect, CornerRadius::same(6), active_pill_bg);
-            painter.rect_stroke(
-                btn_rect,
-                CornerRadius::same(6),
-                Stroke::new(1.0 / ppp, with_alpha(accent, 0x77)),
-                StrokeKind::Inside,
-            );
-        } else if hovered {
-            painter.rect_filled(btn_rect, CornerRadius::same(6), hover_pill);
+        let hovered = input.hover_pos.is_some_and(|p| ctrl_rect.contains(p));
+        if hovered {
+            let fill = if is_close {
+                Color32::from_rgb(0xE1, 0x1D, 0x48)
+            } else {
+                hover_bg
+            };
+            painter.rect_filled(ctrl_rect, CornerRadius::ZERO, fill);
+            hovering_clickable = true;
+            tooltip = Some(tip);
         }
 
-        let icon_color = if is_toggled {
-            accent_fg
+        let icon_color = if hovered && is_close {
+            Color32::WHITE
         } else if hovered {
             fg
-        } else {
+        } else if input.window_focused {
             secondary_fg
+        } else {
+            muted_fg
         };
-        match btn_action {
-            TopBarAction::ToggleHelp => paint_help_icon(&painter, btn_rect, icon_color),
-            TopBarAction::ToggleSettings => paint_settings_icon(&painter, btn_rect, icon_color),
-            TopBarAction::ToggleExtensions => paint_extensions_icon(&painter, btn_rect, icon_color),
-            TopBarAction::ToggleTheme => paint_theme_icon(&painter, btn_rect, icon_color, is_light),
-            TopBarAction::Save => {
-                let dot = if input.active_dirty {
-                    Some(accent)
-                } else {
-                    None
-                };
-                paint_save_icon(&painter, btn_rect, icon_color, dot);
+
+        match ctrl_action {
+            TopBarAction::CloseWindow => paint_window_close_icon(&painter, ctrl_rect, icon_color),
+            TopBarAction::ToggleMaximize => {
+                paint_window_maximize_icon(&painter, ctrl_rect, icon_color, input.is_maximized);
             }
-            TopBarAction::SplitVertical => paint_split_icon(&painter, btn_rect, icon_color),
-            TopBarAction::OpenSearch => paint_search_icon(&painter, btn_rect, icon_color),
-            TopBarAction::Runcode => {
-                paint_play_icon(&painter, btn_rect, palette.success);
+            TopBarAction::MinimizeWindow => {
+                paint_window_minimize_icon(&painter, ctrl_rect, icon_color);
             }
             _ => {}
         }
 
+        if input.primary_click.is_some_and(|p| ctrl_rect.contains(p)) {
+            action = ctrl_action;
+        }
+    }
+
+    // Subtle hairline separating window controls from primary editor actions.
+    let win_sep_x = snap_to_pixel(right_x - 1.0 / ppp, ppp);
+    painter.vline(
+        win_sep_x,
+        (rect.min.y + 8.0)..=(rect.max.y - 9.0),
+        Stroke::new(1.0 / ppp, border_col),
+    );
+    right_x -= 10.0;
+
+    // 4. Right primary action cluster: `AI` (Ctrl+K), `Run`, and `Save` (laid out right-to-left).
+    //    Shows crisp icon + short label on desktop widths and compacts to icon-only on narrow views.
+    let show_labels = rect.width() >= 760.0;
+    let btn_h = 26.0;
+    let label_font = FontId::proportional(11.5);
+
+    #[derive(Clone, Copy)]
+    struct ActionBtnSpec {
+        action: TopBarAction,
+        label: &'static str,
+        tooltip: &'static str,
+        toggled: bool,
+        emphasized: bool,
+    }
+
+    let action_specs = [
+        ActionBtnSpec {
+            action: TopBarAction::OpenCodeAssist,
+            label: "AI",
+            tooltip: "AI Code Assist (Ctrl+K / :Assist)",
+            toggled: input.code_assist_open,
+            emphasized: false,
+        },
+        ActionBtnSpec {
+            action: TopBarAction::Runcode,
+            label: "Run",
+            tooltip: "Run Active File (:Runcode)",
+            toggled: false,
+            emphasized: false,
+        },
+        ActionBtnSpec {
+            action: TopBarAction::Save,
+            label: "Save",
+            tooltip: "Save File (Ctrl+S)",
+            toggled: false,
+            emphasized: input.active_dirty,
+        },
+    ];
+
+    for spec in action_specs {
+        let btn_w = if show_labels {
+            let galley = painter.layout_no_wrap(spec.label.to_owned(), label_font.clone(), fg);
+            (18.0 + galley.size().x + 14.0).max(52.0)
+        } else {
+            28.0
+        };
+        right_x -= btn_w;
+        let btn_rect = snap_rect_to_pixels(
+            Rect::from_min_size(
+                Pos2::new(right_x, center_y - btn_h * 0.5),
+                Vec2::new(btn_w, btn_h),
+            ),
+            ppp,
+        );
+        let hovered = input.hover_pos.is_some_and(|p| btn_rect.contains(p));
+
+        let (fill, stroke_col, icon_col, text_col) = match spec.action {
+            TopBarAction::OpenCodeAssist => {
+                if spec.toggled {
+                    (Some(palette.pill_active_bg), Some(accent), accent_fg, accent_fg)
+                } else if hovered {
+                    (
+                        Some(palette.accent_soft),
+                        Some(with_alpha(accent, 0x80)),
+                        accent_fg,
+                        accent_fg,
+                    )
+                } else {
+                    (
+                        Some(palette.pill_bg),
+                        Some(border_col),
+                        accent_fg,
+                        secondary_fg,
+                    )
+                }
+            }
+            TopBarAction::Runcode => {
+                let run_bg = blend_color(
+                    palette.surface_bg,
+                    palette.success,
+                    if hovered {
+                        if is_light { 0.18 } else { 0.24 }
+                    } else if is_light {
+                        0.10
+                    } else {
+                        0.14
+                    },
+                );
+                (
+                    Some(run_bg),
+                    Some(with_alpha(palette.success, if hovered { 0x88 } else { 0x4C })),
+                    palette.success,
+                    if hovered { fg } else { palette.success },
+                )
+            }
+            TopBarAction::Save => {
+                if spec.emphasized {
+                    (
+                        Some(if hovered {
+                            palette.pill_active_bg
+                        } else {
+                            palette.accent_soft
+                        }),
+                        Some(with_alpha(accent, 0x80)),
+                        accent_fg,
+                        accent_fg,
+                    )
+                } else if hovered {
+                    (Some(hover_bg), Some(border_col), fg, fg)
+                } else {
+                    (None, None, secondary_fg, secondary_fg)
+                }
+            }
+            _ => (None, None, secondary_fg, secondary_fg),
+        };
+
+        if let Some(bg) = fill {
+            painter.rect_filled(btn_rect, CornerRadius::same(5), bg);
+        }
+        if let Some(sc) = stroke_col {
+            painter.rect_stroke(
+                btn_rect,
+                CornerRadius::same(5),
+                Stroke::new(1.0 / ppp, sc),
+                StrokeKind::Inside,
+            );
+        }
+
+        let icon_rect = if show_labels {
+            Rect::from_center_size(
+                Pos2::new(btn_rect.min.x + 13.0, center_y),
+                Vec2::splat(20.0),
+            )
+        } else {
+            btn_rect
+        };
+
+        match spec.action {
+            TopBarAction::OpenCodeAssist => paint_sparkle_icon(&painter, icon_rect, icon_col),
+            TopBarAction::Runcode => paint_play_icon(&painter, icon_rect, icon_col),
+            TopBarAction::Save => {
+                let dot = input.active_dirty.then_some(accent);
+                paint_save_icon(&painter, icon_rect, icon_col, dot);
+            }
+            _ => {}
+        }
+
+        if show_labels {
+            let galley = painter.layout_no_wrap(spec.label.to_owned(), label_font.clone(), text_col);
+            painter.galley(
+                Pos2::new(btn_rect.min.x + 24.0, center_y - galley.size().y * 0.5),
+                galley,
+                text_col,
+            );
+        }
+
         if hovered {
             hovering_clickable = true;
-            tooltip = Some(tip);
+            tooltip = Some(spec.tooltip);
         }
         if input.primary_click.is_some_and(|p| btn_rect.contains(p)) {
-            action = btn_action;
+            action = spec.action;
         }
-        right_x -= ICON_BTN_GAP;
+        right_x -= ACTION_GAP;
     }
 
-    // 4b. Dedicated Code Assist (`Ctrl+K`) sparkle icon button.
-    right_x -= ICON_BTN_SIZE;
-    let assist_btn_rect = snap_rect_to_pixels(
-        Rect::from_min_size(
-            Pos2::new(right_x, center_y - ICON_BTN_SIZE * 0.5),
-            Vec2::splat(ICON_BTN_SIZE),
-        ),
-        ppp,
-    );
-    let assist_hovered = input.hover_pos.is_some_and(|p| assist_btn_rect.contains(p));
-    if input.code_assist_open {
-        painter.rect_filled(assist_btn_rect, CornerRadius::same(6), active_pill_bg);
-        painter.rect_stroke(
-            assist_btn_rect,
-            CornerRadius::same(6),
-            Stroke::new(1.0 / ppp, accent),
-            StrokeKind::Inside,
-        );
-    } else if assist_hovered {
-        painter.rect_filled(assist_btn_rect, CornerRadius::same(6), hover_pill);
-    }
-    paint_sparkle_icon(
-        &painter,
-        assist_btn_rect,
-        if input.code_assist_open || assist_hovered {
-            accent_fg
-        } else {
-            secondary_fg
-        },
-    );
-    if assist_hovered {
-        hovering_clickable = true;
-        tooltip = Some("AI Code Assist (Ctrl+K / :Assist)");
-    }
-    if input
-        .primary_click
-        .is_some_and(|p| assist_btn_rect.contains(p))
-    {
-        action = TopBarAction::OpenCodeAssist;
-    }
-    right_x -= ICON_BTN_GAP;
-
-    // 5. Center Buffer Tab Strip + `+` New Tab button.
-    let tabs_min_x = sidebar_btn_rect.max.x + 12.0;
+    // 5. Connected flat IDE buffer tab strip + `+` New File button.
+    let tabs_min_x = brand_rect.max.x;
     let tabs_max_x = (right_x - 8.0).max(tabs_min_x);
-    let plus_w = 24.0;
+    let plus_w = 26.0;
     let avail_tabs_w = (tabs_max_x - tabs_min_x - plus_w - 6.0).max(0.0);
 
     let mut next_tab_x = tabs_min_x;
-    if !tabs.is_empty() && avail_tabs_w >= 48.0 {
+    if !tabs.is_empty() && avail_tabs_w >= 56.0 {
         let count = tabs.len() as f32;
-        let tab_gap = 4.0;
-        let ideal_w = ((avail_tabs_w - tab_gap * (count - 1.0)) / count).clamp(76.0, 188.0);
-        let tab_h = 26.0;
-        let tab_font = FontId::proportional(12.5);
+        let ideal_w = (avail_tabs_w / count).clamp(92.0, 200.0);
+        let tab_font = FontId::proportional(12.0);
 
         for tab in tabs {
-            if next_tab_x + 48.0 > tabs_max_x - plus_w {
+            if next_tab_x + 56.0 > tabs_max_x - plus_w {
                 break;
             }
             let tab_w = ideal_w.min((tabs_max_x - plus_w - 4.0) - next_tab_x);
             let tab_rect = snap_rect_to_pixels(
                 Rect::from_min_size(
-                    Pos2::new(next_tab_x, center_y - tab_h * 0.5),
-                    Vec2::new(tab_w, tab_h),
+                    Pos2::new(next_tab_x, rect.min.y),
+                    Vec2::new(tab_w, rect.height()),
                 ),
                 ppp,
             );
             let tab_hovered = input.hover_pos.is_some_and(|p| tab_rect.contains(p));
 
-            // Tab pill fill, subtle outline, and crisp active bottom accent indicator.
+            // Connected flat IDE tab: active tab merges with editor canvas + 2px top accent stripe.
             if tab.is_active {
-                painter.rect_filled(tab_rect, CornerRadius::same(7), active_tab_bg);
-                painter.rect_stroke(
-                    tab_rect,
-                    CornerRadius::same(7),
-                    Stroke::new(1.0 / ppp, palette.border_strong),
-                    StrokeKind::Inside,
-                );
-                let indicator_inset = (tab_rect.width() * 0.16).clamp(8.0, 18.0);
-                let indicator_rect = snap_rect_to_pixels(
-                    Rect::from_min_max(
-                        Pos2::new(tab_rect.min.x + indicator_inset, tab_rect.max.y - 2.0),
-                        Pos2::new(tab_rect.max.x - indicator_inset, tab_rect.max.y),
-                    ),
+                painter.rect_filled(tab_rect, CornerRadius::ZERO, editor_bg);
+                let top_accent = snap_rect_to_pixels(
+                    Rect::from_min_size(tab_rect.min, Vec2::new(tab_rect.width(), 2.0)),
                     ppp,
                 );
-                painter.rect_filled(indicator_rect, CornerRadius::same(1), accent);
-            } else if tab_hovered {
-                painter.rect_filled(tab_rect, CornerRadius::same(7), hover_pill);
+                painter.rect_filled(top_accent, CornerRadius::ZERO, accent);
+                let tr = snap_to_pixel(tab_rect.max.x - 1.0 / ppp, ppp);
+                painter.vline(tr, tab_rect.y_range(), Stroke::new(1.0 / ppp, border_col));
+            } else {
+                if tab_hovered {
+                    let hov_rect = Rect::from_min_max(
+                        tab_rect.min,
+                        Pos2::new(tab_rect.max.x, rect.max.y - 1.0 / ppp),
+                    );
+                    painter.rect_filled(hov_rect, CornerRadius::ZERO, hover_bg);
+                }
+                let tr = snap_to_pixel(tab_rect.max.x - 1.0 / ppp, ppp);
+                painter.vline(
+                    tr,
+                    (rect.min.y + 7.0)..=(rect.max.y - 8.0),
+                    Stroke::new(1.0 / ppp, with_alpha(border_col, 0x99)),
+                );
+            }
+
+            // Optional language-colored micro dot on the left of the tab label.
+            let mut label_start_x = tab_rect.min.x + 11.0;
+            if let Some(ext_col) = file_extension_accent(&tab.title, is_light) {
+                painter.circle_filled(
+                    Pos2::new(label_start_x + 3.0, center_y),
+                    3.0,
+                    if tab.is_active {
+                        ext_col
+                    } else {
+                        with_alpha(ext_col, 0xB8)
+                    },
+                );
+                label_start_x += 12.0;
             }
 
             // Right-side close / dirty indicator slot.
             let close_rect = Rect::from_center_size(
-                Pos2::new(tab_rect.max.x - 13.0, center_y),
-                Vec2::splat(16.0),
+                Pos2::new(tab_rect.max.x - 14.0, center_y),
+                Vec2::splat(18.0),
             );
             let close_hovered = input.hover_pos.is_some_and(|p| close_rect.contains(p));
 
             if tab_hovered || (tab.is_active && !tab.is_dirty) {
                 if close_hovered {
-                    painter.rect_filled(close_rect, CornerRadius::same(4), hover_pill);
+                    painter.rect_filled(close_rect, CornerRadius::same(4), hover_bg);
                 }
                 if tab.is_dirty && !close_hovered {
-                    painter.circle_filled(close_rect.center(), 3.2, accent);
+                    painter.circle_filled(close_rect.center(), 3.4, accent);
                 } else {
                     paint_close_icon(
                         &painter,
@@ -480,18 +519,24 @@ pub fn paint_topbar(
                     );
                 }
             } else if tab.is_dirty {
-                painter.circle_filled(close_rect.center(), 3.2, accent);
+                painter.circle_filled(close_rect.center(), 3.4, accent);
             }
 
-            // Ellipsis-truncated tab title text so long filenames never clip mid-glyph.
+            // Ellipsis-truncated tab title.
             let label_clip = Rect::from_min_max(
-                Pos2::new(tab_rect.min.x + 10.0, tab_rect.min.y),
+                Pos2::new(label_start_x, tab_rect.min.y),
                 Pos2::new(
-                    (close_rect.min.x - 4.0).max(tab_rect.min.x + 10.0),
+                    (close_rect.min.x - 4.0).max(label_start_x),
                     tab_rect.max.y,
                 ),
             );
-            let label_color = if tab.is_active { fg } else { muted_fg };
+            let label_color = if tab.is_active {
+                fg
+            } else if tab_hovered {
+                secondary_fg
+            } else {
+                muted_fg
+            };
             let label_painter = painter.with_clip_rect(label_clip);
             let display_title =
                 truncate_text_to_width(&label_painter, &tab.title, &tab_font, label_clip.width());
@@ -517,24 +562,24 @@ pub fn paint_topbar(
                 action = TopBarAction::FocusBuffer(tab.id);
             }
 
-            next_tab_x += tab_w + tab_gap;
+            next_tab_x += tab_w;
         }
     }
 
-    // `+` New Buffer button immediately after the last tab.
+    // `+` New File button immediately after the last tab.
     if next_tab_x + plus_w <= tabs_max_x {
         let plus_rect = snap_rect_to_pixels(
             Rect::from_min_size(
-                Pos2::new(next_tab_x + 2.0, center_y - plus_w * 0.5),
+                Pos2::new(next_tab_x + 4.0, center_y - plus_w * 0.5),
                 Vec2::splat(plus_w),
             ),
             ppp,
         );
         let plus_hovered = input.hover_pos.is_some_and(|p| plus_rect.contains(p));
         if plus_hovered {
-            painter.rect_filled(plus_rect, CornerRadius::same(6), hover_pill);
+            painter.rect_filled(plus_rect, CornerRadius::same(5), hover_bg);
             hovering_clickable = true;
-            tooltip = Some("New File");
+            tooltip = Some("New File (Ctrl+N)");
         }
         paint_plus_icon(
             &painter,
@@ -546,7 +591,7 @@ pub fn paint_topbar(
         }
     }
 
-    // 6. Empty titlebar drag & double-click maximize (only when no button/tab consumed the event).
+    // 6. Empty header drag & double-click maximize.
     if action == TopBarAction::None && !hovering_clickable {
         if input.double_click.is_some_and(|p| rect.contains(p)) {
             action = TopBarAction::ToggleMaximize;
@@ -567,9 +612,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn paint_topbar_handles_tab_clicks_and_toolbar_buttons_headlessly() {
+    fn paint_topbar_handles_right_window_close_and_brand_toggle() {
         let ctx = egui::Context::default();
-        let theme = Theme::macos_dark();
+        let theme = Theme::vimrs_dark();
         let tabs = vec![
             TabItem {
                 id: BufferId(1),
@@ -585,6 +630,9 @@ mod tests {
             },
         ];
 
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, TOPBAR_HEIGHT));
+        // Far-right monochrome Close button (`×`).
+        let close_pt = Pos2::new(rect.max.x - WIN_CTRL_WIDTH * 0.5, TOPBAR_HEIGHT * 0.5);
         let mut resp = TopBarResponse {
             action: TopBarAction::None,
             hovering_clickable: false,
@@ -592,15 +640,14 @@ mod tests {
         };
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::background());
-            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, TOPBAR_HEIGHT));
             resp = paint_topbar(
                 &painter,
                 rect,
                 &tabs,
                 &theme,
                 TopBarInput {
-                    hover_pos: Some(Pos2::new(18.0, TOPBAR_HEIGHT * 0.5)),
-                    primary_click: Some(Pos2::new(18.0, TOPBAR_HEIGHT * 0.5)),
+                    hover_pos: Some(close_pt),
+                    primary_click: Some(close_pt),
                     window_focused: true,
                     ..Default::default()
                 },
@@ -608,6 +655,25 @@ mod tests {
         });
         assert_eq!(resp.action, TopBarAction::CloseWindow);
         assert!(resp.hovering_clickable);
+
+        // Far-left brand emblem toggles the sidebar.
+        let brand_pt = Pos2::new(ACTIVITY_BAR_WIDTH * 0.5, TOPBAR_HEIGHT * 0.5);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            resp = paint_topbar(
+                &painter,
+                rect,
+                &tabs,
+                &theme,
+                TopBarInput {
+                    hover_pos: Some(brand_pt),
+                    primary_click: Some(brand_pt),
+                    window_focused: true,
+                    ..Default::default()
+                },
+            );
+        });
+        assert_eq!(resp.action, TopBarAction::ToggleSidebar);
     }
 
     #[test]
@@ -619,10 +685,10 @@ mod tests {
             is_dirty: false,
         }];
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, TOPBAR_HEIGHT));
-        // Right cluster: 10px margin + 8 * (26px btn + 4px gap) = 250px, then 26px Code Assist btn.
-        let assist_pt = Pos2::new(rect.max.x - 263.0, rect.center().y);
+        // Right cluster: 3 * 38px window controls + 10px gap = 124px, then AI button (~52px wide).
+        let assist_pt = Pos2::new(rect.max.x - 148.0, rect.center().y);
 
-        for theme in [Theme::macos_dark(), Theme::macos_light()] {
+        for theme in [Theme::vimrs_dark(), Theme::vimrs_light()] {
             let ctx = egui::Context::default();
             let mut assist_resp = TopBarResponse {
                 action: TopBarAction::None,

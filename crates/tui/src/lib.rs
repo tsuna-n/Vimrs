@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod clipboard;
 mod project;
 mod render;
 mod tasks;
@@ -360,7 +361,8 @@ pub fn run(mut paths: Vec<PathBuf>) -> Result<()> {
         paths.clear();
     }
     let root = env::current_dir()?;
-    let mut editor = Editor::new(Config::load_layered(Some(&root)));
+    let mut editor = Editor::new(Config::load_layered(Some(&root)))
+        .with_clipboard(Box::new(clipboard::TuiClipboard::new()));
     for p in paths {
         ensure!(!p.is_dir(), "Pass one directory or a list of files");
         editor.open_file(&std::path::absolute(p)?)?;
@@ -412,10 +414,11 @@ pub fn run(mut paths: Vec<PathBuf>) -> Result<()> {
                 app.search();
             }
             Event::Paste(text)
-                if app.panel.is_none() && !matches!(app.editor.mode(), Mode::CommandLine(_)) =>
+                if app.panel.is_none() && matches!(app.editor.mode(), Mode::CommandLine(_)) =>
             {
-                app.editor.insert_text_at_cursor(&text)
+                app.editor.paste_into_cmdline(&text);
             }
+            Event::Paste(text) if app.panel.is_none() => app.editor.paste_text(&text),
             _ => {}
         }
     }

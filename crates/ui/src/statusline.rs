@@ -182,7 +182,7 @@ enum AiPillConfig<'a> {
     Unified(AiAssistStatus<'a>),
 }
 
-/// Paints the Vimrs macOS-refined statusline inside `rect`.
+/// Paints the Vimrs workbench statusline inside `rect`.
 pub fn paint_statusline(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -205,7 +205,7 @@ pub fn paint_statusline(
     let _ = paint_statusline_interactive(painter, rect, &view, "Copilot: Off", false);
 }
 
-/// Paints the macOS-refined statusline with clickable interactive pills (`Mode`, `Copilot`, `Wrap`).
+/// Paints the workbench statusline with clickable interactive controls (`Mode`, `Copilot`, `Wrap`).
 ///
 /// Returns `(action, hovering_clickable)` so the caller can update pointer cursor state.
 #[must_use]
@@ -228,7 +228,7 @@ pub fn paint_statusline_interactive(
     (resp.action, resp.hovering_clickable)
 }
 
-/// Paints the macOS-refined statusline with the unified **AI Assist** pill
+/// Paints the workbench statusline with the unified **AI Assist** indicator
 /// (`Copilot` / `AI: <provider>` / `Thinking…` / `AI: Off`).
 ///
 /// Primary-clicking the AI Assist pill emits [`StatusBarAiAction::OpenCodeAssist`];
@@ -279,7 +279,7 @@ fn paint_statusline_core(
         egui::Stroke::new(1.0_f32 / ppp, palette.border),
     );
 
-    // 2. Left side: mode badge.
+    // 2. Left side: flush flat IDE mode block (sharp, unmistakable, clickable to toggle Vim ⇄ Standard).
     let (badge_color, mode_label) = if view.vim_mode || matches!(status.mode, Mode::CommandLine(_))
     {
         (
@@ -291,19 +291,21 @@ fn paint_statusline_core(
     };
     let badge_fg = contrasting_badge_fg(badge_color, theme);
     let mode_galley = painter_clipped.layout_no_wrap(mode_label.to_owned(), badge_font, badge_fg);
-    let badge_h = (rect.height() - 6.0).clamp(16.0, 20.0);
-    let badge_w = mode_galley.size().x + SEGMENT_PAD_X * 1.75;
+    let badge_w = mode_galley.size().x + SEGMENT_PAD_X * 2.25;
     let badge_rect = snap_rect_to_pixels(
         egui::Rect::from_min_size(
-            egui::Pos2::new(rect.min.x + 8.0, center_y - badge_h * 0.5),
-            egui::Vec2::new(badge_w.min((rect.width() - 16.0).max(0.0)), badge_h),
+            egui::Pos2::new(rect.min.x, rect.min.y + 1.0 / ppp),
+            egui::Vec2::new(
+                badge_w.min(rect.width().max(0.0)),
+                (rect.height() - 1.0 / ppp).max(0.0),
+            ),
         ),
         ppp,
     );
     let badge_hovered = view.hover_pos.is_some_and(|p| badge_rect.contains(p));
     painter_clipped.rect_filled(
         badge_rect,
-        egui::CornerRadius::same(5),
+        egui::CornerRadius::ZERO,
         if badge_hovered {
             to_color32(badge_color).linear_multiply(1.1)
         } else {
@@ -393,17 +395,17 @@ fn paint_statusline_core(
         if view.vim_mode {
             painter_clipped.rect_filled(
                 vim_rect,
-                egui::CornerRadius::same(5),
+                egui::CornerRadius::same(4),
                 palette.pill_active_bg,
             );
             painter_clipped.rect_stroke(
                 vim_rect,
-                egui::CornerRadius::same(5),
+                egui::CornerRadius::same(4),
                 egui::Stroke::new(1.0 / ppp, with_alpha(palette.accent, 0x66)),
                 egui::StrokeKind::Inside,
             );
         } else if vim_hovered {
-            painter_clipped.rect_filled(vim_rect, egui::CornerRadius::same(5), palette.hover_bg);
+            painter_clipped.rect_filled(vim_rect, egui::CornerRadius::same(4), palette.hover_bg);
         }
         painter_clipped.galley(
             egui::Pos2::new(vim_rect.min.x + 6.0, center_y - vim_galley.size().y * 0.5),
@@ -477,7 +479,7 @@ fn paint_statusline_core(
         if let Some(fill) = ai_fill {
             painter_clipped.rect_filled(
                 ai_rect,
-                egui::CornerRadius::same(6),
+                egui::CornerRadius::same(4),
                 if ai_hovered {
                     blend_color(
                         palette.surface_bg,
@@ -490,12 +492,12 @@ fn paint_statusline_core(
             );
             painter_clipped.rect_stroke(
                 ai_rect,
-                egui::CornerRadius::same(6),
+                egui::CornerRadius::same(4),
                 egui::Stroke::new(1.0 / ppp, with_alpha(ai_fg, 0x55)),
                 egui::StrokeKind::Inside,
             );
         } else if ai_hovered {
-            painter_clipped.rect_filled(ai_rect, egui::CornerRadius::same(6), palette.hover_bg);
+            painter_clipped.rect_filled(ai_rect, egui::CornerRadius::same(4), palette.hover_bg);
         }
         let icon_rect = egui::Rect::from_center_size(
             egui::Pos2::new(ai_rect.min.x + 10.0, center_y),
@@ -560,17 +562,17 @@ fn paint_statusline_core(
         if view.wrap_enabled {
             painter_clipped.rect_filled(
                 wrap_rect,
-                egui::CornerRadius::same(5),
+                egui::CornerRadius::same(4),
                 palette.pill_active_bg,
             );
             painter_clipped.rect_stroke(
                 wrap_rect,
-                egui::CornerRadius::same(5),
+                egui::CornerRadius::same(4),
                 egui::Stroke::new(1.0 / ppp, with_alpha(palette.accent, 0x66)),
                 egui::StrokeKind::Inside,
             );
         } else if wrap_hovered {
-            painter_clipped.rect_filled(wrap_rect, egui::CornerRadius::same(5), palette.hover_bg);
+            painter_clipped.rect_filled(wrap_rect, egui::CornerRadius::same(4), palette.hover_bg);
         }
         painter_clipped.galley(
             egui::Pos2::new(wrap_rect.min.x + 6.0, center_y - wrap_galley.size().y * 0.5),

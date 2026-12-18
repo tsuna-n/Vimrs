@@ -250,124 +250,143 @@ impl Theme {
         }
     }
 
-    /// Returns the built-in macOS Sequoia / Xcode-inspired Dark theme (`"macos-dark"`).
+    /// Returns the built-in modern Vimrs Obsidian Slate Dark theme (`"vimrs-dark"`).
+    #[must_use]
+    pub fn vimrs_dark() -> Self {
+        Self {
+            name: String::from("vimrs-dark"),
+            ui: UiPalette {
+                background: Color::rgb(0x0F, 0x14, 0x1C),
+                foreground: Color::rgb(0xE8, 0xEE, 0xF7),
+                current_line_bg: Color::rgb(0x18, 0x20, 0x2E),
+                gutter_bg: Color::rgb(0x0F, 0x14, 0x1C),
+                gutter_fg: Color::rgb(0x52, 0x60, 0x77),
+                gutter_active_fg: Color::rgb(0xE8, 0xEE, 0xF7),
+                cursor_bg: Color::rgb(0x38, 0xBD, 0xF8),
+                cursor_fg: Color::rgb(0x0B, 0x11, 0x1B),
+                selection_bg: Color::rgb(0x1E, 0x3A, 0x5F),
+                search_match_bg: Color::rgb(0xF5, 0x9E, 0x0B),
+                search_match_fg: Color::rgb(0x0F, 0x14, 0x1C),
+                statusline_bg: Color::rgb(0x15, 0x1C, 0x27),
+                statusline_fg: Color::rgb(0xCB, 0xD5, 0xE1),
+                statusline_mode_normal: Color::rgb(0x38, 0xBD, 0xF8),
+                statusline_mode_insert: Color::rgb(0x22, 0xC5, 0x5E),
+                statusline_mode_visual: Color::rgb(0xA7, 0x8B, 0xFA),
+                statusline_mode_command: Color::rgb(0xF5, 0x9E, 0x0B),
+                statusline_mode_replace: Color::rgb(0xF4, 0x3F, 0x5E),
+                cmdline_bg: Color::rgb(0x15, 0x1C, 0x27),
+                cmdline_fg: Color::rgb(0xE8, 0xEE, 0xF7),
+                error_fg: Color::rgb(0xFB, 0x71, 0x85),
+                split_border: Color::rgb(0x25, 0x30, 0x44),
+                split_border_active: Color::rgb(0x38, 0xBD, 0xF8),
+            },
+            syntax: SyntaxPalette {
+                plain: Color::rgb(0xE8, 0xEE, 0xF7),
+                comment: Color::rgb(0x64, 0x74, 0x8B),
+                keyword: Color::rgb(0xC0, 0x84, 0xFC),
+                function: Color::rgb(0x38, 0xBD, 0xF8),
+                type_name: Color::rgb(0x67, 0xE8, 0xF9),
+                string: Color::rgb(0x4A, 0xDE, 0x80),
+                number: Color::rgb(0xFB, 0xBF, 0x24),
+                boolean: Color::rgb(0xF4, 0x72, 0xB6),
+                constant: Color::rgb(0xFB, 0x92, 0x3C),
+                variable: Color::rgb(0xE8, 0xEE, 0xF7),
+                operator: Color::rgb(0x93, 0xC5, 0xFD),
+                punctuation: Color::rgb(0x94, 0xA3, 0xB8),
+                attribute: Color::rgb(0xFB, 0xBF, 0x24),
+                macro_name: Color::rgb(0x2D, 0xD4, 0xBF),
+                property: Color::rgb(0x7D, 0xD3, 0xFC),
+                escape: Color::rgb(0xFB, 0x92, 0x3C),
+                label: Color::rgb(0xFB, 0x71, 0x85),
+                heading: Color::rgb(0x38, 0xBD, 0xF8),
+                emphasis: Color::rgb(0xC0, 0x84, 0xFC),
+                strong: Color::rgb(0xFB, 0xBF, 0x24),
+                link: Color::rgb(0x2D, 0xD4, 0xBF),
+                code: Color::rgb(0x4A, 0xDE, 0x80),
+            },
+        }
+    }
+
+    /// Returns the built-in modern Vimrs Crisp Paper Light theme (`"vimrs-light"`).
+    #[must_use]
+    pub fn vimrs_light() -> Self {
+        Self {
+            name: String::from("vimrs-light"),
+            ui: UiPalette {
+                background: Color::rgb(0xFA, 0xFB, 0xFD),
+                foreground: Color::rgb(0x0F, 0x17, 0x2A),
+                current_line_bg: Color::rgb(0xEE, 0xF3, 0xF9),
+                gutter_bg: Color::rgb(0xFA, 0xFB, 0xFD),
+                gutter_fg: Color::rgb(0x94, 0xA3, 0xB8),
+                gutter_active_fg: Color::rgb(0x0F, 0x17, 0x2A),
+                cursor_bg: Color::rgb(0x02, 0x84, 0xC7),
+                cursor_fg: Color::rgb(0xFF, 0xFF, 0xFF),
+                selection_bg: Color::rgb(0xBF, 0xDB, 0xFE),
+                search_match_bg: Color::rgb(0xFD, 0xE0, 0x47),
+                search_match_fg: Color::rgb(0x0F, 0x17, 0x2A),
+                statusline_bg: Color::rgb(0xF1, 0xF5, 0xF9),
+                statusline_fg: Color::rgb(0x33, 0x41, 0x55),
+                statusline_mode_normal: Color::rgb(0x02, 0x84, 0xC7),
+                statusline_mode_insert: Color::rgb(0x16, 0xA3, 0x4A),
+                statusline_mode_visual: Color::rgb(0x7C, 0x3A, 0xED),
+                statusline_mode_command: Color::rgb(0xD9, 0x77, 0x06),
+                statusline_mode_replace: Color::rgb(0xE1, 0x1D, 0x48),
+                cmdline_bg: Color::rgb(0xF1, 0xF5, 0xF9),
+                cmdline_fg: Color::rgb(0x0F, 0x17, 0x2A),
+                error_fg: Color::rgb(0xDC, 0x26, 0x26),
+                split_border: Color::rgb(0xD8, 0xE0, 0xEC),
+                split_border_active: Color::rgb(0x02, 0x84, 0xC7),
+            },
+            syntax: SyntaxPalette {
+                plain: Color::rgb(0x0F, 0x17, 0x2A),
+                comment: Color::rgb(0x64, 0x74, 0x8B),
+                keyword: Color::rgb(0x7C, 0x3A, 0xED),
+                function: Color::rgb(0x03, 0x69, 0xA1),
+                type_name: Color::rgb(0x0F, 0x76, 0x6E),
+                string: Color::rgb(0x15, 0x80, 0x3D),
+                number: Color::rgb(0xB4, 0x53, 0x09),
+                boolean: Color::rgb(0xBE, 0x18, 0x5D),
+                constant: Color::rgb(0xC2, 0x41, 0x0C),
+                variable: Color::rgb(0x0F, 0x17, 0x2A),
+                operator: Color::rgb(0x33, 0x41, 0x55),
+                punctuation: Color::rgb(0x47, 0x55, 0x69),
+                attribute: Color::rgb(0xB4, 0x53, 0x09),
+                macro_name: Color::rgb(0x0F, 0x76, 0x6E),
+                property: Color::rgb(0x03, 0x69, 0xA1),
+                escape: Color::rgb(0xC2, 0x41, 0x0C),
+                label: Color::rgb(0xBE, 0x12, 0x3C),
+                heading: Color::rgb(0x03, 0x69, 0xA1),
+                emphasis: Color::rgb(0x7C, 0x3A, 0xED),
+                strong: Color::rgb(0xB4, 0x53, 0x09),
+                link: Color::rgb(0x02, 0x84, 0xC7),
+                code: Color::rgb(0x15, 0x80, 0x3D),
+            },
+        }
+    }
+
+    /// Legacy compatibility alias returning the Vimrs Obsidian Slate Dark palette with name `"macos-dark"`.
     #[must_use]
     pub fn macos_dark() -> Self {
-        Self {
-            name: String::from("macos-dark"),
-            ui: UiPalette {
-                background: Color::rgb(0x1E, 0x1E, 0x22),
-                foreground: Color::rgb(0xE6, 0xE8, 0xEE),
-                current_line_bg: Color::rgb(0x26, 0x28, 0x2F),
-                gutter_bg: Color::rgb(0x1E, 0x1E, 0x22),
-                gutter_fg: Color::rgb(0x5E, 0x62, 0x6E),
-                gutter_active_fg: Color::rgb(0xE6, 0xE8, 0xEE),
-                cursor_bg: Color::rgb(0x0A, 0x84, 0xFF),
-                cursor_fg: Color::rgb(0xFF, 0xFF, 0xFF),
-                selection_bg: Color::rgb(0x26, 0x4F, 0x78),
-                search_match_bg: Color::rgb(0xFF, 0xD6, 0x0A),
-                search_match_fg: Color::rgb(0x1C, 0x1C, 0x1E),
-                statusline_bg: Color::rgb(0x25, 0x25, 0x2A),
-                statusline_fg: Color::rgb(0xD1, 0xD5, 0xDB),
-                statusline_mode_normal: Color::rgb(0x0A, 0x84, 0xFF),
-                statusline_mode_insert: Color::rgb(0x30, 0xD1, 0x58),
-                statusline_mode_visual: Color::rgb(0xBF, 0x5A, 0xF2),
-                statusline_mode_command: Color::rgb(0xFF, 0x9F, 0x0A),
-                statusline_mode_replace: Color::rgb(0xFF, 0x45, 0x3A),
-                cmdline_bg: Color::rgb(0x25, 0x25, 0x2A),
-                cmdline_fg: Color::rgb(0xE6, 0xE8, 0xEE),
-                error_fg: Color::rgb(0xFF, 0x69, 0x61),
-                split_border: Color::rgb(0x36, 0x37, 0x3F),
-                split_border_active: Color::rgb(0x0A, 0x84, 0xFF),
-            },
-            syntax: SyntaxPalette {
-                plain: Color::rgb(0xE6, 0xE8, 0xEE),
-                comment: Color::rgb(0x7B, 0x82, 0x90),
-                keyword: Color::rgb(0xFF, 0x7A, 0xB2),
-                function: Color::rgb(0x66, 0xD4, 0xCF),
-                type_name: Color::rgb(0x79, 0xC0, 0xFF),
-                string: Color::rgb(0x98, 0xC3, 0x79),
-                number: Color::rgb(0xD9, 0xC9, 0x7C),
-                boolean: Color::rgb(0xD2, 0xA8, 0xFF),
-                constant: Color::rgb(0xD2, 0xA8, 0xFF),
-                variable: Color::rgb(0xE6, 0xE8, 0xEE),
-                operator: Color::rgb(0xA5, 0xB4, 0xFC),
-                punctuation: Color::rgb(0x90, 0x97, 0xA6),
-                attribute: Color::rgb(0xFF, 0xB8, 0x6C),
-                macro_name: Color::rgb(0x66, 0xD4, 0xCF),
-                property: Color::rgb(0x79, 0xC0, 0xFF),
-                escape: Color::rgb(0xFF, 0xB8, 0x6C),
-                label: Color::rgb(0xFF, 0xB8, 0x6C),
-                heading: Color::rgb(0x79, 0xC0, 0xFF),
-                emphasis: Color::rgb(0xD2, 0xA8, 0xFF),
-                strong: Color::rgb(0xFF, 0xB8, 0x6C),
-                link: Color::rgb(0x5A, 0xC8, 0xFA),
-                code: Color::rgb(0x98, 0xC3, 0x79),
-            },
-        }
+        let mut theme = Self::vimrs_dark();
+        theme.name = String::from("macos-dark");
+        theme
     }
 
-    /// Returns the built-in macOS Sequoia / Xcode-inspired Light theme (`"macos-light"`).
+    /// Legacy compatibility alias returning the Vimrs Crisp Paper Light palette with name `"macos-light"`.
     #[must_use]
     pub fn macos_light() -> Self {
-        Self {
-            name: String::from("macos-light"),
-            ui: UiPalette {
-                background: Color::rgb(0xFF, 0xFF, 0xFF),
-                foreground: Color::rgb(0x1D, 0x1D, 0x1F),
-                current_line_bg: Color::rgb(0xF2, 0xF5, 0xFA),
-                gutter_bg: Color::rgb(0xFF, 0xFF, 0xFF),
-                gutter_fg: Color::rgb(0xA1, 0xA1, 0xA8),
-                gutter_active_fg: Color::rgb(0x1D, 0x1D, 0x1F),
-                cursor_bg: Color::rgb(0x00, 0x7A, 0xFF),
-                cursor_fg: Color::rgb(0xFF, 0xFF, 0xFF),
-                selection_bg: Color::rgb(0xB3, 0xD7, 0xFF),
-                search_match_bg: Color::rgb(0xFF, 0xE6, 0x00),
-                search_match_fg: Color::rgb(0x1D, 0x1D, 0x1F),
-                statusline_bg: Color::rgb(0xF5, 0xF5, 0xF7),
-                statusline_fg: Color::rgb(0x3A, 0x3A, 0x3C),
-                statusline_mode_normal: Color::rgb(0x00, 0x7A, 0xFF),
-                statusline_mode_insert: Color::rgb(0x28, 0xA7, 0x45),
-                statusline_mode_visual: Color::rgb(0x9B, 0x38, 0xD6),
-                statusline_mode_command: Color::rgb(0xD9, 0x77, 0x06),
-                statusline_mode_replace: Color::rgb(0xD7, 0x26, 0x3D),
-                cmdline_bg: Color::rgb(0xF5, 0xF5, 0xF7),
-                cmdline_fg: Color::rgb(0x1D, 0x1D, 0x1F),
-                error_fg: Color::rgb(0xD7, 0x00, 0x15),
-                split_border: Color::rgb(0xE2, 0xE2, 0xE7),
-                split_border_active: Color::rgb(0x00, 0x7A, 0xFF),
-            },
-            syntax: SyntaxPalette {
-                plain: Color::rgb(0x1D, 0x1D, 0x1F),
-                comment: Color::rgb(0x6C, 0x73, 0x80),
-                keyword: Color::rgb(0xAD, 0x14, 0x57),
-                function: Color::rgb(0x0F, 0x62, 0x7A),
-                type_name: Color::rgb(0x1C, 0x4E, 0x9C),
-                string: Color::rgb(0x1B, 0x7A, 0x3D),
-                number: Color::rgb(0x1C, 0x00, 0xCF),
-                boolean: Color::rgb(0x6D, 0x28, 0xD9),
-                constant: Color::rgb(0x6D, 0x28, 0xD9),
-                variable: Color::rgb(0x1D, 0x1D, 0x1F),
-                operator: Color::rgb(0x43, 0x38, 0xCA),
-                punctuation: Color::rgb(0x52, 0x58, 0x66),
-                attribute: Color::rgb(0x9A, 0x4E, 0x00),
-                macro_name: Color::rgb(0x0F, 0x62, 0x7A),
-                property: Color::rgb(0x1C, 0x4E, 0x9C),
-                escape: Color::rgb(0x9A, 0x4E, 0x00),
-                label: Color::rgb(0x9A, 0x4E, 0x00),
-                heading: Color::rgb(0x1C, 0x4E, 0x9C),
-                emphasis: Color::rgb(0x6D, 0x28, 0xD9),
-                strong: Color::rgb(0x9A, 0x4E, 0x00),
-                link: Color::rgb(0x00, 0x66, 0xCC),
-                code: Color::rgb(0x1B, 0x7A, 0x3D),
-            },
-        }
+        let mut theme = Self::vimrs_light();
+        theme.name = String::from("macos-light");
+        theme
     }
 
-    /// Resolves a built-in theme preset by name (`"macos-dark"`, `"macos-light"`, or `"classic-dark"`).
+    /// Resolves a built-in theme preset by name (`"vimrs-dark"`, `"vimrs-light"`, `"classic-dark"`,
+    /// or legacy `"macos-dark"` / `"macos-light"` aliases).
     #[must_use]
     pub fn by_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
+            "vimrs-dark" | "obsidian" | "slate-dark" => Some(Self::vimrs_dark()),
+            "vimrs-light" | "paper" | "slate-light" => Some(Self::vimrs_light()),
             "macos-dark" | "macos" | "dark" => Some(Self::macos_dark()),
             "macos-light" | "light" => Some(Self::macos_light()),
             "classic-dark" | "classic" | "gruvbox" => Some(Self::classic_dark()),

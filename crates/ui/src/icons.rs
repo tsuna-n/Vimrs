@@ -583,6 +583,152 @@ pub fn paint_drag_grip(painter: &egui::Painter, rect: Rect, color: Color32) {
     painter.rect_filled(pill, CornerRadius::same(2), color);
 }
 
+/// Paints the geometric Vimrs brand emblem (crisp `V` chevron + accent cursor bar) inside `rect`.
+pub fn paint_vimrs_logo(painter: &egui::Painter, rect: Rect, accent: Color32, fg: Color32) {
+    let c = rect.center();
+    let s = (rect.width().min(rect.height()) * 0.34).clamp(5.0, 12.0);
+    let stroke = Stroke::new((s * 0.28).clamp(1.6, 2.4), accent);
+    // Bold geometric 'V' chevron.
+    painter.line_segment(
+        [
+            Pos2::new(c.x - s * 0.95, c.y - s * 0.72),
+            Pos2::new(c.x - s * 0.12, c.y + s * 0.78),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(c.x - s * 0.12, c.y + s * 0.78),
+            Pos2::new(c.x + s * 0.72, c.y - s * 0.72),
+        ],
+        stroke,
+    );
+    // Crisp editor cursor block beside the V.
+    let bar = Rect::from_min_max(
+        Pos2::new(c.x + s * 0.78, c.y + s * 0.15),
+        Pos2::new(c.x + s * 1.15, c.y + s * 0.80),
+    );
+    painter.rect_filled(bar, CornerRadius::same(1), fg);
+}
+
+/// Paints a modern monochrome window minimize icon (`─`) inside `rect`.
+pub fn paint_window_minimize_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let stroke = Stroke::new(1.25_f32, color);
+    painter.line_segment(
+        [Pos2::new(c.x - 5.0, c.y + 0.5), Pos2::new(c.x + 5.0, c.y + 0.5)],
+        stroke,
+    );
+}
+
+/// Paints a modern monochrome window maximize (`□`) or restore icon inside `rect`.
+pub fn paint_window_maximize_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    color: Color32,
+    is_maximized: bool,
+) {
+    let c = rect.center();
+    let stroke = Stroke::new(1.25_f32, color);
+    if is_maximized {
+        let front = Rect::from_min_size(Pos2::new(c.x - 4.5, c.y - 2.5), Vec2::splat(7.5));
+        painter.rect_stroke(front, CornerRadius::same(1), stroke, StrokeKind::Inside);
+        // Subtle offset back window edge.
+        painter.line_segment(
+            [Pos2::new(c.x - 2.2, c.y - 4.5), Pos2::new(c.x + 4.8, c.y - 4.5)],
+            stroke,
+        );
+        painter.line_segment(
+            [Pos2::new(c.x + 4.8, c.y - 4.5), Pos2::new(c.x + 4.8, c.y + 2.5)],
+            stroke,
+        );
+    } else {
+        let box_rect = Rect::from_center_size(c, Vec2::splat(9.5));
+        painter.rect_stroke(box_rect, CornerRadius::same(1), stroke, StrokeKind::Inside);
+    }
+}
+
+/// Paints a modern monochrome window close icon (`×`) inside `rect`.
+pub fn paint_window_close_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let r = 4.6;
+    let stroke = Stroke::new(1.3_f32, color);
+    painter.line_segment(
+        [Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)],
+        stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(c.x + r, c.y - r), Pos2::new(c.x - r, c.y + r)],
+        stroke,
+    );
+}
+
+/// Paints a crisp command palette (`>_`) icon inside `rect`.
+pub fn paint_command_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let stroke = Stroke::new(ICON_STROKE, color);
+    // `>` prompt chevron.
+    painter.line_segment(
+        [Pos2::new(c.x - 5.2, c.y - 3.6), Pos2::new(c.x - 1.2, c.y)],
+        stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(c.x - 1.2, c.y), Pos2::new(c.x - 5.2, c.y + 3.6)],
+        stroke,
+    );
+    // `_` cursor line.
+    painter.line_segment(
+        [Pos2::new(c.x + 0.5, c.y + 3.5), Pos2::new(c.x + 5.5, c.y + 3.5)],
+        stroke,
+    );
+}
+
+/// Returns a subtle language accent color for a filename extension (used in tabs and file tree).
+#[must_use]
+pub fn file_extension_accent(name: &str, is_light: bool) -> Option<Color32> {
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    let (dark, light) = match ext.as_str() {
+        "rs" => (
+            Color32::from_rgb(0xFB, 0x92, 0x3C),
+            Color32::from_rgb(0xC2, 0x41, 0x0C),
+        ),
+        "ts" | "tsx" => (
+            Color32::from_rgb(0x38, 0xBD, 0xF8),
+            Color32::from_rgb(0x02, 0x84, 0xC7),
+        ),
+        "js" | "jsx" | "mjs" | "cjs" => (
+            Color32::from_rgb(0xFA, 0xCC, 0x15),
+            Color32::from_rgb(0xA1, 0x62, 0x07),
+        ),
+        "py" => (
+            Color32::from_rgb(0x4A, 0xDE, 0x80),
+            Color32::from_rgb(0x15, 0x80, 0x3D),
+        ),
+        "json" | "toml" | "yaml" | "yml" => (
+            Color32::from_rgb(0xFB, 0xBF, 0x24),
+            Color32::from_rgb(0xB4, 0x53, 0x09),
+        ),
+        "html" | "htm" | "xml" | "svg" => (
+            Color32::from_rgb(0xFB, 0x71, 0x85),
+            Color32::from_rgb(0xBE, 0x12, 0x3C),
+        ),
+        "css" | "scss" | "less" => (
+            Color32::from_rgb(0x2D, 0xD4, 0xBF),
+            Color32::from_rgb(0x0F, 0x76, 0x6E),
+        ),
+        "md" | "mdx" => (
+            Color32::from_rgb(0xC0, 0x84, 0xFC),
+            Color32::from_rgb(0x7C, 0x3A, 0xED),
+        ),
+        "sh" | "bash" | "zsh" => (
+            Color32::from_rgb(0x86, 0xEF, 0xAC),
+            Color32::from_rgb(0x16, 0x65, 0x34),
+        ),
+        _ => return None,
+    };
+    Some(if is_light { light } else { dark })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,7 +752,15 @@ mod tests {
             paint_refresh_icon(&painter, rect, color);
             paint_check_icon(&painter, rect, color);
             paint_drag_grip(&painter, rect, color);
+            paint_vimrs_logo(&painter, rect, color, color);
+            paint_window_minimize_icon(&painter, rect, color);
+            paint_window_maximize_icon(&painter, rect, color, false);
+            paint_window_maximize_icon(&painter, rect, color, true);
+            paint_window_close_icon(&painter, rect, color);
+            paint_command_icon(&painter, rect, color);
         });
         assert!(!output.shapes.is_empty());
+        assert!(file_extension_accent("main.rs", false).is_some());
+        assert!(file_extension_accent("README", false).is_none());
     }
 }

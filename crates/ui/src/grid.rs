@@ -16,6 +16,8 @@ use vimrs::modal::CursorShape;
 use vimrs::syntax::Span;
 use vimrs::{Editor, Window, WindowId};
 
+use crate::ui_theme::{with_alpha, AiPalette};
+
 /// Maximum UTF-8 bytes materialized for a single line in the grid renderer (bounds UI RAM on multi-MB lines).
 const MAX_GRID_LINE_BYTES: usize = 16 * 1024;
 
@@ -28,8 +30,8 @@ const TEXT_LEFT_PADDING: f32 = 10.0;
 /// Minimum bar/underline cursor thickness in logical pixels.
 const CURSOR_THIN_THICKNESS: f32 = 2.0;
 
-/// Width of the slender macOS overlay scrollbar thumb in logical pixels.
-const SCROLLBAR_WIDTH: f32 = 5.0;
+/// Width of the modern flat editor scrollbar thumb in logical pixels.
+const SCROLLBAR_WIDTH: f32 = 7.0;
 
 /// Right margin between the overlay scrollbar thumb and the pane edge.
 const SCROLLBAR_MARGIN: f32 = 4.0;
@@ -1485,47 +1487,146 @@ pub fn paint_window_with_spans(
         line_idx += 1;
     }
 
-    // 7. Calm beginner-friendly empty-scratch welcome hint (adapts to Standard vs Vim mode).
+    // 7. Clean Vimrs Quick-Start card on empty scratch buffers (disappears on first keystroke).
     if is_active
         && buffer.path().is_none()
         && buffer.is_empty()
-        && layout.text_rect.height() > 160.0
+        && layout.text_rect.height() > 180.0
     {
+        let palette = AiPalette::from_theme(theme);
         let center = layout.text_rect.center();
-        let whisper_title = default_fg.linear_multiply(0.55);
-        let whisper_sub = gutter_fg.linear_multiply(0.95);
-        let whisper_hint = gutter_fg.linear_multiply(0.75);
-        let subtitle = if editor.is_vim_mode() {
-            "Vim Mode  ·  Press i to type  ·  Ctrl+Shift+V for Standard Mode"
+        let card_w = 460.0_f32.min((layout.text_rect.width() - 32.0).max(240.0));
+        let show_grid = layout.text_rect.height() >= 250.0 && card_w >= 340.0;
+        let card_h = if show_grid { 194.0 } else { 96.0 };
+        let card_rect = snap_rect_to_pixels(
+            egui::Rect::from_center_size(center, egui::Vec2::new(card_w, card_h)),
+            ppp,
+        );
+
+        painter.rect_filled(card_rect, egui::CornerRadius::same(8), palette.card_bg);
+        painter.rect_stroke(
+            card_rect,
+            egui::CornerRadius::same(8),
+            egui::Stroke::new(1.0 / ppp, palette.border),
+            egui::StrokeKind::Inside,
+        );
+
+        // Header row: Vimrs emblem + title + current mode badge.
+        let header_y = card_rect.min.y + 28.0;
+        let logo_rect = egui::Rect::from_center_size(
+            egui::Pos2::new(card_rect.min.x + 28.0, header_y),
+            egui::Vec2::splat(22.0),
+        );
+        crate::icons::paint_vimrs_logo(&painter, logo_rect, palette.accent, palette.text_primary);
+        painter.text(
+            egui::Pos2::new(card_rect.min.x + 48.0, header_y),
+            egui::Align2::LEFT_CENTER,
+            "Vimrs",
+            egui::FontId::proportional(17.0),
+            palette.text_primary,
+        );
+        let mode_pill = if editor.is_vim_mode() {
+            "Vim Mode"
         } else {
-            "Start typing right away  ·  Ctrl+S Save  ·  Ctrl+F Find  ·  Ctrl+/ Comment"
+            "Standard Mode"
         };
-        let extra =
-            "F2 Files   ·   Ctrl+Shift+X VS Code Themes   ·   Ctrl+, Settings   ·   F1 Shortcuts";
-        painter.text(
-            egui::Pos2::new(center.x, center.y - 24.0),
-            egui::Align2::CENTER_CENTER,
-            "Vimrs Code Editor",
-            egui::FontId::proportional(20.0),
-            whisper_title,
+        let pill_font = egui::FontId::proportional(11.0);
+        let pill_galley =
+            painter.layout_no_wrap(mode_pill.to_owned(), pill_font, palette.accent_fg);
+        let pill_w = pill_galley.size().x + 14.0;
+        let pill_rect = snap_rect_to_pixels(
+            egui::Rect::from_min_size(
+                egui::Pos2::new(card_rect.max.x - 16.0 - pill_w, header_y - 10.0),
+                egui::Vec2::new(pill_w, 20.0),
+            ),
+            ppp,
         );
-        painter.text(
-            egui::Pos2::new(center.x, center.y + 4.0),
-            egui::Align2::CENTER_CENTER,
-            subtitle,
-            egui::FontId::proportional(13.0),
-            whisper_sub,
+        painter.rect_filled(pill_rect, egui::CornerRadius::same(4), palette.accent_soft);
+        painter.rect_stroke(
+            pill_rect,
+            egui::CornerRadius::same(4),
+            egui::Stroke::new(1.0 / ppp, with_alpha(palette.accent, 0x55)),
+            egui::StrokeKind::Inside,
         );
-        painter.text(
-            egui::Pos2::new(center.x, center.y + 26.0),
-            egui::Align2::CENTER_CENTER,
-            extra,
-            egui::FontId::proportional(11.5),
-            whisper_hint,
+        painter.galley(
+            egui::Pos2::new(
+                pill_rect.center().x - pill_galley.size().x * 0.5,
+                pill_rect.center().y - pill_galley.size().y * 0.5,
+            ),
+            pill_galley,
+            palette.accent_fg,
         );
+
+        let sub = if editor.is_vim_mode() {
+            "Press i to start typing, or click STANDARD in the status bar"
+        } else {
+            "Start typing right away, or pick a file from the Explorer on the left"
+        };
+        painter.text(
+            egui::Pos2::new(card_rect.min.x + 18.0, card_rect.min.y + 56.0),
+            egui::Align2::LEFT_CENTER,
+            sub,
+            egui::FontId::proportional(12.0),
+            palette.text_secondary,
+        );
+
+        if show_grid {
+            let div_y = snap_to_pixel(card_rect.min.y + 74.0, ppp);
+            painter.hline(
+                (card_rect.min.x + 16.0)..=(card_rect.max.x - 16.0),
+                div_y,
+                egui::Stroke::new(1.0 / ppp, palette.border),
+            );
+            let shortcuts = [
+                ("Ctrl+C / V", "Copy & Paste"),
+                ("Ctrl+S", "Save File"),
+                ("Ctrl+F", "Find in File"),
+                ("Ctrl+K", "AI Code Assist"),
+                ("F2", "Files Explorer"),
+                ("Ctrl+,", "Settings"),
+            ];
+            let key_font = egui::FontId::monospace(11.0);
+            let desc_font = egui::FontId::proportional(11.5);
+            let col_w = (card_rect.width() - 36.0) * 0.5;
+            for (idx, (key_label, desc)) in shortcuts.into_iter().enumerate() {
+                let col = idx % 2;
+                let row = idx / 2;
+                let x = card_rect.min.x + 18.0 + col as f32 * col_w;
+                let y = card_rect.min.y + 96.0 + row as f32 * 30.0;
+                let k_galley =
+                    painter.layout_no_wrap(key_label.to_owned(), key_font.clone(), palette.text_primary);
+                let kw = (k_galley.size().x + 12.0).max(74.0);
+                let k_rect = snap_rect_to_pixels(
+                    egui::Rect::from_min_size(egui::Pos2::new(x, y - 10.0), egui::Vec2::new(kw, 20.0)),
+                    ppp,
+                );
+                painter.rect_filled(k_rect, egui::CornerRadius::same(4), palette.pill_bg);
+                painter.rect_stroke(
+                    k_rect,
+                    egui::CornerRadius::same(4),
+                    egui::Stroke::new(1.0 / ppp, palette.border),
+                    egui::StrokeKind::Inside,
+                );
+                painter.galley(
+                    egui::Pos2::new(
+                        k_rect.center().x - k_galley.size().x * 0.5,
+                        k_rect.center().y - k_galley.size().y * 0.5,
+                    ),
+                    k_galley,
+                    palette.text_primary,
+                );
+                painter.text(
+                    egui::Pos2::new(k_rect.max.x + 10.0, y),
+                    egui::Align2::LEFT_CENTER,
+                    desc,
+                    desc_font.clone(),
+                    palette.text_muted,
+                );
+            }
+        }
     }
 
-    // 8. Slender macOS overlay scrollbar thumb when the document overflows the viewport.
+    // 8. Clean flat editor scrollbar with subtle hover track when the document overflows.
     if let Some(thumb_rect) = scrollbar_thumb_rect(
         rect,
         window.scroll_line,
@@ -1533,14 +1634,28 @@ pub fn paint_window_with_spans(
         total_lines,
         ppp,
     ) {
+        let track_rect = egui::Rect::from_min_max(
+            egui::Pos2::new(thumb_rect.min.x - 2.0, rect.min.y),
+            egui::Pos2::new(rect.max.x, rect.max.y),
+        );
+        let track_hovered = hover_pos.is_some_and(|p| track_rect.contains(p));
         let hovered = hover_pos.is_some_and(|p| thumb_rect.expand(4.0).contains(p));
-        let alpha = if hovered { 0x88 } else { 0x44 };
+        if track_hovered {
+            let track_alpha = if is_light { 0x10 } else { 0x14 };
+            let track_color = if is_light {
+                egui::Color32::from_rgba_unmultiplied(0x0F, 0x17, 0x2A, track_alpha)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(0xE8, 0xEE, 0xF7, track_alpha)
+            };
+            painter.rect_filled(track_rect, egui::CornerRadius::ZERO, track_color);
+        }
+        let alpha = if hovered { 0x99 } else { 0x4C };
         let thumb_color = if is_light {
-            egui::Color32::from_rgba_unmultiplied(0x1D, 0x1D, 0x1F, alpha)
+            egui::Color32::from_rgba_unmultiplied(0x0F, 0x17, 0x2A, alpha)
         } else {
-            egui::Color32::from_rgba_unmultiplied(0xE6, 0xE8, 0xEE, alpha)
+            egui::Color32::from_rgba_unmultiplied(0xE8, 0xEE, 0xF7, alpha)
         };
-        painter.rect_filled(thumb_rect, egui::CornerRadius::same(3), thumb_color);
+        painter.rect_filled(thumb_rect, egui::CornerRadius::same(2), thumb_color);
     }
 
     rendered_cursor_rect
